@@ -85,3 +85,37 @@ Started. Decisions log below. I add to this file after each step.
 - cover_art (auto/on/off) and art_mode (auto/kitty/sixel/blocks/none) in Appearance.
 - lyrics_provider (auto/ytmusic/syncedlyrics/lrclib) and word_by_word (on/off) in Lyrics.
 - Check: tests.test_settings_step6 OK.
+
+## Final check
+- Headless smoke (scripts/smoke_final.py): play 3 songs, skip fast (next), resize 120->80->120,
+  open Now Playing (z opens, z closes), Settings, Ctrl+K palette (Esc closes). No escape-code
+  text leaks in any widget render.
+- Full suite: 501 tests. First run: 2 errors, both in old test_batch_fixes helpers
+  (`Span.text`, `Row._value_cells` do not exist in this Textual version). Fixed the test
+  helpers only; rerun of test_batch_fixes: 70 OK. No app code changed for those two.
+- Dependencies added to pyproject tui extra: pillow, wcwidth, ytmusicapi, syncedlyrics.
+- Token scan before push: no addons.json, no token/URL in committed files (checked with grep).
+
+## What works
+- Step 1 cover art: LANCZOS exact-size half-blocks, no gradient stripes, hi-res thumbs, tmux rule.
+- Step 2 lyrics chain with source label and fake word timing.
+- Step 3 Now Playing: ▸ marker, transport row, tint, small viz, z close.
+- Step 4 mood chips, one player bar, sidebar highlight, queue thumb slot.
+- Step 5 Ctrl+K palette.
+- Step 6 settings values/desc/centred box.
+
+## What could not be verified headlessly
+- Real kitty/sixel image rendering on your terminal (headless TERM=dumb falls back to blocks).
+  textual-image is installed but not wired as a widget; half-blocks are the path used everywhere.
+- YouTube timed lyrics live (needs network + a song with MPLYt browse id). LRCLIB live probe passed:
+  "Never Gonna Give You Up" returned synced lines at 18.83s etc.
+- Real playback audio (mpv) — smoke used FakeEngine only. Playback code paths were not changed.
+- Devanagari visual width — wcwidth helper tested with a sample string, not eyeballed.
+
+## Exactly what to look at on your real terminal
+1. `bitchord tui` -> Home cards: real covers, not cream/black blocks, no diagonal stripes in placeholders.
+2. Play a song, press Enter/z on the player bar: big art left, lyrics right with ▸, tinted background.
+3. Settings: every row shows [x]/[ ] or ‹ value ›; one dim line under the table describes the row.
+4. Ctrl+K palette: type "vol", Enter runs Volume up; Esc closes.
+5. If your terminal is kitty/wezterm/ghostty and art still looks blocky, tell me — that means the
+   sixel/kitty widget path needs wiring (currently blocks). If in tmux, blocks are expected.

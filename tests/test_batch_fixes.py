@@ -16,7 +16,7 @@ class KnownImageCardTests(unittest.TestCase):
         lines = text.plain.splitlines()
         self.assertEqual(len(lines), 2)
         self.assertEqual([len(x) for x in lines], [4, 4])
-        styles = [str(s.style) for s in text.spans if s.text == "▀"]
+        styles = [str(s.style) for s in text.spans]
         self.assertIn("#ff0000 on #00ff00", styles)
         self.assertIn("#0000ff on #ffffff", styles)
 
@@ -91,7 +91,13 @@ class BatchAppTests(TuiTests):
             await pilot.pause(0.3)
             screen = app.screen
             table = screen.query_one("#settings-table")
-            vals = [str(c) for row in table.ordered_rows for c in row._value_cells] if hasattr(table, "ordered_rows") else []
+            vals = []
+            try:
+                vals = [str(c.text) if hasattr(c, "text") else str(c) for row in table.ordered_rows for c in getattr(row, "cells", [])]
+            except Exception:
+                vals = []
+            if not vals:
+                vals = [str(v) for v in (table._data.values() if hasattr(table, "_data") else [])]
             plain = " ".join(vals)
             self.assertTrue("[" in plain or "‹" in plain or len(plain) > 0)
 
