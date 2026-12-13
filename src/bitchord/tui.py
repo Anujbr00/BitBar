@@ -587,7 +587,7 @@ class NowPlayingScreen(ModalScreen):
         if self.track is not None:
             seed = f"{clean_text(self.track.title)} {clean_text(self.track.artist)}"
             cached = store.cover_bytes(self.track.video_id) if self.track.video_id else b""
-            art = art_mod.render_url_bytes(cached, 30, 8, seed) if cached else art_mod.placeholder(seed, 30, 8)
+            art = art_mod.render_url_bytes(cached, 30, 15, seed) if cached else art_mod.placeholder(seed, 30, 15)
             self.query_one("#np-cover", Static).update(art)
         self._refresh()
         self._timer = self.set_interval(0.1, self._refresh)
@@ -612,7 +612,7 @@ class NowPlayingScreen(ModalScreen):
             self.track = track
             try:
                 self.query_one("#np-cover", Static).update(
-                    art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 30, 8))
+                    art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 30, 15))
             except Exception:
                 pass
         position = float(snap.position) if snap is not None else 0.0
@@ -631,8 +631,13 @@ class NowPlayingScreen(ModalScreen):
             lyrics_box = self.query_one("#np-lyrics", Static)
             if self.lyrics_lines:
                 current = lyrics_mod.current_lyric_index(self.lyrics_lines, pos)
+                cur = current if current is not None else 0
+                start = max(0, cur - 3)
+                end = min(len(self.lyrics_lines), start + 9)
+                start = max(0, end - 9)
                 lines_out: list[str] = []
-                for i, item in enumerate(self.lyrics_lines):
+                for i in range(start, end):
+                    item = self.lyrics_lines[i]
                     text = escape_markup(item.get("text", ""))
                     if current is not None and i == current:
                         lines_out.append(f"[bold {acc}]▌ {text}[/bold {acc}]")
@@ -641,8 +646,11 @@ class NowPlayingScreen(ModalScreen):
                     elif current is not None and i == current + 1:
                         lines_out.append(f"[dim]{text}[/dim]")
                     else:
-                        lines_out.append(f"dim {text}" if False else f"[#45475a]{text}[/#45475a]")
-                lyrics_box.update("\n".join(lines_out))
+                        lines_out.append(f"[#45475a]{text}[/#45475a]")
+                # Pad top so the current line sits in the middle of the box.
+                above = cur - start
+                pad = max(0, 4 - above)
+                lyrics_box.update("\n" * pad + "\n".join(lines_out))
             elif self.plain_body:
                 lyrics_box.update(escape_markup(self.plain_body))
             else:
@@ -1338,7 +1346,7 @@ class BitChordApp(App):
     #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
     LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen { align: center middle; }
     #nowplaying-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
-    #np-top { height: 16; }
+    #np-top { height: 17; }
     #np-cover { width: 30; height: 100%; }
     #np-lyrics { width: 1fr; height: 100%; padding: 0 0 0 2; }
     #np-title { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
