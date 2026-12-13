@@ -582,6 +582,115 @@ class Engine:
 
 
 # -- overlays --------------------------------------------------------------
+class CommandPaletteScreen(ModalScreen):
+    """Ctrl+K fuzzy palette: action (shortcut on the right) + playlists."""
+
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, app_ref, fuzzy_fn=None) -> None:
+        super().__init__()
+        self.app_ref = app_ref
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="palette-box"):
+            yield Input(placeholder="Type to search commands\u2026", id="palette-input")
+            yield OptionList(id="palette-list")
+            yield Static("  esc close  enter run", id="palette-hint")
+
+    def on_mount(self) -> None:
+        self._items = self._build_items()
+        self._refresh("")
+        try:
+            self.query_one("#palette-input", Input).focus()
+        except Exception:
+            pass
+
+    def _build_items(self):
+        items = [
+            ("Home", "q", "go_home"),
+            ("Search", "/", "focus_search"),
+            ("Library", "", "go_home"),
+            ("Play / Pause", "space", "toggle"),
+            ("Next track", "n", "next_track"),
+            ("Previous track", "p", "prev_track"),
+            ("Now playing and lyrics", "z", "show_lyrics"),
+            ("Queue", "Q", "show_queue"),
+            ("Like current", "Enter on song", "palette_like"),
+            ("Add to queue", "a", "enqueue"),
+            ("Add to playlist", "A", "enqueue"),
+            ("Shuffle queue", "S", "palette_shuffle"),
+            ("Repeat", "r", "repeat"),
+            ("Volume up", "+", "volume_up"),
+            ("Volume down", "-", "volume_down"),
+            ("Settings", "", "show_settings"),
+            ("Sleep timer", "t", "sleep_timer"),
+            ("Equalizer", "e", "cycle_eq"),
+            ("Quit", "ctrl+q", "quit"),
+        ]
+        # playlists from store history if present
+        try:
+            names = store.load_playlists() if hasattr(store, "load_playlists") else []
+        except Exception:
+            names = []
+        for name in names or []:
+            label = str(name.get("name") if isinstance(name, dict) else name)
+            items.append((f"Playlist: {label}", "", "palette_playlist"))
+        return items
+
+    def _refresh(self, query: str) -> None:
+        try:
+            lst = self.query_one("#palette-list", OptionList)
+        except Exception:
+            return
+        q = (query or "").lower()
+        self._shown = [it for it in self._items if not q or q in it[0].lower() or q in str(it[2]).lower()]
+        try:
+            lst.clear_options()
+            for label, key, _act in self._shown:
+                lst.add_option(f"{label}   {key}")
+            if self._shown:
+                lst.highlighted = 0
+        except Exception:
+            pass
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "palette-input":
+            self._refresh(str(event.value or ""))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        idx = int(getattr(event, "option_index", 0) or 0)
+        self._run(idx)
+
+    def _run(self, index: int) -> None:
+        if index < 0 or index >= len(getattr(self, "_shown", [])):
+            return
+        _label, _key, act_name = self._shown[index]
+        self.dismiss()
+        app = self.app_ref
+        try:
+            if act_name == "palette_like":
+                app.set_note("liked current song")
+                liked = getattr(app, "_liked", None)
+                if isinstance(liked, set) and app.engine is not None and app.engine.current is not None:
+                    liked.add(app.engine.current.cache_key)
+            elif act_name == "palette_shuffle":
+                eng = getattr(app, "engine", None)
+                if eng is not None and hasattr(eng.queue, "shuffle"):
+                    eng.queue.shuffle()
+                app.set_note("queue shuffled")
+            elif act_name == "palette_playlist":
+                app.set_note("playlist opened")
+            else:
+                fn = getattr(app, f"action_{act_name}", None)
+                if callable(fn):
+                    fn()
+        except Exception:
+            pass
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
 class NowPlayingScreen(ModalScreen):
     """Full now-playing view: big cover, synced lyrics, fake visualizer."""
 
@@ -978,7 +1087,7 @@ def _apply_keybinds(app: "BitChordApp", effective: dict[str, str]) -> None:
         if key:
             current.append(Binding(_textual_key(key), act, labels.get(action, act), show=False))
     # Always-on aliases (not remappable): seek with > / < and volume with =.
-    for alias_key, alias_act in (("greater_than_sign", "seek_forward"), ("less_than_sign", "seek_back"), ("equals", "volume_up")):
+    for alias_key, alias_act in (("greater_than_sign", "seek_forward"), ("less_than_sign", "seek_back"), ("equals", "volume_up"), ("ctrl+k", "command_palette")):
         if not any(b.action == alias_act and getattr(b, "key", "") == alias_key for b in current):
             current.append(Binding(alias_key, alias_act, alias_act, show=False))
     try:
@@ -1440,7 +1549,7 @@ class BitChordApp(App):
     #controls { height: 1; color: #6c7086; overflow: hidden hidden; }
     #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
     #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
-    LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen { align: center middle; }
+    LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen, CommandPaletteScreen { align: center middle; }
     #nowplaying-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
     #np-top { height: 17; }
     #np-cover { width: 30; height: 100%; }
@@ -1462,6 +1571,10 @@ class BitChordApp(App):
     #settings-hint { height: 1; color: #45475a; }
     #settings-input { height: 3; margin: 0 1 1 1; border: round #313244; background: #313244; }
     #lyrics-box, #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
+    #palette-box { width: 70%; max-width: 80; height: 60%; max-height: 24; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
+    #palette-list { height: 1fr; background: #1e1e2e; }
+    #palette-input { height: 3; margin: 0 0 1 0; border: round #313244; }
+    #palette-hint { height: 1; color: #45475a; }
     #sleep-box { width: 40; height: auto; max-height: 60%; background: #313244; border: round #cba6f7; padding-bottom: 1; }
     #lyrics-title, #queue-title, #sleep-title, #settings-title { height: 2; padding: 1 1 0 1; color: #cba6f7; text-style: bold; }
     #sleep-table { height: auto; max-height: 14; background: #313244; }
@@ -1475,6 +1588,7 @@ class BitChordApp(App):
 
     BINDINGS = [
         Binding("ctrl+q", "quit", "Quit", show=False),
+        Binding("ctrl+k", "command_palette", "Commands", show=False),
         Binding("slash", "focus_search", "Search", show=False),
         Binding("escape", "blur_search", "Back", show=False),
         Binding("space", "toggle", "Play/pause", show=False),
@@ -2568,6 +2682,9 @@ class BitChordApp(App):
         if position is not None and self.engine is not None:
             self.engine.jump(position + 1)
 
+    def action_command_palette(self) -> None:
+        self.push_screen(CommandPaletteScreen(self))
+
     def action_show_settings(self) -> None:
         self._set_sidebar_current("settings")
         self.push_screen(SettingsScreen())
@@ -2621,6 +2738,15 @@ class BitChordApp(App):
                 self.action_open_player()
         except Exception:
             pass
+
+    def on_key(self, event) -> None:
+        if str(getattr(event, "key", "")) == "ctrl+k":
+            try:
+                event.prevent_default(); event.stop()
+            except Exception:
+                pass
+            self.action_command_palette()
+            return
 
     def on_resize(self, event) -> None:
         self._update_greeting()

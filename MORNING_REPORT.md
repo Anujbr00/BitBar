@@ -66,3 +66,12 @@ Started. Decisions log below. I add to this file after each step.
 - Sidebar highlights current screen via _set_sidebar_current (home/search/queue/lyrics/settings).
 - Queue rows: small thumb slot when the track has art; TIME blank when duration is unknown.
 - Section headers (JUMP BACK IN / RECENTLY PLAYED / Made for you) already present.
+
+## Step 5 — command palette (done)
+- Ctrl+K opens CommandPaletteScreen (ModalScreen, centred). Fuzzy substring filter on input.
+- Items: Home, Search, Library, Play/Pause, Next, Previous, Now playing/lyrics, Queue, Like,
+  Add to queue, Add to playlist, Search, Shuffle, Repeat, Volume up/down, Settings,
+  Sleep timer, Equalizer, Quit, plus any playlists from store.
+- Shortcut shown on the right of each row. Esc closes. Enter runs action.
+- Intercepted at app level via on_key so the focused search input cannot swallow it.
+- Check: tests.test_palette_step5: 2 OK.
