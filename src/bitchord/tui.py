@@ -609,6 +609,7 @@ class NowPlayingScreen(ModalScreen):
         self.app_ref = app_ref
         self.track = track
         self.lyrics_lines = list(lines or [])
+        self.lyrics_source = ""
         self.plain_body = plain_body or ""
         self._timer = None
 
@@ -676,11 +677,18 @@ class NowPlayingScreen(ModalScreen):
                 end = min(len(self.lyrics_lines), start + 9)
                 start = max(0, end - 9)
                 lines_out: list[str] = []
+                if getattr(self, "lyrics_source", ""):
+                    lines_out.append(f"[dim]Lyrics \u00b7 {escape_markup(self.lyrics_source)}[/dim]")
                 for i in range(start, end):
                     item = self.lyrics_lines[i]
                     text = escape_markup(item.get("text", ""))
                     if current is not None and i == current:
-                        lines_out.append(f"[bold {acc}]▌ {text}[/bold {acc}]")
+                        words = item.get("words") or []
+                        if words:
+                            shown = " ".join(escape_markup(w) if float(t) <= pos else f"[dim]{escape_markup(w)}[/dim]" for t, w in words)
+                            lines_out.append(f"[bold {acc}]▸ {shown}[/bold {acc}]")
+                        else:
+                            lines_out.append(f"[bold {acc}]▸ {text}[/bold {acc}]")
                     elif current is not None and i < current:
                         lines_out.append(f"[dim]{text}[/dim]")
                     elif current is not None and i == current + 1:
@@ -692,7 +700,9 @@ class NowPlayingScreen(ModalScreen):
                 pad = max(0, 4 - above)
                 lyrics_box.update("\n" * pad + "\n".join(lines_out))
             elif self.plain_body:
-                lyrics_box.update(escape_markup(self.plain_body))
+                src = escape_markup(self.lyrics_source) if getattr(self, "lyrics_source", "") else ""
+                head = f"[dim]Lyrics (unsynced) \u00b7 {src}[/dim]\n" if src else "[dim]Lyrics (unsynced)[/dim]\n"
+                lyrics_box.update(head + escape_markup(self.plain_body))
             else:
                 lyrics_box.update("[dim]no synced lyrics[/dim]")
         except Exception:
@@ -993,7 +1003,8 @@ class SettingsScreen(ModalScreen):
             ("compact_mode", "Compact", "Tighter spacing.", "toggle"),
         ],
         "Lyrics": [
-            ("lyrics_provider", "Lyrics provider", "LRCLIB synced lyrics.", "cycle"),
+            ("lyrics_provider", "Lyrics provider", "Auto tries YouTube, syncedlyrics, then LRCLIB.", "cycle"),
+            ("word_by_word", "Word by word", "Light words one by one in synced lyrics.", "toggle"),
             ("lyrics_offset", "Lyrics offset", "Shift synced lyrics by seconds.", "cycle"),
         ],
         "Advanced": [
@@ -1199,6 +1210,10 @@ class SettingsScreen(ModalScreen):
             vals = ["0", "2", "5"]
             cur = str(cfg.get("crossfade", "0"))
             store.set_config("crossfade", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "0")
+        elif row_id == "lyrics_provider":
+            vals = ["auto", "ytmusic", "syncedlyrics", "lrclib"]
+            cur = str(cfg.get("lyrics_provider", "auto")).lower()
+            store.set_config("lyrics_provider", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
         elif row_id == "lyrics_offset":
             cur = int(cfg.get("lyrics_offset", 0) or 0)
             store.set_config("lyrics_offset", str(cur + delta))
@@ -1480,6 +1495,8 @@ class BitChordApp(App):
         self.made_tracks: list[Track] = []
         self.quick_tracks: list[Track] = []
         self.lyrics_lines: list[dict] = []
+        self.lyrics_source = ''
+        self.lyrics_plain = ''
         self.lyrics_track_key: str | None = None
         self._lyrics_loaded: bool = False
         self.cover_ascii: str = ""
@@ -2056,6 +2073,8 @@ class BitChordApp(App):
         cover_box = getattr(self, "cover_box_main", None)
         if track is None:
             self.lyrics_lines = []
+            self.lyrics_source = ''
+            self.lyrics_plain = ''
             self.lyrics_track_key = None
             self._lyrics_loaded = False
             self.cover_ascii = ""
@@ -2086,7 +2105,13 @@ class BitChordApp(App):
                     offset = int(store.load_config().get("lyrics_offset", 0) or 0)
                 except Exception:
                     offset = 0
-                lyrics_box.update(lyrics_mod.render_lyrics(self.lyrics_lines, snap.position + offset))
+                src = getattr(self, "lyrics_source", "") or ""
+                head = f"[dim]Lyrics \u00b7 {escape_markup(src)}[/dim]\n" if src else ""
+                lyrics_box.update(head + lyrics_mod.render_lyrics(self.lyrics_lines, snap.position + offset))
+            elif getattr(self, "lyrics_plain", ""):
+                src = getattr(self, "lyrics_source", "") or ""
+                head = f"[dim]Lyrics (unsynced) \u00b7 {escape_markup(src)}[/dim]\n" if src else "[dim]Lyrics (unsynced)[/dim]\n"
+                lyrics_box.update(head + escape_markup(self.lyrics_plain[:3000]))
             else:
                 lyrics_box.update("[dim]no synced lyrics[/dim]")
         if cover_box is not None and self.cover_art_text is not None and self._cover_art_on():
@@ -2139,6 +2164,23 @@ class BitChordApp(App):
             synced = result.get("syncedLyrics")
             if synced:
                 lines = lyrics_mod.parse_synced(synced)
+        source = ""
+        plain_body = ""
+        if result:
+            source = str(result.get("provider") or result.get("source") or "")
+            plain_body = str(result.get("plainLyrics") or "")
+            if not lines and plain_body and result.get("_plain_only"):
+                pass
+            elif lines and not result.get("syncedLyrics"):
+                lines = []
+        try:
+            wbw = str(store.load_config().get("word_by_word", "on")).lower() != "off"
+        except Exception:
+            wbw = True
+        if lines and wbw:
+            lines = lyrics_mod.fake_word_times(lines)
+        self.lyrics_source_pending = source
+        self.lyrics_plain_pending = plain_body if not lines else ""
         self.call_from_thread(self._apply_lyrics, key, lines)
         if not self._cover_art_on():
             return
@@ -2165,6 +2207,8 @@ class BitChordApp(App):
     def _apply_lyrics(self, key: str, lines: list[dict]) -> None:
         if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
             self.lyrics_lines = lines
+            self.lyrics_source = getattr(self, "lyrics_source_pending", "") or ""
+            self.lyrics_plain = getattr(self, "lyrics_plain_pending", "") or ""
             self._lyrics_loaded = True
 
     def _apply_cover(self, key: str, art) -> None:
@@ -2442,7 +2486,9 @@ class BitChordApp(App):
             self.set_note("nothing is playing")
             return
         if self.lyrics_track_key == track.cache_key and self._lyrics_loaded:
-            self.push_screen(NowPlayingScreen(self, track, lines=list(self.lyrics_lines)))
+            scr = NowPlayingScreen(self, track, lines=list(self.lyrics_lines), plain_body=getattr(self, 'lyrics_plain', '') or '')
+            scr.lyrics_source = getattr(self, 'lyrics_source', '') or ''
+            self.push_screen(scr)
             return
         self.set_note("looking up lyrics…")
         self.run_worker(self._lyrics_worker, thread=True, exclusive=True, group="lyrics")
@@ -2466,7 +2512,9 @@ class BitChordApp(App):
         lines = lyrics_mod.parse_synced(synced) if synced else []
         body = lyrics_mod.render(result)
         self.call_from_thread(self.set_note, "")
-        self.call_from_thread(self.push_screen, NowPlayingScreen(self, track, lines=lines, plain_body=body))
+        scr2 = NowPlayingScreen(self, track, lines=lines, plain_body=body)
+        scr2.lyrics_source = getattr(self, 'lyrics_source', '') or ''
+        self.call_from_thread(self.push_screen, scr2)
 
     def action_show_queue(self) -> None:
         self._set_sidebar_current("queue")

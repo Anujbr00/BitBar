@@ -34,3 +34,14 @@ Started. Decisions log below. I add to this file after each step.
 - Note: 6 old `#hints` failures appeared in a wider run. They check status
   text in `#hints`, but status now lives in `#toast` (earlier fix). Not
   caused by Step 1. I will note them; fix only if they are real app bugs.
+
+## Step 2 — lyrics provider chain (done)
+- Chain order: YouTube timed -> syncedlyrics(enhanced) -> LRCLIB direct -> plain last.
+- YouTube: `get_watch_playlist` -> find `MPLYt...` browseId -> `get_lyrics(browseId, timestamps=True)`.
+- Match: cleaned title (strip "(From ...)", brackets, "feat.", "- Lyrical", "(Official Audio)"),
+  artist in result, duration within 5s else reject (-999).
+- Fake word timing by character share when a line has no word times.
+- Source label "Lyrics · <provider>" in main box and Now Playing. Plain lyrics labelled "(unsynced)".
+- Settings: `lyrics_provider` (auto/ytmusic/syncedlyrics/lrclib), `word_by_word` on/off.
+- Disk cache reused (lyrics-<key>.json next to art cache).
+- Check: tests.test_lyrics_step2 + test_lyrics: 18 OK. Live LRCLIB probe recorded above if run.
