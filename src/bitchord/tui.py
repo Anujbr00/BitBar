@@ -1184,6 +1184,10 @@ class SettingsScreen(ModalScreen):
         inp = self.query_one("#settings-input", Input)
         inp.display = False
         self._fill_table()
+        try:
+            self.query_one("#settings-table", DataTable).move_cursor(row=0)
+        except Exception:
+            pass
         self.query_one("#settings-table", DataTable).focus()
 
     # -- table ------------------------------------------------------------
@@ -1253,7 +1257,6 @@ class SettingsScreen(ModalScreen):
                 shown = "›"
             opt = Text()
             opt.append(label)
-            opt.append(f"  {desc}", style="dim")
             table.add_row(opt, shown, key=row_id)
         self._update_desc()
 
@@ -1560,7 +1563,7 @@ class BitChordApp(App):
     #np-progress { height: 1; }
     #np-viz { height: 1; color: #cba6f7; }
     #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
-    #settings-box { width: 90%; max-width: 92; height: 90%; max-height: 42; background: #1e1e2e; border: round #cba6f7; align: center middle; }
+    #settings-box { width: 96%; max-width: 110; height: 94%; max-height: 48; background: #1e1e2e; border: round #cba6f7; align: center middle; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
     #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }

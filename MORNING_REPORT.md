@@ -75,3 +75,13 @@ Started. Decisions log below. I add to this file after each step.
 - Shortcut shown on the right of each row. Esc closes. Enter runs action.
 - Intercepted at app level via on_key so the focused search input cannot swallow it.
 - Check: tests.test_palette_step5: 2 OK.
+
+## Step 6 — settings (done)
+- Every row shows a value: toggles as [x]/[ ], choices as ‹ value ›, info as —.
+- Categories kept: Playback, Sources, Audio, Appearance, Lyrics, Keybinds, Advanced.
+- One dim description line per option in #settings-desc (inline desc removed from OPTION cell).
+- Exactly one row marked: table cursor starts at row 0 on mount.
+- Box centred and terminal-sized: 96% wide (max 110), 94% high (max 48), screen aligns centre middle.
+- cover_art (auto/on/off) and art_mode (auto/kitty/sixel/blocks/none) in Appearance.
+- lyrics_provider (auto/ytmusic/syncedlyrics/lrclib) and word_by_word (on/off) in Lyrics.
+- Check: tests.test_settings_step6 OK.
