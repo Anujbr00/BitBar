@@ -344,7 +344,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("enter")
             await pilot.pause()
             self.assertIsNone(app.engine.current)
-            self.assertIn("not songs", str(app.query_one("#hints").render()))
+            self.assertIn("not songs", str(app.query_one("#toast").render()) + str(app.query_one("#hints").render()))
 
     async def test_escape_goes_back_to_the_home_lists(self) -> None:
         app = self.app()
@@ -398,7 +398,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.engine.config["eq"], "bass")
             self.assertEqual(store.load_config()["eq"], "bass")
-            self.assertIn("Bass", str(app.query_one("#hints").render()))
+            self.assertIn("Bass", str(app.query_one("#toast").render()) + str(app.query_one("#hints").render()))
 
     async def test_sleep_choices_are_offered_and_start_the_timer(self) -> None:
         app = self.app()
@@ -449,7 +449,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertTrue(app.engine.stopped)
             self.assertEqual(app.engine.config["volume"], 100)  # put back after the fade
-            self.assertIn("stopped", str(app.query_one("#hints").render()))
+            self.assertIn("stopped", str(app.query_one("#toast").render()) + str(app.query_one("#hints").render()))
 
     async def test_a_due_timer_starts_the_fade(self) -> None:
         app = self.app()

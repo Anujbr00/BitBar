@@ -488,3 +488,15 @@ def images_widget(data: bytes, width: int = 0, height: int = 0):
         return w
     except Exception:
         return None
+
+
+def _pil_pixels(data: bytes):
+    """Decode image bytes to a small pixel grid (for dominant colour)."""
+    try:
+        from PIL import Image
+        import io as _io
+        img = Image.open(_io.BytesIO(data)).convert("RGB")
+        img = img.resize((24, 24), _lanczos())
+        return [[img.getpixel((x, y)) for x in range(24)] for y in range(24)]
+    except Exception:
+        return []

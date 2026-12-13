@@ -55,7 +55,7 @@ class NowPlayingTests(TuiTests):
             screen._refresh()
             await pilot.pause()
             shown = _text(screen.query_one("#np-lyrics"))
-            self.assertIn("▌", shown)
+            self.assertIn("▸", shown)
             # Some current line is marked; earlier lines are dimmed text too.
             self.assertTrue(any(part in shown for part in ("line zero", "line one", "line two")))
 

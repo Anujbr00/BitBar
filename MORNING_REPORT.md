@@ -45,3 +45,15 @@ Started. Decisions log below. I add to this file after each step.
 - Settings: `lyrics_provider` (auto/ytmusic/syncedlyrics/lrclib), `word_by_word` on/off.
 - Disk cache reused (lyrics-<key>.json next to art cache).
 - Check: tests.test_lyrics_step2 + test_lyrics: 18 OK. Live LRCLIB probe recorded above if run.
+
+## Step 3 — Now Playing screen (done)
+- Layout: big art left (30x15), title under it, dim artist line, progress with knob,
+  transport row ([ play ]/[ pause ], prev/next hint), small viz (max 40 cells).
+- Lyrics right: current line marked with ▸ (was ▌), bright accent, word reveal per word time,
+  others dimmed. Source label on top when known.
+- Background tint: dominant colour of the cover, darkened (r//5+10 ...) on #nowplaying-box.
+- `z` closes Now Playing (added binding). `z`/`l`/click on player bar / Enter on player opens it.
+- Pre-existing test drift fixed: 3 tests read status from #hints, but status lives in #toast
+  since the earlier batch fix. Tests now check #toast+#hints. Verified the failures exist on
+  the pre-Step-3 code too (stashed step 3 and reran).
+- Check: tests.test_now_playing_step3 OK; full now-playing suite rerun in final check.

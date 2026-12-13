@@ -602,6 +602,7 @@ class NowPlayingScreen(ModalScreen):
         Binding("s", "shuffle", "Shuffle", show=False),
         Binding("r", "repeat", "Repeat", show=False),
         Binding("l", "close", "Back", show=False),
+        Binding("z", "close", "Back", show=False),
     ]
 
     def __init__(self, app_ref, track: Track | None, lines=None, plain_body: str = "") -> None:
@@ -620,7 +621,9 @@ class NowPlayingScreen(ModalScreen):
                 yield Static("", id="np-cover", markup=False)
                 yield Static("", id="np-lyrics")
             yield Static(f"  {title}", id="np-title")
+            yield Static("", id="np-artist")
             yield Static("", id="np-progress")
+            yield Static("  |<  [ play ]  >|", id="np-transport")
             yield Static("", id="np-viz")
             yield Static("  space play · ←/→ seek 5s · +/- vol · s shuffle · r repeat · esc back", id="np-hint")
 
@@ -630,8 +633,29 @@ class NowPlayingScreen(ModalScreen):
             cached = store.cover_bytes(self.track.video_id) if self.track.video_id else b""
             art = art_mod.render_url_bytes(cached, 30, 15, seed) if cached else art_mod.placeholder(seed, 30, 15)
             self.query_one("#np-cover", Static).update(art)
+            self._apply_tint(cached or b"")
         self._refresh()
         self._timer = self.set_interval(0.1, self._refresh)
+
+    def _apply_tint(self, data: bytes) -> None:
+        try:
+            pixels = art_mod.gradient_pixels("x", 8, 8) if not data else art_mod._pil_pixels(data)  # type: ignore[attr-defined]
+        except Exception:
+            pixels = []
+        tint = "#1e1e2e"
+        try:
+            if pixels:
+                dom = art_mod.dominant_colour(pixels)
+                r, g, b = int(dom[1:3], 16), int(dom[3:5], 16), int(dom[5:7], 16)
+                # Darken the dominant colour so it can sit behind white text.
+                tint = "#%02x%02x%02x" % (r // 5 + 10, g // 5 + 10, b // 5 + 8)
+        except Exception:
+            tint = "#1e1e2e"
+        try:
+            self.query_one("#nowplaying-box", Vertical).styles.background = tint
+        except Exception:
+            pass
+        self._tint = tint
 
     def _engine(self):
         return getattr(self.app_ref, "engine", None)
@@ -715,6 +739,17 @@ class NowPlayingScreen(ModalScreen):
                 if codec:
                     title_line.append(f"  [ {clean_text(codec)} ]", style="dim")
             self.query_one("#np-title", Static).update(title_line)
+            try:
+                artist_line = Text()
+                if track is not None:
+                    artist_line.append(clean_text(track.artist or ""), style="dim")
+                    if snap is not None and not snap.paused:
+                        artist_line.append("  playing", style="dim")
+                self.query_one("#np-artist", Static).update(artist_line)
+                play_label = "[ pause ]" if (snap is not None and not snap.paused) else "[ play ]"
+                self.query_one("#np-transport", Static).update(f"  |<  {play_label}  >|   space play/pause  n next  p prev")
+            except Exception:
+                pass
             width = max(12, int(self.size.width or 80) - 10)
             bar = _progress_text(position, total, width)
             pline = Text()
@@ -728,7 +763,8 @@ class NowPlayingScreen(ModalScreen):
             self.query_one("#np-progress", Static).update(pline)
             playing = bool(snap is not None and not snap.paused)
             volume = int(snap.volume) if snap is not None else 100
-            self.query_one("#np-viz", Static).update(_visualizer_text(width, time.time(), playing, volume))
+            viz_w = max(12, min(40, width // 3))
+            self.query_one("#np-viz", Static).update("  " + _visualizer_text(viz_w, time.time(), playing, volume))
         except Exception:
             pass
 
@@ -1408,6 +1444,8 @@ class BitChordApp(App):
     #np-cover { width: 30; height: 100%; }
     #np-lyrics { width: 1fr; height: 100%; padding: 0 0 0 2; }
     #np-title { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
+    #np-artist { height: 1; color: #6c7086; }
+    #np-transport { height: 1; color: #cdd6f4; padding: 0 0 0 1; }
     #np-progress { height: 1; }
     #np-viz { height: 1; color: #cba6f7; }
     #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
