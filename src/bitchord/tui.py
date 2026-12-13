@@ -1661,6 +1661,11 @@ class BitChordApp(App):
                 break
         empty = self.query_one("#home-empty", Static)
         recent.display = True
+        try:
+            width = max(30, int(self.size.width or 100) - 28)
+            self.query_one("#recent-title", Static).update(_rule("RECENTLY PLAYED", width))
+        except Exception:
+            pass
         self.query_one("#recent-title").display = True
         if not self.home_tracks:
             empty.update("Nothing played yet — press / to search. Type a song name above and press enter.")
@@ -1691,12 +1696,12 @@ class BitChordApp(App):
                 _t = "▶ " + _t
             picks.add_row(_t, clean_text(track.artist), format_duration(track.duration), key=str(number))
         picks.display = True
-        label = f"QUICK PICKS · {title.upper()}" if title else "JUMP BACK IN"
-        # Keep the user-facing label containing the home title for grep/tests.
-        shown = f"Made for you · {title}" if title else "JUMP BACK IN"
         try:
-            self.query_one("#picks-title", Static).update(f"  {shown}")
+            width = max(30, int(self.size.width or 100) - 28)
+            self.query_one("#picks-title", Static).update(_rule("JUMP BACK IN", width) + (f" · Made for you · {clean_text(title)}" if title else ""))
             self.query_one("#picks-title").display = True
+            if title:
+                self.query_one("#picks-note", Static).update(f"  Made for you · {clean_text(title)}")
         except Exception:
             pass
         self._build_pick_cards(tracks)
