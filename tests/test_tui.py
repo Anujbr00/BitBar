@@ -1,0 +1,486 @@
+"""Headless tests for the Textual interface. Skipped when textual is not installed."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from bitchord import store
+from bitchord.queue import Track
+
+try:
+    from bitchord import tui as tui_mod
+except ImportError:  # textual is an optional extra
+    tui_mod = None
+
+
+class FakeEngine:
+    """Records commands; never touches mpv."""
+
+    def __init__(self) -> None:
+        from bitchord.queue import Queue
+
+        self.queue = Queue()
+        self.config = {"volume": 100, "eq": "flat"}
+        self.mpv = None
+        self.loaded_at = 0.0
+        self.finished = False
+        self.toggled = 0
+        self.seeks: list[float] = []
+        self.stopped = False
+        self.cached_id: str | None = None
+        self.upgrade_mode = "on"
+        self.upgrade_state = ""
+        self.upgrade_addon = ""
+        self.pending: dict | None = None
+        self.applied = 0
+
+    def source_label(self) -> str:
+        if self.upgrade_state == "done" and self.upgrade_addon:
+            return f"YouTube + {self.upgrade_addon}"
+        return "YouTube"
+
+    def toggle_upgrade(self) -> str:
+        self.upgrade_mode = "off" if self.upgrade_mode != "off" else "on"
+        return self.upgrade_mode
+
+    def apply_pending_upgrade(self) -> bool:
+        if self.pending is None:
+            return False
+        self.pending = None
+        self.applied += 1
+        return True
+
+    def start(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    @property
+    def current(self) -> Track | None:
+        return self.queue.current
+
+    def play(self, track: Track) -> None:
+        self.queue.add(track)
+        self.queue.index = len(self.queue) - 1
+
+    def enqueue(self, track: Track) -> None:
+        self.queue.add(track)
+
+    def jump(self, position: int) -> Track | None:
+        return self.queue.jump(position)
+
+    def next_track(self) -> Track | None:
+        return self.queue.next()
+
+    def prev_track(self) -> Track | None:
+        return self.queue.prev()
+
+    def toggle(self) -> bool:
+        self.toggled += 1
+        return True
+
+    def seek(self, seconds: float) -> None:
+        self.seeks.append(seconds)
+
+    def set_volume(self, volume: int) -> int:
+        self.config["volume"] = max(0, min(130, int(volume)))
+        return self.config["volume"]
+
+    def take_note(self) -> str:
+        return ""
+
+    def apply_eq(self, preset: str) -> None:
+        self.config["eq"] = preset
+
+    def stop_playback(self) -> None:
+        self.stopped = True
+
+    def snapshot(self):
+        return tui_mod.Snapshot(
+            current=self.current,
+            volume=self.config["volume"],
+            queue_length=len(self.queue),
+            queue_index=self.queue.index,
+            idle=self.current is None,
+            cached=self.cached_id is not None,
+            quality=self.current.quality if self.current else "",
+            upgrade_state=self.upgrade_state,
+            upgrade_addon=self.upgrade_addon,
+        )
+
+
+SONGS = [
+    Track(video_id="aaa", title="Instant Crush", artist="Daft Punk", duration=337),
+    Track(video_id="bbb", title="Get Lucky", artist="Daft Punk", duration=369),
+]
+
+
+@unittest.skipIf(tui_mod is None, "textual is not installed (optional tui extra)")
+class TuiTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Keep the tests away from the real config, history and now-playing file.
+        self.tmp = tempfile.mkdtemp()
+        self.old = {key: os.environ.get(key) for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "config")
+        os.environ["XDG_DATA_HOME"] = os.path.join(self.tmp, "data")
+
+    def tearDown(self) -> None:
+        for key, value in self.old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def app(self, home=None) -> "tui_mod.BitChordApp":
+        return tui_mod.BitChordApp(
+            search_fn=lambda query, limit=20, kind="songs": list(SONGS),
+            engine=FakeEngine(),
+            home_fn=home or (lambda limit=8: ("", [])),
+        )
+
+    def leave_search_box(self, app) -> None:
+        """The box has the cursor at home; move it to a list so keys work."""
+        app.query_one("#recent").focus()
+
+    async def test_boots_with_columns_and_hints(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#results")
+            self.assertEqual(len(table.columns), 6)
+            self.assertIn("BitChord", str(app.query_one("#brand").render()))
+            self.assertIn("quit", str(app.query_one("#hints").render()))
+            self.assertEqual(app.theme, "bitchord-ink")
+
+    async def test_search_fills_the_table(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("/")
+            app.query_one("#search").value = "daft punk"
+            await pilot.press("enter")
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            table = app.query_one("#results")
+            self.assertEqual(table.row_count, 2)
+            self.assertEqual(app.tracks[0].title, "Instant Crush")
+
+    async def test_enter_plays_and_space_pauses(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.show_tracks(list(SONGS))
+            await pilot.pause()
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            self.assertEqual(app.engine.queue.current.video_id, "bbb")
+            await pilot.press("space")
+            await pilot.pause()
+            self.assertEqual(app.engine.toggled, 1)
+
+    async def test_next_and_previous_keys(self) -> None:
+        app = self.app()
+        app.engine.queue.extend(list(SONGS))
+        app.engine.queue.index = 0
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            await pilot.press("]")
+            await pilot.pause()
+            self.assertEqual(app.engine.current.video_id, "bbb")
+            await pilot.press("[")
+            await pilot.pause()
+            self.assertEqual(app.engine.current.video_id, "aaa")
+
+    async def test_seek_keys_move_ten_seconds(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            await pilot.press(">")
+            await pilot.press("<")
+            await pilot.pause()
+            self.assertEqual(app.engine.seeks, [10, -10])
+
+    async def test_queue_and_theme_keys(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        app.engine.enqueue(SONGS[1])
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            await pilot.press(",")
+            await pilot.pause()
+            self.assertEqual(app.theme, "bitchord-black")
+            await pilot.press("shift+q")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, tui_mod.QueueScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, tui_mod.QueueScreen)
+
+    async def test_s_key_toggles_the_upgrade_and_not_the_source(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            await pilot.press("s")
+            await pilot.pause()
+            self.assertFalse(app.upgrade_on)
+            self.assertIn("upgrade: off", str(app.query_one("#tagline").render()))
+            await pilot.press("s")
+            await pilot.pause()
+            self.assertTrue(app.upgrade_on)
+            self.assertIn("upgrade: on", str(app.query_one("#tagline").render()))
+
+    async def test_search_uses_youtube_even_with_an_addon_saved(self) -> None:
+        from bitchord import addons
+
+        addons.save_addons([addons.Addon(name="Test Addon", id="t", base="http://127.0.0.1:9/token")])
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            with mock.patch.object(tui_mod.addons, "search_tracks") as addon_search:
+                await pilot.press("/")
+                app.query_one("#search").value = "daft punk"
+                await pilot.press("enter")
+                await pilot.pause()
+                await asyncio.sleep(0.1)
+                await pilot.pause()
+                addon_search.assert_not_called()
+            self.assertEqual([track.video_id for track in app.tracks], ["aaa", "bbb"])
+            self.assertTrue(all(track.source == "ytmusic" for track in app.tracks))
+            table = app.query_one("#results")
+            self.assertEqual(table.get_row_at(0)[5], "YouTube")
+
+    async def test_home_lists_history_newest_first_without_duplicates(self) -> None:
+        store.add_history(SONGS[0])
+        store.add_history(SONGS[1])
+        store.add_history(SONGS[0])
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#recent")
+            self.assertEqual(table.row_count, 2)
+            self.assertEqual(table.get_row_at(0)[0], "Instant Crush")
+            self.assertEqual(table.get_row_at(1)[0], "Get Lucky")
+            self.assertEqual(app.home_tracks[0].video_id, "aaa")
+
+    async def test_an_empty_home_shows_one_line_and_does_not_crash(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            self.assertEqual(app.query_one("#recent").row_count, 0)
+            self.assertIn("Type a song name", str(app.query_one("#home-empty").render()))
+            self.assertFalse(app.query_one("#made").display)
+            self.assertIn("no list", str(app.query_one("#made-note").render()))
+
+    async def test_made_for_you_lists_what_youtube_gives(self) -> None:
+        app = self.app(home=lambda limit=8: ("Listen again", list(SONGS)))
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            table = app.query_one("#made")
+            self.assertTrue(table.display)
+            self.assertEqual(table.row_count, 2)
+            self.assertIn("Listen again", str(app.query_one("#made-title").render()))
+
+    async def test_tabs_default_to_songs_and_switch_with_keys(self) -> None:
+        calls: list[str] = []
+
+        def search(query, limit=20, kind="songs"):
+            calls.append(kind)
+            return list(SONGS)
+
+        app = tui_mod.BitChordApp(search_fn=search, engine=FakeEngine(), home_fn=lambda limit=8: ("", []))
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            self.assertEqual(app.kind, "songs")
+            self.assertIn("Songs", str(app.query_one("#tabs").render()))
+            await pilot.press("/")
+            app.query_one("#search").value = "die with a smile"
+            await pilot.press("enter")
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            self.assertEqual(calls[-1], "songs")
+            self.leave_search_box(app)
+            await pilot.press("right")
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            self.assertEqual(app.kind, "videos")
+            self.assertEqual(calls[-1], "videos")
+            await pilot.press("3")
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            self.assertEqual(app.kind, "albums")
+            self.assertEqual(calls[-1], "albums")
+
+    async def test_an_empty_album_shows_a_dash(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("/")
+            app.query_one("#search").value = "daft punk"
+            await pilot.press("enter")
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            row = app.query_one("#results").get_row_at(0)
+            self.assertEqual(row[3], "-")
+
+    async def test_a_browse_row_does_not_start_playback(self) -> None:
+        app = self.app()
+        browse = [Track("UC123", "An Artist", album="", playable=False)]
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.show_tracks(browse)
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsNone(app.engine.current)
+            self.assertIn("not songs", str(app.query_one("#hints").render()))
+
+    async def test_escape_goes_back_to_the_home_lists(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("/")
+            app.query_one("#search").value = "daft punk"
+            await pilot.press("enter")
+            await pilot.pause()
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            self.assertFalse(app.query_one("#home").display)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertTrue(app.query_one("#home").display)
+
+    async def test_the_bar_names_youtube_then_youtube_and_the_addon(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.tick()
+            await pilot.pause()
+            before = str(app.query_one("#now").render())
+            self.assertIn("YouTube", before)
+            self.assertNotIn("+", before)
+            app.engine.upgrade_state = "done"
+            app.engine.upgrade_addon = "Test Addon"
+            app.engine.current.quality = "flac 16/44"
+            app.tick()
+            await pilot.pause()
+            after = str(app.query_one("#now").render())
+            self.assertIn("YouTube + Test Addon", after)
+            self.assertIn("flac 16/44", after)
+            self.assertIn("Test Addon", str(app.query_one("#tagline").render()))
+
+    async def test_u_accepts_a_waiting_upgrade(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        app.engine.upgrade_mode = "ask"
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            app.engine.pending = {"url": "http://x/stream.flac"}
+            await pilot.press("u")
+            await pilot.pause()
+            self.assertEqual(app.engine.applied, 1)
+
+    async def test_eq_key_cycles_and_saves(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            await pilot.press("e")
+            await pilot.pause()
+            self.assertEqual(app.engine.config["eq"], "bass")
+            self.assertEqual(store.load_config()["eq"], "bass")
+            self.assertIn("Bass", str(app.query_one("#hints").render()))
+
+    async def test_sleep_choices_are_offered_and_start_the_timer(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            self.assertIsNone(app.sleep_deadline)
+            self.leave_search_box(app)
+            await pilot.press("t")
+            await pilot.pause()
+            table = app.screen.query_one("#sleep-table")
+            self.assertEqual(table.row_count, 4)
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsNotNone(app.sleep_deadline)
+            left = app.sleep_deadline - time.monotonic()
+            self.assertGreater(left, 14 * 60)
+            self.assertLessEqual(left, 15 * 60 + 1)
+
+    async def test_sleep_timer_can_be_stopped(self) -> None:
+        app = self.app()
+        app.set_sleep(30)
+        async with app.run_test(size=(100, 30)) as pilot:
+            self.leave_search_box(app)
+            await pilot.press("t")
+            await pilot.pause()
+            table = app.screen.query_one("#sleep-table")
+            self.assertEqual(table.get_row_at(0)[0], "Stop the timer")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsNone(app.sleep_deadline)
+
+    async def test_sleep_option_starts_from_the_command_line(self) -> None:
+        app = tui_mod.BitChordApp(
+            search_fn=lambda query, limit=20, kind="songs": list(SONGS), engine=FakeEngine(), sleep_minutes=45
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.tick()
+            await pilot.pause()
+            self.assertIsNotNone(app.sleep_deadline)
+            self.assertIn("sleep", str(app.query_one("#controls").render()).lower())
+
+    async def test_fade_lowers_the_volume_then_stops_and_restores(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            with mock.patch.object(tui_mod.extras, "FADE_SECONDS", 0):
+                await app.fade_and_stop()
+            await pilot.pause()
+            self.assertTrue(app.engine.stopped)
+            self.assertEqual(app.engine.config["volume"], 100)  # put back after the fade
+            self.assertIn("stopped", str(app.query_one("#hints").render()))
+
+    async def test_a_due_timer_starts_the_fade(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            with mock.patch.object(tui_mod.extras, "FADE_SECONDS", 0):
+                app.sleep_deadline = time.monotonic() - 1
+                app.tick()
+                await pilot.pause()
+                await asyncio.sleep(0.1)
+                await pilot.pause()
+            self.assertIsNone(app.sleep_deadline)
+            self.assertTrue(app.engine.stopped)
+
+    async def test_cached_marker_shows_in_the_player_bar(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.engine.cached_id = "aaa"
+            app.tick()
+            await pilot.pause()
+            self.assertIn("cached", str(app.query_one("#now").render()).lower())
+            self.assertIn("cached", str(app.query_one("#now").render()))
+
+    async def test_now_playing_file_is_written_for_status(self) -> None:
+        app = self.app()
+        app.engine.play(SONGS[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.tick()
+            await pilot.pause()
+            state = store.load_now(max_age=15)
+            self.assertIsNotNone(state)
+            self.assertEqual(state["title"], "Instant Crush")
+            self.assertEqual(state["artist"], "Daft Punk")

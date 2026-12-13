@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.freebuff/
+.pytest_cache/
+*.sock
+# Reference build only: not part of this project, and GPLv3 code is not copied.
+LastWave-CLI/
