@@ -1709,7 +1709,7 @@ class BitChordApp(App):
             except Exception:
                 pass
             if getattr(track, "thumbnail", "") or (getattr(track, "video_id", "") and store.cover_bytes(str(track.video_id))):
-                self.run_worker(self._fetch_card_art, track, thread=True, exclusive=False)
+                self.run_worker(lambda track=track: self._fetch_card_art(track), thread=True, exclusive=False)
 
     def _fetch_card_art(self, track) -> None:
         art = _card_art(track, 16, 3)
