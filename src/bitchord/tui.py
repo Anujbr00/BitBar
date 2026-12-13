@@ -2086,15 +2086,43 @@ class BitChordApp(App):
             self.cover_ascii = str(art.plain) if hasattr(art, "plain") else ""
             self.cover_track_key = key
             try:
-                mode = str((self.engine.config if self.engine else store.load_config()).get("accent_mode", "dynamic")).lower()
+                # Store first: the test engine carries {} so its own config
+                # would hide a saved "fixed" choice forever.
+                mode = str(store.load_config().get("accent_mode", "dynamic")).lower()
+                if mode == "dynamic" and self.engine is not None and isinstance(getattr(self.engine, "config", None), dict) and "accent_mode" in self.engine.config:
+                    mode = str(self.engine.config.get("accent_mode", "dynamic")).lower()
             except Exception:
                 mode = "dynamic"
             if mode == "dynamic":
                 acc = self._accent_from_text(art)
                 if acc:
                     self.dynamic_accent = acc
+                    self._apply_accent()
             if getattr(self, "cover_box_main", None) is not None and self._cover_art_on():
                 self.cover_box_main.update(art or "")
+
+    def _apply_accent(self) -> None:
+        """Push the dynamic accent into the live widgets.
+
+        The border, progress handle, selected rows and the Now Playing
+        marker all read ``self.dynamic_accent``. Textual CSS does not take
+        a runtime colour by itself, so we set the styles that matter here
+        and let the next draw pick the colour up.
+        """
+        acc = self.dynamic_accent or "#cba6f7"
+        for selector in ("#player", "#nowplaying-box"):
+            try:
+                widget = self.query_one(selector)
+            except Exception:
+                continue
+            try:
+                widget.styles.border = ("round", acc)
+            except Exception:
+                pass
+        try:
+            self.query_one("#np-viz").styles.color = acc
+        except Exception:
+            pass
 
     def _accent_from_text(self, art) -> str:
         try:
