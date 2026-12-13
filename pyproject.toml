@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bitchord-cli"
+version = "0.1.0"
+description = "BitChord for the terminal: search and play YouTube Music"
+readme = "README.md"
+license = { text = "GPL-3.0-only" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+bitchord = "bitchord.cli:main"
+
+[project.optional-dependencies]
+# The full-screen interface (`bitchord tui`). The rest works without these.
+tui = ["textual>=8", "rich>=13"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bitchord"]

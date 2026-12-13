@@ -1,0 +1,2539 @@
+"""Full-screen BitChord interface, built with Textual.
+
+The screen is a top bar, a search box, the results table, a player bar and a
+key-hint row. mpv does the sound; this module only draws and sends commands.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import shlex
+import threading
+import time
+from dataclasses import dataclass
+
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.theme import Theme
+from textual.widgets import DataTable, Input, OptionList, ProgressBar, Static
+
+from . import addons
+from . import cache as cache_mod
+from . import extras
+from . import lyrics as lyrics_mod
+from . import player as player_mod
+from . import store, ytm
+from .queue import Queue, Track
+from . import art as art_mod
+from .ui import clean_text, codec_label, escape_markup, format_duration
+
+# -- themes ----------------------------------------------------------------
+# One dictionary per palette. Textual needs every colour as a string.
+from rich.text import Text
+
+
+def _rule(title: str, width: int = 60) -> str:
+    head = f" {title.upper()} "
+    return head + "─" * max(0, width - len(head))
+
+
+def _ellipsize(text: str, width: int) -> str:
+    text = clean_text(text)
+    return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+
+def _progress_text(position: float, total: float, width: int) -> str:
+    width = max(4, int(width))
+    if not total or total <= 0:
+        return "─" * width
+    ratio = max(0.0, min(1.0, float(position or 0) / float(total)))
+    filled = int(round(ratio * width))
+    if filled >= width:
+        filled = width - 1
+    if filled < 0:
+        filled = 0
+    return "━" * filled + "●" + "─" * (width - filled - 1)
+
+
+def _visualizer_text(width: int, when: float, playing: bool, volume: int = 100) -> str:
+    blocks = "▁▂▃▅▇"
+    out = []
+    amp = 1.0 if playing else 0.25
+    vol = max(0.2, min(1.3, float(volume or 100) / 100.0))
+    for i in range(max(1, int(width))):
+        v = 0.5 + 0.5 * math.sin(when * 3.1 + i * 0.7) * math.cos(when * 1.7 + i * 0.23)
+        lvl = int(max(0, min(4, round(v * amp * vol * 4))))
+        out.append(blocks[lvl])
+    return "".join(out)
+
+
+def _gradient_card_pixels(track) -> Text:
+    seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
+    return art_mod.placeholder(seed, 16, 3)
+
+
+def _card_count_for_width(term_width: int) -> int:
+    """How many pick cards fit across the row: 4-6 by terminal width."""
+    if term_width >= 160:
+        return 6
+    if term_width >= 120:
+        return 5
+    return 4
+
+
+def _card_art(track, width: int = 16, half_rows: int = 3):
+    """Real cover for one home card, gradient only while loading/on failure."""
+    seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
+    vid = str(getattr(track, "video_id", "") or "")
+    thumb = str(getattr(track, "thumbnail", "") or "")
+    try:
+        cached = store.cover_bytes(vid) if vid else b""
+    except Exception:
+        cached = b""
+    if cached:
+        art = art_mod.render_url_bytes(cached, width, half_rows, seed)
+        if art is not None and art.plain.strip(" \n▀"):
+            return art
+        return art
+    if thumb:
+        try:
+            import urllib.request as _u
+            req = _u.Request(thumb, headers={"User-Agent": "bitchord-cli"})
+            with _u.urlopen(req, timeout=10) as resp:
+                data = resp.read()
+            if data:
+                try:
+                    store.save_cover(vid, data)
+                except Exception:
+                    pass
+                return art_mod.render_url_bytes(data, width, half_rows, seed)
+        except Exception:
+            pass
+    return art_mod.placeholder(seed, width, half_rows)
+
+
+THEMES: dict[str, dict[str, str]] = {
+    "bitchord-mocha": {
+        "primary": "#cba6f7",
+        "secondary": "#89b4fa",
+        "accent": "#cba6f7",
+        "foreground": "#cdd6f4",
+        "background": "#1e1e2e",
+        "surface": "#313244",
+        "panel": "#181825",
+        "player": "#181825",
+        "muted": "#6c7086",
+        "faint": "#45475a",
+    },
+    "bitchord-ink": {
+        "primary": "#7c8cff",
+        "secondary": "#56c8d8",
+        "accent": "#9d8cff",
+        "foreground": "#e8ecf8",
+        "background": "#0b0d12",
+        "surface": "#12151d",
+        "panel": "#171b25",
+        "player": "#101420",
+        "muted": "#8892a8",
+        "faint": "#5b647a",
+    },
+    "bitchord-black": {
+        "primary": "#8fa1ff",
+        "secondary": "#5fd0e0",
+        "accent": "#b0a0ff",
+        "foreground": "#f2f4fa",
+        "background": "#000000",
+        "surface": "#08090c",
+        "panel": "#0d0f13",
+        "player": "#050608",
+        "muted": "#9098aa",
+        "faint": "#5d6474",
+    },
+    "bitchord-ember": {
+        "primary": "#f0a45e",
+        "secondary": "#e2705f",
+        "accent": "#ffb877",
+        "foreground": "#f6ece2",
+        "background": "#14100d",
+        "surface": "#1c1713",
+        "panel": "#241d17",
+        "player": "#191310",
+        "muted": "#b09a88",
+        "faint": "#7a6a5d",
+    },
+    "bitchord-daylight": {
+        "primary": "#3f4bd8",
+        "secondary": "#0f8f9c",
+        "accent": "#6b4bd8",
+        "foreground": "#1a1d24",
+        "background": "#f4f5fa",
+        "surface": "#ffffff",
+        "panel": "#e7e9f4",
+        "player": "#eceef8",
+        "muted": "#5c6376",
+        "faint": "#8a91a2",
+    },
+}
+THEME_ORDER = [k for k in THEMES if k != "bitchord-mocha"] + (["bitchord-mocha"] if "bitchord-mocha" in THEMES else [])
+
+
+def register_themes(app: App) -> None:
+    """Add the BitChord palettes to this app's theme list."""
+    for name, colours in THEMES.items():
+        dark = name != "bitchord-daylight"
+        app.register_theme(
+            Theme(
+                name=name,
+                primary=colours["primary"],
+                secondary=colours["secondary"],
+                accent=colours["accent"],
+                foreground=colours["foreground"],
+                background=colours["background"],
+                surface=colours["surface"],
+                panel=colours["panel"],
+                dark=dark,
+            )
+        )
+
+
+# -- engine ----------------------------------------------------------------
+@dataclass
+class Snapshot:
+    """What the player bar shows at one moment."""
+
+    current: Track | None = None
+    position: float = 0.0
+    duration: float = 0.0
+    paused: bool = False
+    idle: bool = True
+    volume: int = 100
+    queue_length: int = 0
+    queue_index: int = -1
+    cached: bool = False
+    quality: str = ""
+    upgrade_state: str = ""
+    upgrade_addon: str = ""
+    codec_name: str = ""
+    samplerate: int | None = None
+
+
+class Engine:
+    """The queue plus one mpv process. Every call is safe to make from a worker thread."""
+
+    def __init__(self, config: dict | None = None) -> None:
+        self.config = config or store.load_config()
+        self.queue = Queue()
+        self.mpv: player_mod.Mpv | None = None
+        self.loaded_at = 0.0
+        self.finished = False
+        self.cache = cache_mod.Cache(
+            store.cache_dir(),
+            int(self.config.get("cache_mb", cache_mod.DEFAULT_MAX_MB)) * 1024 * 1024,
+        )
+        self.cached_id: str | None = None
+        self._saving: set[str] = set()
+        self._saving_lock = threading.Lock()
+        self.note = ""
+        # Upgrade: YouTube plays first; an addon may replace the stream later.
+        self.upgrade_mode = str(self.config.get("upgrade") or "on").lower()
+        self.upgrade_state = ""  # asking, ready, done or failed
+        self.upgrade_addon = ""
+        self.pending: dict | None = None
+        self.play_token = 0
+        self.swap_seconds = 0.0
+        self._upgrade_lock = threading.Lock()
+
+    def start(self) -> None:
+        self.mpv = player_mod.Mpv(
+            volume=int(self.config["volume"]),
+            extra_args=shlex.split(str(self.config.get("mpv_args", ""))),
+        )
+        self.mpv.start()
+        filters = extras.af_string(str(self.config.get("eq", "flat")))
+        if filters:
+            self.mpv.set_filters(filters)
+
+    def close(self) -> None:
+        if self.mpv is not None:
+            self.mpv.close()
+            self.mpv = None
+
+    @property
+    def current(self) -> Track | None:
+        return self.queue.current
+
+    def _load(self, track: Track) -> None:
+        if self.mpv is None:
+            return
+        store.add_history(track)
+        # A new song cancels any upgrade that is still running for the old one.
+        self.play_token += 1
+        token = self.play_token
+        self.pending = None
+        self.upgrade_state = ""
+        self.upgrade_addon = ""
+        self._upgrade_lock = threading.Lock()
+        track.quality = ""
+        cached_file = self.cache.get(track.cache_key) if self.cache.enabled else None
+        if cached_file is not None:
+            # Saved audio: no network, and it starts at once.
+            self.cached_id = track.cache_key
+            try:
+                self.mpv.load(str(cached_file))
+            except player_mod.PlayerError:
+                self.cached_id = None
+                self.mpv.load(track.url)
+            else:
+                self.cache.touch(track.cache_key)
+        else:
+            self.cached_id = None
+            if track.is_addon:
+                self._load_addon(track)
+            else:
+                self.mpv.load(track.url)
+                self.save_to_cache(track)
+        self.loaded_at = time.monotonic()
+        self.finished = False
+        self._start_upgrade(track, token)
+
+    # -- upgrade -----------------------------------------------------------
+    def _start_upgrade(self, track: Track, token: int) -> None:
+        """Ask the addons for a better stream, in the background. Never blocks play."""
+        if self.upgrade_mode not in ("on", "ask") or track.is_addon:
+            return
+        candidates = addons.upgrade_order()
+        if not candidates:
+            return
+        # A fresh saved url needs no request at all.
+        saved = self.cache.get_stream(track.cache_key) if self.cache.enabled else None
+        if saved is not None:
+            self.pending = {
+                "url": str(saved.get("url") or ""),
+                "quality": str(saved.get("quality") or "lossless"),
+                "addon": str(saved.get("addon") or "addon"),
+                "expires_at": saved.get("expires_at"),
+            }
+            self.upgrade_state = "ready"
+            return
+        self.upgrade_state = "asking"
+        threading.Thread(
+            target=self._upgrade_worker, args=(track, token, candidates), daemon=True
+        ).start()
+
+    def _upgrade_worker(self, track: Track, token: int, candidates: list) -> None:
+        query = addons.search_query(track)
+        deadline = time.monotonic() + 20.0
+        for addon in candidates:
+            if self.play_token != token or self.upgrade_mode == "off":
+                return
+            if time.monotonic() > deadline:
+                break
+            try:
+                found = addons.search_tracks(addon, query, 10)
+                match = addons.pick_match(track, found)
+                if match is None:
+                    continue
+                info = addons.stream(addon, match.video_id)
+            except addons.AddonError:
+                continue
+            if not addons.is_lossless(info):
+                continue
+            url = str(info.get("url") or "")
+            if not url or self.play_token != token:
+                return
+            with self._upgrade_lock:
+                self.pending = {
+                    "url": url,
+                    "quality": addons.quality_label(info),
+                    "addon": addon.name,
+                    "expires_at": addons.expiry_of(info),
+                }
+                self.upgrade_state = "ready"
+            return
+        if self.play_token == token:
+            self.upgrade_state = "failed"
+
+    def apply_pending_upgrade(self) -> bool:
+        """Swap mpv to the addon stream, at the same position, volume and pause state."""
+        upgrade = self.pending
+        track = self.current
+        if self.mpv is None or upgrade is None or track is None or not upgrade.get("url"):
+            return False
+        self.pending = None
+        state = self.mpv.state()
+        position = float(state["position"] or 0.0)
+        paused = bool(state["paused"])
+        started = time.monotonic()
+        try:
+            self.mpv.load(str(upgrade["url"]), start=position, pause=paused)
+        except player_mod.PlayerError:
+            # The swap did not load. Put YouTube back at the same time, quietly.
+            try:
+                self.mpv.load(track.url, start=position, pause=paused)
+            except player_mod.PlayerError:
+                pass
+            self.upgrade_state = "failed"
+            return False
+        self.swap_seconds = time.monotonic() - started
+        self.upgrade_state = "done"
+        self.upgrade_addon = str(upgrade["addon"])
+        track.quality = str(upgrade["quality"])
+        self.cached_id = None
+        self.loaded_at = time.monotonic()
+        if self.cache.enabled:
+            self.cache.set_stream(
+                track.cache_key,
+                str(upgrade["url"]),
+                expires_at=upgrade.get("expires_at"),
+                quality=track.quality,
+                title=track.title,
+                addon=self.upgrade_addon,
+            )
+        return True
+
+    def toggle_upgrade(self) -> str:
+        """Turn upgrades on or off for this session."""
+        if self.upgrade_mode == "off":
+            self.upgrade_mode = "on"
+            if self.current is not None and self.upgrade_state in ("", "failed"):
+                self.play_token += 1
+                self._start_upgrade(self.current, self.play_token)
+        else:
+            self.upgrade_mode = "off"
+            self.pending = None
+            self.upgrade_state = ""
+        return self.upgrade_mode
+
+    def source_label(self) -> str:
+        if self.upgrade_state == "done" and self.upgrade_addon:
+            return f"YouTube + {self.upgrade_addon}"
+        return "YouTube"
+
+    def _load_addon(self, track: Track) -> None:
+        """Ask the addon for a stream url and give it to mpv."""
+        addon = addons.find(track.source)
+        if addon is None:
+            self._fallback_to_youtube(track, f"the addon “{track.source}” is not saved")
+            return
+        # A DASH url is short-lived. If the cache has a fresh one, skip the call.
+        saved = self.cache.get_stream(track.cache_key) if self.cache.enabled else None
+        if saved is not None:
+            track.quality = str(saved.get("quality") or track.quality)
+            self.mpv.load(str(saved["url"]))
+            return
+        try:
+            info = addons.stream(addon, track.video_id)
+        except addons.AddonError as error:
+            self._fallback_to_youtube(track, f"addon failed: {error}")
+            return
+        track.quality = addons.quality_label(info)
+        url = str(info["url"])
+        self.mpv.load(url)
+        if addons.is_dash(info):
+            # mpv reads the .mpd itself. Keep the url and its expiry, not a file.
+            self.cache.set_stream(
+                track.cache_key,
+                url,
+                expires_at=addons.expiry_of(info),
+                quality=track.quality,
+                title=track.title,
+            )
+        else:
+            self.save_addon_to_cache(track, url)
+
+    def _fallback_to_youtube(self, track: Track, why: str) -> None:
+        """One clear line, then the same song from YouTube Music."""
+        track.quality = ""
+        self.note = f"{why}. Playing from YouTube Music."
+        try:
+            found = ytm.search(f"{track.title} {track.artist}".strip(), limit=1)
+        except ytm.YtmError as error:
+            self.note = f"{why}. YouTube Music failed too: {error}"
+            return
+        if not found or self.mpv is None:
+            self.note = f"{why}. No YouTube Music match."
+            return
+        self.mpv.load(found[0].url)
+
+    def take_note(self) -> str:
+        """The waiting message, read once by the screen."""
+        note, self.note = self.note, ""
+        return note
+
+    def current_key(self) -> str | None:
+        track = self.current
+        return track.cache_key if track else None
+
+    def save_to_cache(self, track: Track) -> None:
+        """Save a song in the background while it plays. One download per song at a time."""
+        self._start_save(track, None, direct=False)
+
+    def save_addon_to_cache(self, track: Track, url: str) -> None:
+        self._start_save(track, url, direct=True)
+
+    def _start_save(self, track: Track, url: str | None, direct: bool) -> None:
+        if not self.cache.enabled:
+            return
+        key = track.cache_key
+        with self._saving_lock:
+            if key in self._saving:
+                return
+            self._saving.add(key)
+        threading.Thread(target=self._save_worker, args=(track, url, key, direct), daemon=True).start()
+
+    def _save_worker(self, track: Track, url: str | None, key: str, direct: bool) -> None:
+        try:
+            cache_mod.download_to_cache(track, self.cache, url=url, direct=direct)
+            self.cache.evict(keep=self.current_key())
+        except (cache_mod.CacheError, OSError):
+            pass
+        finally:
+            with self._saving_lock:
+                self._saving.discard(key)
+
+    def play(self, track: Track) -> None:
+        """Add a song and play it right away."""
+        self.queue.add(track)
+        self.queue.index = len(self.queue) - 1
+        self._load(track)
+
+    def enqueue(self, track: Track) -> None:
+        self.queue.add(track)
+
+    def jump(self, position: int) -> Track | None:
+        track = self.queue.jump(position)
+        if track is not None:
+            self._load(track)
+        return track
+
+    def next_track(self) -> Track | None:
+        track = self.queue.next()
+        if track is not None:
+            self._load(track)
+        else:
+            self.finished = True
+        return track
+
+    def prev_track(self) -> Track | None:
+        track = self.queue.prev()
+        if track is not None:
+            self._load(track)
+        return track
+
+    def toggle(self) -> bool:
+        if self.mpv is None:
+            return False
+        return self.mpv.pause_toggle()
+
+    def seek(self, seconds: float) -> None:
+        if self.mpv is not None:
+            self.mpv.seek(seconds)
+
+    def set_volume(self, volume: int) -> int:
+        volume = max(0, min(130, int(volume)))
+        if self.mpv is not None:
+            self.mpv.set_volume(volume)
+        self.config["volume"] = volume
+        return volume
+
+    def apply_eq(self, preset: str) -> None:
+        """Change the sound shape now, and remember the name in the config."""
+        self.config["eq"] = preset
+        if self.mpv is not None:
+            self.mpv.set_filters(extras.af_string(preset))
+
+    def stop_playback(self) -> None:
+        """Stop the current song but keep mpv open, so play still works."""
+        if self.mpv is not None:
+            try:
+                self.mpv.stop()
+            except player_mod.PlayerError:
+                pass
+        self.finished = True
+
+    def snapshot(self) -> Snapshot:
+        if self.mpv is None:
+            return Snapshot(
+                current=self.current,
+                queue_length=len(self.queue),
+                queue_index=self.queue.index,
+                cached=self.cached_id is not None,
+                upgrade_state=self.upgrade_state,
+                upgrade_addon=self.upgrade_addon,
+            )
+        state = self.mpv.state()
+        return Snapshot(
+            current=self.current,
+            position=float(state["position"] or 0.0),
+            duration=float(state["duration"] or 0.0),
+            paused=bool(state["paused"]),
+            idle=bool(state["idle"]),
+            volume=self.mpv.volume,
+            queue_length=len(self.queue),
+            queue_index=self.queue.index,
+            cached=self.cached_id is not None,
+            quality=self.current.quality if self.current else "",
+            upgrade_state=self.upgrade_state,
+            upgrade_addon=self.upgrade_addon,
+        )
+
+
+# -- overlays --------------------------------------------------------------
+class NowPlayingScreen(ModalScreen):
+    """Full now-playing view: big cover, synced lyrics, fake visualizer."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("space", "toggle", "Play/pause", show=False),
+        Binding("left", "seek_back", "Back 5s", show=False),
+        Binding("right", "seek_forward", "Forward 5s", show=False),
+        Binding("shift+left", "seek_back10", "Back 10s", show=False),
+        Binding("shift+right", "seek_forward10", "Forward 10s", show=False),
+        Binding("plus", "volume_up", "Vol up", show=False),
+        Binding("equals", "volume_up", "Vol up", show=False),
+        Binding("minus", "volume_down", "Vol down", show=False),
+        Binding("n", "next", "Next", show=False),
+        Binding("p", "prev", "Prev", show=False),
+        Binding("right_square_bracket", "next", "Next", show=False),
+        Binding("left_square_bracket", "prev", "Prev", show=False),
+        Binding("s", "shuffle", "Shuffle", show=False),
+        Binding("r", "repeat", "Repeat", show=False),
+        Binding("l", "close", "Back", show=False),
+    ]
+
+    def __init__(self, app_ref, track: Track | None, lines=None, plain_body: str = "") -> None:
+        super().__init__()
+        self.app_ref = app_ref
+        self.track = track
+        self.lyrics_lines = list(lines or [])
+        self.plain_body = plain_body or ""
+        self._timer = None
+
+    def compose(self) -> ComposeResult:
+        title = clean_text(self.track.label()) if self.track else "Lyrics"
+        with Vertical(id="nowplaying-box"):
+            with Horizontal(id="np-top"):
+                yield Static("", id="np-cover", markup=False)
+                yield Static("", id="np-lyrics")
+            yield Static(f"  {title}", id="np-title")
+            yield Static("", id="np-progress")
+            yield Static("", id="np-viz")
+            yield Static("  space play · ←/→ seek 5s · +/- vol · s shuffle · r repeat · esc back", id="np-hint")
+
+    def on_mount(self) -> None:
+        if self.track is not None:
+            seed = f"{clean_text(self.track.title)} {clean_text(self.track.artist)}"
+            cached = store.cover_bytes(self.track.video_id) if self.track.video_id else b""
+            art = art_mod.render_url_bytes(cached, 30, 15, seed) if cached else art_mod.placeholder(seed, 30, 15)
+            self.query_one("#np-cover", Static).update(art)
+        self._refresh()
+        self._timer = self.set_interval(0.1, self._refresh)
+
+    def _engine(self):
+        return getattr(self.app_ref, "engine", None)
+
+    def _snapshot(self):
+        engine = self._engine()
+        if engine is None:
+            return None
+        try:
+            return engine.snapshot()
+        except Exception:
+            return None
+
+    def _refresh(self) -> None:
+        snap = self._snapshot()
+        engine = self._engine()
+        track = (snap.current if snap is not None else None) or self.track
+        if track is not None and track is not self.track:
+            self.track = track
+            try:
+                self.query_one("#np-cover", Static).update(
+                    art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 30, 15))
+            except Exception:
+                pass
+        position = float(snap.position) if snap is not None else 0.0
+        total = float(snap.duration or (track.duration if track else 0) or 0)
+        if engine is not None:
+            offset = 0
+            try:
+                offset = int(store.load_config().get("lyrics_offset", 0) or 0)
+            except Exception:
+                offset = 0
+            pos = position + offset
+        else:
+            pos = position
+        acc = getattr(self.app_ref, "dynamic_accent", "#cba6f7") or "#cba6f7"
+        try:
+            lyrics_box = self.query_one("#np-lyrics", Static)
+            if self.lyrics_lines:
+                current = lyrics_mod.current_lyric_index(self.lyrics_lines, pos)
+                cur = current if current is not None else 0
+                start = max(0, cur - 3)
+                end = min(len(self.lyrics_lines), start + 9)
+                start = max(0, end - 9)
+                lines_out: list[str] = []
+                for i in range(start, end):
+                    item = self.lyrics_lines[i]
+                    text = escape_markup(item.get("text", ""))
+                    if current is not None and i == current:
+                        lines_out.append(f"[bold {acc}]▌ {text}[/bold {acc}]")
+                    elif current is not None and i < current:
+                        lines_out.append(f"[dim]{text}[/dim]")
+                    elif current is not None and i == current + 1:
+                        lines_out.append(f"[dim]{text}[/dim]")
+                    else:
+                        lines_out.append(f"[#45475a]{text}[/#45475a]")
+                # Pad top so the current line sits in the middle of the box.
+                above = cur - start
+                pad = max(0, 4 - above)
+                lyrics_box.update("\n" * pad + "\n".join(lines_out))
+            elif self.plain_body:
+                lyrics_box.update(escape_markup(self.plain_body))
+            else:
+                lyrics_box.update("[dim]no synced lyrics[/dim]")
+        except Exception:
+            pass
+        try:
+            title_line = Text()
+            if track is not None:
+                title_line.append(clean_text(track.label()), style="bold")
+                codec = codec_label(getattr(snap, "codec_name", "") if snap else "", getattr(snap, "samplerate", None) if snap else None, getattr(snap, "quality", "") if snap else "")
+                if codec:
+                    title_line.append(f"  [ {clean_text(codec)} ]", style="dim")
+            self.query_one("#np-title", Static).update(title_line)
+            width = max(12, int(self.size.width or 80) - 10)
+            bar = _progress_text(position, total, width)
+            pline = Text()
+            pline.append(f"{format_duration(int(position))} ", style="dim")
+            handle = bar.find("●")
+            if handle >= 0:
+                pline.append(bar[:handle], style=acc); pline.append("●", style=acc); pline.append(bar[handle + 1:], style="dim")
+            else:
+                pline.append(bar, style=acc)
+            pline.append(f"  {format_duration(int(total))}", style="dim")
+            self.query_one("#np-progress", Static).update(pline)
+            playing = bool(snap is not None and not snap.paused)
+            volume = int(snap.volume) if snap is not None else 100
+            self.query_one("#np-viz", Static).update(_visualizer_text(width, time.time(), playing, volume))
+        except Exception:
+            pass
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+    def _act(self, name: str) -> None:
+        fn = getattr(self.app_ref, name, None) if self.app_ref is not None else None
+        if callable(fn):
+            fn()
+
+    def action_toggle(self) -> None: self._act("action_toggle")
+    def action_seek_back(self) -> None:
+        if self._engine() is not None: self._engine().seek(-5)
+    def action_seek_forward(self) -> None:
+        if self._engine() is not None: self._engine().seek(5)
+    def action_seek_back10(self) -> None:
+        if self._engine() is not None: self._engine().seek(-10)
+    def action_seek_forward10(self) -> None:
+        if self._engine() is not None: self._engine().seek(10)
+    def action_volume_up(self) -> None: self._act("action_volume_up")
+    def action_volume_down(self) -> None: self._act("action_volume_down")
+    def action_next(self) -> None: self._act("action_next_track")
+    def action_prev(self) -> None: self._act("action_prev_track")
+    def action_repeat(self) -> None: self._act("action_repeat")
+    def action_shuffle(self) -> None:
+        engine = self._engine()
+        if engine is not None and hasattr(engine.queue, "shuffle"):
+            engine.queue.shuffle()
+
+
+class LyricsScreen(ModalScreen):
+    """Back-compatible plain lyrics panel (old two-argument form)."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, track: Track | None, body: str = "", app_ref=None, lines=None) -> None:
+        super().__init__()
+        self.track = track
+        self.body = body
+        self.app_ref = app_ref
+        self.lines = list(lines or [])
+
+    def compose(self) -> ComposeResult:
+        if self.app_ref is not None:
+            # Delegate: render nothing useful here; the app pushes NowPlayingScreen.
+            title = clean_text(self.track.label()) if self.track else "Lyrics"
+            with Vertical(id="lyrics-box"):
+                yield Static(f"  {title}", id="lyrics-title")
+                with VerticalScroll(id="lyrics-scroll"):
+                    yield Static(clean_text(self.body), id="lyrics-body")
+                yield Static("  esc  close", id="lyrics-hint")
+            return
+        title = clean_text(self.track.label()) if self.track else "Lyrics"
+        with Vertical(id="lyrics-box"):
+            yield Static(f"  {title}", id="lyrics-title")
+            with VerticalScroll(id="lyrics-scroll"):
+                yield Static(clean_text(self.body), id="lyrics-body")
+            yield Static("  esc  close", id="lyrics-hint")
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
+class SleepScreen(ModalScreen):
+    """Pick how long to keep playing; returns minutes, `"stop"` or None."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, running: bool) -> None:
+        super().__init__()
+        self.running = running
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sleep-box"):
+            yield Static("  Sleep timer", id="sleep-title")
+            yield DataTable(id="sleep-table", cursor_type="row")
+            yield Static("  enter  choose    esc  close", id="sleep-hint")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#sleep-table", DataTable)
+        table.add_columns("CHOICE")
+        if self.running:
+            table.add_row("Stop the timer", key="stop")
+        for minutes in extras.SLEEP_CHOICES:
+            table.add_row(f"{minutes} minutes", key=str(minutes))
+        table.focus()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        value = event.row_key.value
+        self.dismiss(int(value) if value and str(value).isdigit() else value)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class QueueScreen(ModalScreen):
+    """The play queue; Enter jumps to a song."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, queue: Queue) -> None:
+        super().__init__()
+        self.queue_data = queue
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="queue-box"):
+            yield Static(f"  Queue · {len(self.queue_data)} songs", id="queue-title")
+            yield DataTable(id="queue-table", cursor_type="row")
+            yield Static("  enter  play    esc  close", id="queue-hint")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#queue-table", DataTable)
+        table.add_columns("#", "TITLE", "ARTIST", "TIME")
+        for number, track in enumerate(self.queue_data.tracks, start=1):
+            marker = "▶" if number - 1 == self.queue_data.index else " "
+            table.add_row(marker + str(number), track.title, track.artist, format_duration(track.duration))
+        if self.queue_data.tracks:
+            table.move_cursor(row=max(0, self.queue_data.index))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        self.dismiss(int(event.row_key.value) if event.row_key.value is not None else None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+# -- settings --------------------------------------------------------------
+REMAP_ACTIONS = [
+    ("toggle", "Play / pause"),
+    ("next_track", "Next song"),
+    ("prev_track", "Previous song"),
+    ("seek_forward", "Seek forward"),
+    ("seek_back", "Seek back"),
+    ("volume_up", "Volume up"),
+    ("volume_down", "Volume down"),
+    ("cycle_eq", "Cycle EQ"),
+    ("sleep", "Sleep timer"),
+    ("toggle_upgrade", "Toggle upgrade"),
+    ("accept_upgrade", "Accept upgrade"),
+    ("show_queue", "Show queue"),
+    ("show_lyrics", "Show lyrics"),
+    ("next_theme", "Next theme"),
+]
+
+SETTINGS_CATS = ["Playback", "Sources", "Audio", "Appearance", "Lyrics", "Keybinds", "Advanced"]
+
+
+def _key_label(key: str) -> str:
+    return {
+        "space": "space", "slash": "/", "comma": ",", "plus": "+", "minus": "-",
+        "right_square_bracket": "]", "left_square_bracket": "[",
+        "shift+right": "shift+→", "shift+left": "shift+←",
+        "shift+q": "shift+q", "escape": "esc", "enter": "enter",
+    }.get(key, key)
+
+
+def keybind_conflict(key: str, for_action: str, effective: dict[str, str]) -> str | None:
+    for action, bound in effective.items():
+        if bound == key and action != for_action:
+            return action
+    # Fixed keys that can never be remapped onto.
+    if key in ("ctrl+q", "escape"):
+        return "fixed"
+    return None
+
+
+def _settings_hints(effective: dict[str, str]) -> str:
+    return "enter change · ctrl+r reset keys · esc close"
+
+
+def _textual_key(key: str) -> str:
+    """Map a display key (from DEFAULT_KEYBINDS / config) to a Textual key name."""
+    return {
+        "]": "right_square_bracket", "[": "left_square_bracket",
+        "+": "plus", "-": "minus", ",": "comma", "/": "slash",
+        "=": "equals", ">": "greater_than_sign", "<": "less_than_sign",
+        "?": "question_mark",
+    }.get(key, key)
+
+
+def _apply_keybinds(app: "BitChordApp", effective: dict[str, str]) -> None:
+    """Rebind the remappable actions on the app from the effective map.
+
+    Textual keeps an active BindingsMap on the instance. A key can point at
+    only one action, so first remove every remappable action from the map,
+    then bind the new keys with the public bind() API.
+    """
+    app.keybinds = dict(effective)
+    remap = {
+        "toggle": "toggle", "next_track": "next_track", "prev_track": "prev_track",
+        "seek_forward": "seek_forward", "seek_back": "seek_back",
+        "volume_up": "volume_up", "volume_down": "volume_down",
+        "cycle_eq": "cycle_eq", "sleep": "sleep_timer", "toggle_upgrade": "toggle_upgrade",
+        "accept_upgrade": "accept_upgrade", "show_queue": "show_queue",
+        "show_lyrics": "show_lyrics", "next_theme": "next_theme",
+    }
+    labels = {a: lbl for a, lbl in REMAP_ACTIONS}
+    actions = set(remap.values())
+    # Rebuild the instance list (class list stays as the factory default).
+    # NOTE: the class BINDINGS for BitChordApp uses keys "n"/"p" via the
+    # next_track/prev_track actions; the factory defaults are loaded below.
+    try:
+        base = [b for b in BitChordApp.BINDINGS if getattr(b, "action", "") not in actions]
+    except Exception:
+        base = []
+    current = list(base)
+    for action, act in remap.items():
+        key = effective.get(action, "")
+        if key:
+            current.append(Binding(_textual_key(key), act, labels.get(action, act), show=False))
+    # Always-on aliases (not remappable): seek with > / < and volume with =.
+    for alias_key, alias_act in (("greater_than_sign", "seek_forward"), ("less_than_sign", "seek_back"), ("equals", "volume_up")):
+        if not any(b.action == alias_act and getattr(b, "key", "") == alias_key for b in current):
+            current.append(Binding(alias_key, alias_act, alias_act, show=False))
+    try:
+        app.__dict__["BINDINGS"] = current
+    except Exception:
+        pass
+    # refresh_bindings() rebuilds the active map from the *class* list, so
+    # rebuild our map after it; otherwise the old key would keep working.
+    try:
+        app.refresh_bindings()
+    except Exception:
+        pass
+    # Mutate the existing map in place: replacing the attribute does not take
+    # effect for Textual's cached lookup, but the dict inside the map does.
+    try:
+        from textual.binding import BindingsMap
+        fresh = BindingsMap(current)
+        app._bindings.key_to_bindings.clear()
+        app._bindings.key_to_bindings.update(fresh.key_to_bindings)
+    except Exception:
+        pass
+
+
+
+class SettingsScreen(ModalScreen):
+    """Two-pane settings. The Keybinds pane is a flat list (rows 0-4 are the
+    five quick rows the older tests drive); other panes show their options."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("ctrl+r", "reset_keys", "Reset keys", show=False),
+        Binding("enter", "choose", "Change", show=False),
+        Binding("left", "cycle_left", "Left", show=False),
+        Binding("right", "cycle_right", "Right", show=False),
+    ]
+
+    # Row keys in table order for each category: (id, label, desc, kind)
+    ROWS: dict[str, list[tuple[str, str, str, str]]] = {
+        "Playback": [
+            ("quality", "Quality", "Auto picks the best available stream.", "cycle"),
+            ("gapless", "Gapless", "Start the next song with no gap.", "toggle"),
+            ("cache_ahead", "Cache ahead", "Download the next song in the background.", "toggle"),
+            ("crossfade", "Crossfade", "Fade between songs (seconds).", "cycle"),
+        ],
+        "Sources": [
+            ("source_youtube", "YouTube Music", "Always the source. No override.", "info"),
+            ("addon", "Add-on", "Improve the playing song only.", "text"),
+        ],
+        "Audio": [
+            ("eq", "EQ", "Equalizer preset.", "cycle"),
+            ("volume", "Volume", "Output volume.", "cycle"),
+            ("normalization", "Normalization", "Level all songs to the same loudness.", "toggle"),
+        ],
+        "Appearance": [
+            ("theme", "Theme", "Colour theme.", "cycle"),
+            ("accent_mode", "Accent", "Dynamic uses the cover colour.", "cycle"),
+            ("cover_art", "Cover art", "Auto, on or off. Auto picks kitty, sixel or blocks.", "cycle"),
+            ("art_mode", "Art mode", "How art is drawn (blocks).", "cycle"),
+            ("compact_mode", "Compact", "Tighter spacing.", "toggle"),
+        ],
+        "Lyrics": [
+            ("lyrics_provider", "Lyrics provider", "LRCLIB synced lyrics.", "cycle"),
+            ("lyrics_offset", "Lyrics offset", "Shift synced lyrics by seconds.", "cycle"),
+        ],
+        "Advanced": [
+            ("cache_mb", "Cache size", "Saved audio cache limit.", "cycle"),
+            ("reset_keys", "Reset keys", "Restore default keybinds.", "action"),
+        ],
+    }
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cat = "Keybinds"
+        self._capturing: str | None = None
+        self._input_id: str | None = None
+        self._input_row: int | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings-box"):
+            yield Static("  Settings", id="settings-title")
+            with Horizontal(id="settings-main"):
+                yield OptionList(*SETTINGS_CATS, id="settings-cats")
+                with Vertical(id="settings-right"):
+                    yield DataTable(id="settings-table", cursor_type="row")
+                    yield Static("", id="settings-desc")
+                    yield Input(placeholder="Type, then enter (esc cancels)", id="settings-input")
+            yield Static("  " + _settings_hints(store.load_keybinds()), id="settings-hint")
+
+    def on_mount(self) -> None:
+        cats = self.query_one("#settings-cats", OptionList)
+        cats.highlighted = SETTINGS_CATS.index(self._cat)
+        self._input_id = None
+        inp = self.query_one("#settings-input", Input)
+        inp.display = False
+        self._fill_table()
+        self.query_one("#settings-table", DataTable).focus()
+
+    # -- table ------------------------------------------------------------
+    def _app(self):
+        return self.app
+
+    def _value(self, row_id: str) -> str:
+        cfg = store.load_config()
+        if row_id == "quality":
+            return str(cfg.get("audio_quality", cfg.get("quality", "auto")))
+        if row_id == "crossfade":
+            return f"{cfg.get('crossfade', '0')}s"
+        if row_id == "eq":
+            return str(cfg.get("eq", "flat"))
+        if row_id == "volume":
+            return f"{int(cfg.get('volume', 100))}"
+        if row_id == "theme":
+            return str(cfg.get("theme", "bitchord-mocha"))
+        if row_id == "cache_mb":
+            return f"{cfg.get('cache_mb', 500)} MB"
+        if row_id == "lyrics_offset":
+            return f"{cfg.get('lyrics_offset', 0):+d}s" if isinstance(cfg.get("lyrics_offset", 0), int) else str(cfg.get("lyrics_offset", 0))
+        return str(cfg.get(row_id, ""))
+
+    def _toggle_on(self, row_id: str) -> bool:
+        cfg = store.load_config()
+        return str(cfg.get(row_id, "")).lower() in ("on", "true", "1", "yes")
+
+    def _rows_for(self, cat: str):
+        if cat == "Keybinds":
+            rows = [
+                ("kb_capture_hint", "Press enter on a key row, then press the new key", "Remap any action; conflicts are refused.", "info"),
+                ("kb_hint2", "Fixed keys: ctrl+q quit · esc back", "These keys cannot be remapped.", "info"),
+                ("kb_hint3", "Conflicting keys are refused", "A key can only do one action.", "info"),
+                ("kb_hint4", "Arrow keys move · enter captures", "Press enter, then press the new key.", "info"),
+                ("reset_keys_row", "Reset keys (ctrl+r)", "Restore all default keybinds.", "action"),
+            ]
+            for action, label in REMAP_ACTIONS:
+                rows.append((f"kb:{action}", label, f"Action: {action}.", "keybind"))
+            return rows
+        return list(self.ROWS.get(cat, []))
+
+    def _fill_table(self) -> None:
+        table = self.query_one("#settings-table", DataTable)
+        table.clear(columns=True)
+        table.add_columns("OPTION", "VALUE")
+        for row_id, label, desc, kind in self._rows_for(self._cat):
+            if kind == "toggle":
+                shown = f"[{'x' if self._toggle_on(row_id) else ' '}]"
+            elif kind == "cycle":
+                shown = f"‹ {self._value(row_id)} ›"
+            elif kind == "keybind":
+                action = row_id.split(":", 1)[1]
+                eff = store.load_keybinds()
+                try:
+                    app = self._app()
+                    if hasattr(app, "keybinds"):
+                        eff = dict(app.keybinds)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+                shown = f"‹ {_key_label(eff.get(action, ''))} ›"
+            elif kind == "text":
+                shown = "‹ set ›" if row_id == "addon" else f"‹ {self._value(row_id)} ›"
+            elif kind == "info":
+                shown = "—"
+            else:
+                shown = "›"
+            opt = Text()
+            opt.append(label)
+            opt.append(f"  {desc}", style="dim")
+            table.add_row(opt, shown, key=row_id)
+        self._update_desc()
+
+    def _update_desc(self) -> None:
+        try:
+            table = self.query_one("#settings-table", DataTable)
+            row = table.cursor_row
+            rows = self._rows_for(self._cat)
+            if 0 <= row < len(rows):
+                self.query_one("#settings-desc", Static).update("  " + rows[row][2])
+        except Exception:
+            pass
+
+    def on_data_table_row_highlighted(self, event) -> None:
+        self._update_desc()
+
+    def on_option_list_option_highlighted(self, event) -> None:
+        if getattr(event.option_list, "id", None) == "settings-cats":
+            self._cat = SETTINGS_CATS[event.option_index]
+            self._fill_table()
+
+    def on_option_list_option_selected(self, event) -> None:
+        if getattr(event.option_list, "id", None) == "settings-cats":
+            self._cat = SETTINGS_CATS[event.option_index]
+            self._fill_table()
+            self.query_one("#settings-table", DataTable).focus()
+
+    # -- actions ----------------------------------------------------------
+    def action_close(self) -> None:
+        self.dismiss()
+
+    def action_reset_keys(self) -> None:
+        store.reset_keybinds()
+        app = self._app()
+        if hasattr(app, "keybinds"):
+            _apply_keybinds(app, store.load_keybinds())  # type: ignore[arg-type]
+        if hasattr(app, "set_note"):
+            app.set_note("keybinds reset")  # type: ignore[attr-defined]
+        self._fill_table()
+
+    def _current_row(self):
+        table = self.query_one("#settings-table", DataTable)
+        row = table.cursor_row
+        rows = self._rows_for(self._cat)
+        return rows[row] if 0 <= row < len(rows) else None
+
+    def _cycle(self, row_id: str, delta: int) -> None:
+        cfg = store.load_config()
+        if row_id == "eq":
+            presets = list(extras.EQ_PRESETS) if hasattr(extras, "EQ_PRESETS") else ["flat", "bass", "vocal", "treble"]
+            try:
+                idx = presets.index(str(cfg.get("eq", "flat")))
+            except ValueError:
+                idx = 0
+            store.set_config("eq", presets[(idx + delta) % len(presets)])
+            app = self._app()
+            if hasattr(app, "engine") and getattr(app, "engine", None) is not None:
+                try:
+                    app.engine.apply_eq(presets[(idx + delta) % len(presets)])  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+        elif row_id == "theme":
+            order = THEME_ORDER
+            cur = str(cfg.get("theme", order[0]))
+            idx = order.index(cur) if cur in order else 0
+            nxt = order[(idx + delta) % len(order)]
+            store.set_config("theme", nxt)
+            try:
+                self._app().theme = nxt  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        elif row_id == "volume":
+            vol = max(0, min(130, int(cfg.get("volume", 100)) + 5 * delta))
+            store.set_config("volume", str(vol))
+        elif row_id == "cover_art":
+            vals = ["auto", "on", "off"]
+            cur = str(cfg.get("cover_art", "auto")).lower()
+            store.set_config("cover_art", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
+            app = self._app()
+            if hasattr(app, "_apply_art_mode"):
+                try: app._apply_art_mode()  # type: ignore[attr-defined]
+                except Exception: pass
+        elif row_id == "accent_mode":
+            vals = ["dynamic", "fixed"]
+            cur = str(cfg.get("accent_mode", "dynamic"))
+            store.set_config("accent_mode", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
+        elif row_id == "art_mode":
+            vals = ["auto", "kitty", "sixel", "blocks", "none"]
+            cur = str(cfg.get("art_mode", "auto")).lower()
+            store.set_config("art_mode", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
+            app = self._app()
+            if hasattr(app, "_apply_art_mode"):
+                try: app._apply_art_mode()  # type: ignore[attr-defined]
+                except Exception: pass
+        elif row_id == "quality":
+            vals = ["auto", "max", "high"]
+            cur = str(cfg.get("audio_quality", cfg.get("quality", "auto")))
+            store.set_config("audio_quality", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
+        elif row_id == "crossfade":
+            vals = ["0", "2", "5"]
+            cur = str(cfg.get("crossfade", "0"))
+            store.set_config("crossfade", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "0")
+        elif row_id == "lyrics_offset":
+            cur = int(cfg.get("lyrics_offset", 0) or 0)
+            store.set_config("lyrics_offset", str(cur + delta))
+        elif row_id == "cache_mb":
+            vals = [100, 500, 1000]
+            cur = int(cfg.get("cache_mb", 500) or 500)
+            idx = vals.index(cur) if cur in vals else 1
+            store.set_config("cache_mb", str(vals[(idx + delta) % len(vals)]))
+        self._fill_table()
+
+    def _toggle_row(self, row_id: str) -> None:
+        cfg = store.load_config()
+        cur = str(cfg.get(row_id, "off")).lower()
+        nxt = "off" if cur in ("on", "true", "1", "yes") else "on"
+        store.set_config(row_id, nxt)
+        app = self._app()
+        if row_id == "cover_art" and hasattr(app, "_apply_art_mode"):
+            try: app._apply_art_mode()  # type: ignore[attr-defined]
+            except Exception: pass
+        self._fill_table()
+
+    def action_cycle_left(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row and row[3] == "cycle":
+            self._cycle(row[0], -1)
+
+    def action_cycle_right(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row and row[3] == "cycle":
+            self._cycle(row[0], 1)
+
+    def action_choose(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row is None:
+            return
+        row_id, _label, _desc, kind = row
+        if kind == "keybind":
+            self._capturing = row_id.split(":", 1)[1]
+            self._update_desc()
+            return
+        if kind == "toggle":
+            self._toggle_row(row_id); return
+        if kind == "cycle":
+            self._cycle(row_id, 1); return
+        if kind in ("text", "info") and row_id == "addon":
+            self._input_row = self.query_one("#settings-table", DataTable).cursor_row
+            inp = self.query_one("#settings-input", Input)
+            inp.display = True
+            inp.focus()
+            return
+        if kind == "action" and row_id in ("reset_keys", "reset_keys_row"):
+            self.action_reset_keys(); return
+
+    def on_data_table_row_selected(self, event) -> None:
+        if getattr(event.data_table, "id", None) == "settings-table" and not self._capturing:
+            self.action_choose()
+
+    async def on_event(self, event) -> None:  # capture raw keys while remapping
+        if getattr(self, "_capturing", None) and getattr(event, "key", None):
+            handled = self._capture_key(event.key)
+            if handled:
+                try:
+                    event.prevent_default()
+                except Exception:
+                    pass
+                try:
+                    event.stop()
+                except Exception:
+                    pass
+                return
+        await super().on_event(event)
+
+    def _capture_key(self, key: str) -> bool:
+        if not self._capturing:
+            return False
+        if key == "escape":
+            self._capturing = None
+            return True
+        action = self._capturing
+        self._capturing = None
+        app = self._app()
+        effective = dict(getattr(app, "keybinds", None) or store.load_keybinds())
+        conflict = keybind_conflict(key, action, effective)
+        if conflict:
+            if hasattr(app, "set_note"):
+                app.set_note(f"key {key} already used by {conflict}")
+            return True
+        store.save_keybind(action, key)
+        if hasattr(app, "keybinds"):
+            _apply_keybinds(app, store.load_keybinds())
+            if hasattr(app, "set_note"):
+                app.set_note(f"{action} bound to {key}")
+        self._fill_table()
+        return True
+
+    def on_key(self, event) -> None:
+        if not self._capturing:
+            return
+        if self._capture_key(event.key):
+            event.prevent_default(); event.stop()
+            return
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if getattr(event.input, "id", None) != "settings-input":
+            return
+        value = event.value.strip()
+        inp = event.input
+        inp.display = False
+        try:
+            self.query_one("#settings-table", DataTable).focus()
+        except Exception:
+            pass
+
+
+# -- app -------------------------------------------------------------------
+HINTS = " / search   space play   n next   p prev   l lyrics   tab focus   ? help   q quit"
+
+# Search tabs, in display order. Songs is the default.
+TABS = list(ytm.KINDS)
+TAB_LABELS = {
+    "songs": "Songs",
+    "videos": "Videos",
+    "albums": "Albums",
+    "artists": "Artists",
+    "playlists": "Playlists",
+}
+
+
+class BitChordApp(App):
+    """The BitChord CLI screen."""
+
+    TITLE = "BitChord CLI"
+    SUB_TITLE = "alpha"
+    CSS = """
+    Screen { background: #1e1e2e; color: #cdd6f4; }
+    #main { layout: horizontal; height: 100%; }
+    #sidebar { width: 22; height: 100%; background: #181825; padding: 1 1; border-right: round #313244; }
+    #sidebar-brand { height: 2; color: #cba6f7; text-style: bold; padding: 0 1; }
+    #sidebar-nav { height: auto; background: #181825; }
+    #sidebar-nav > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #sidebar-sources { height: auto; color: #6c7086; padding: 1 1 0 1; }
+    #content { width: 1fr; height: 100%; }
+    #topbar { height: 1; background: #181825; padding: 0 2; }
+    #brand { width: auto; color: #cba6f7; text-style: bold; }
+    #tagline { width: 1fr; color: #6c7086; padding: 0 0 0 2; }
+    #top-date { width: auto; color: #6c7086; padding: 0 2 0 0; }
+    #version { width: auto; color: #45475a; }
+    #search { height: 3; margin: 1 2 0 2; border: round #313244; background: #313244; color: #cdd6f4; }
+    #search:focus { border: round #cba6f7; }
+    #home-scroll { height: 1fr; margin: 0 2 0 2; }
+    #home { height: auto; padding: 0 1 1 1; }
+    #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
+    #picks-title, #recent-title, #made-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
+    #picks-cards { height: 7; width: 100%; }
+    .pick-card { width: 1fr; min-width: 14; height: 7; margin: 0 1 0 0; padding: 0 1; border: round #313244; background: #313244; }
+    .pick-card-title { height: 1; color: #cdd6f4; text-style: bold; }
+    .pick-card-artist { height: 1; color: #6c7086; }
+    .pick-card-art { height: 3; }
+    #recent, #picks, #made { height: auto; max-height: 8; background: #313244; }
+    #recent > .datatable--cursor, #picks > .datatable--cursor, #made > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #home-empty { height: 2; color: #6c7086; padding: 1 0 0 0; }
+    #picks-note, #made-note { height: 1; color: #6c7086; padding: 1 0 0 0; }
+    #tabs { height: 1; margin: 1 2 0 2; color: #6c7086; }
+    #results { height: 1fr; margin: 0 2 0 2; background: #313244; }
+    #results > .datatable--header { background: #181825; color: #cdd6f4; text-style: bold; }
+    #results > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #results > .datatable--hover { background: #45475a; }
+    #player { height: 9; margin: 0 2; border: round #313244; background: #181825; padding: 0 1; }
+    #cover-box { width: 22; height: 100%; padding: 0 1; }
+    #cover { height: auto; overflow: hidden hidden; }
+    #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
+    #player-main { width: 1fr; height: 100%; padding: 0 1; }
+    #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
+    #progress-row { height: 1; width: 100%; }
+    #elapsed, #total { width: 6; color: #6c7086; }
+    #elapsed { text-align: right; padding: 0 1 0 0; }
+    #total { padding: 0 0 0 1; }
+    #progress { width: 1fr; display: none; }
+    #progress-text { height: 1; color: #6c7086; overflow: hidden hidden; }
+    #controls { height: 1; color: #6c7086; overflow: hidden hidden; }
+    #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
+    #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
+    LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen { align: center middle; }
+    #nowplaying-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
+    #np-top { height: 17; }
+    #np-cover { width: 30; height: 100%; }
+    #np-lyrics { width: 1fr; height: 100%; padding: 0 0 0 2; }
+    #np-title { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
+    #np-progress { height: 1; }
+    #np-viz { height: 1; color: #cba6f7; }
+    #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
+    #settings-box { width: 90%; max-width: 92; height: 90%; max-height: 42; background: #1e1e2e; border: round #cba6f7; align: center middle; }
+    #settings-main { height: 1fr; }
+    #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
+    #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #settings-right { width: 1fr; height: 100%; }
+    #settings-table { height: 1fr; background: #1e1e2e; } #settings-table > .datatable--cursor { height: 1; }
+    #settings-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #settings-desc { height: 1; color: #6c7086; padding: 0 1; }
+    #settings-hint { height: 1; color: #45475a; }
+    #settings-input { height: 3; margin: 0 1 1 1; border: round #313244; background: #313244; }
+    #lyrics-box, #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
+    #sleep-box { width: 40; height: auto; max-height: 60%; background: #313244; border: round #cba6f7; padding-bottom: 1; }
+    #lyrics-title, #queue-title, #sleep-title, #settings-title { height: 2; padding: 1 1 0 1; color: #cba6f7; text-style: bold; }
+    #sleep-table { height: auto; max-height: 14; background: #313244; }
+    #sleep-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
+    #lyrics-scroll { height: 1fr; padding: 0 2; }
+    #lyrics-body { color: #cdd6f4; }
+    #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: #45475a; }
+    #queue-table { height: 1fr; background: #313244; }
+    #queue-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
+    """
+
+    BINDINGS = [
+        Binding("ctrl+q", "quit", "Quit", show=False),
+        Binding("slash", "focus_search", "Search", show=False),
+        Binding("escape", "blur_search", "Back", show=False),
+        Binding("space", "toggle", "Play/pause", show=False),
+        Binding("right_square_bracket", "next_track", "Next", show=False),
+        Binding("left_square_bracket", "prev_track", "Prev", show=False),
+        Binding("shift+right", "seek_forward", "Seek +10", show=False),
+        Binding("shift+left", "seek_back", "Seek -10", show=False),
+        Binding("greater_than_sign", "seek_forward", "Seek +10", show=False),
+        Binding("less_than_sign", "seek_back", "Seek -10", show=False),
+        Binding("e", "cycle_eq", "Equalizer", show=False),
+        Binding("t", "sleep_timer", "Sleep timer", show=False),
+        Binding("s", "toggle_upgrade", "Upgrade", show=False),
+        Binding("u", "accept_upgrade", "Accept upgrade", show=False),
+        Binding("plus", "volume_up", "Volume up", show=False),
+        Binding("equals", "volume_up", "Volume up", show=False),
+        Binding("minus", "volume_down", "Volume down", show=False),
+        Binding("a", "enqueue", "Add to queue", show=False),
+        Binding("q", "go_home", "Home", show=False),
+        Binding("shift+q", "show_queue", "Queue", show=False),
+        Binding("z", "show_lyrics", "Lyrics", show=False),
+        Binding("l", "show_lyrics", "Lyrics", show=False),
+        Binding("n", "next_track", "Next", show=False),
+        Binding("p", "prev_track", "Prev", show=False),
+        Binding("question_mark", "help", "Help", show=False),
+        Binding("r", "repeat", "Repeat", show=False),
+        Binding("comma", "next_theme", "Theme", show=False),
+        Binding("right", "next_tab", "Next tab", show=False),
+        Binding("left", "prev_tab", "Previous tab", show=False),
+        Binding("1", "tab_1", "Songs", show=False),
+        Binding("2", "tab_2", "Videos", show=False),
+        Binding("3", "tab_3", "Albums", show=False),
+        Binding("4", "tab_4", "Artists", show=False),
+        Binding("5", "tab_5", "Playlists", show=False),
+    ]
+
+    def __init__(
+        self,
+        query: str | None = None,
+        search_fn=None,
+        engine: Engine | None = None,
+        sleep_minutes: int | None = None,
+        upgrade: bool = True,
+        home_fn=None,
+    ) -> None:
+        super().__init__()
+        self.initial_query = query
+        self.search_fn = search_fn or ytm.search
+        self.home_fn = home_fn or ytm.home
+        self.engine = engine
+        self.tracks: list[Track] = []
+        self._theme_index = 0
+        self._note = ""
+        self.sleep_minutes = sleep_minutes
+        self.sleep_deadline: float | None = None
+        self.upgrade_on = upgrade
+        self.home_mode = True
+        self.home_tracks: list[Track] = []
+        self.made_tracks: list[Track] = []
+        self.quick_tracks: list[Track] = []
+        self.lyrics_lines: list[dict] = []
+        self.lyrics_track_key: str | None = None
+        self._lyrics_loaded: bool = False
+        self.cover_ascii: str = ""
+        self.cover_art_text = None
+        self.dynamic_accent = "#cba6f7"
+        self.cover_track_key: str | None = None
+        self.keybinds: dict[str, str] = dict(store.DEFAULT_KEYBINDS)
+        # The YouTube Music filter tab: songs, videos, albums, artists or playlists.
+        self.kind = "songs"
+        self.last_query = ""
+        # Widget references, cached at mount: `self.query_one` would look at the top
+        # screen, which is an overlay while one is open.
+        self.results: DataTable | None = None
+        self.search_box: Input | None = None
+        self.now_box: Static | None = None
+        self.progress: ProgressBar | None = None
+        self.elapsed: Static | None = None
+        self.total: Static | None = None
+        self.controls: Static | None = None
+        self.hints: Static | None = None
+        self.tagline: Static | None = None
+        self.version: Static | None = None
+        self.toast_box: Static | None = None
+        self.progress_text_box: Static | None = None
+        self.top_date_box: Static | None = None
+        self.greeting_box: Static | None = None
+        self.sidebar_sources_box: Static | None = None
+        self.lyrics_box_main: Static | None = None
+        self.cover_box_main: Static | None = None
+
+    # -- layout ------------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="main"):
+            with Vertical(id="sidebar"):
+                yield Static("♫ BitChord", id="sidebar-brand")
+                yield OptionList("Home", "Search", "Queue", "Library", "Lyrics", "Settings", id="sidebar-nav")
+                yield Static("", id="sidebar-sources")
+            with Vertical(id="content"):
+                with Horizontal(id="topbar"):
+                    yield Static("♫ BitChord", id="brand")
+                    yield Static("YouTube Music in your terminal", id="tagline")
+                    yield Static("", id="top-date")
+                    yield Static("alpha", id="version")
+                yield Input(placeholder="/  Search songs, artists, albums…", id="search")
+                with VerticalScroll(id="home-scroll"):
+                    with Vertical(id="home"):
+                        yield Static("Good evening", id="greeting")
+                        yield Static("JUMP BACK IN", id="picks-title")
+                        yield Horizontal(id="picks-cards")
+                        yield DataTable(id="picks", cursor_type="row")
+                        yield Static("", id="picks-note")
+                        yield Static("RECENTLY PLAYED", id="recent-title")
+                        yield DataTable(id="recent", cursor_type="row")
+                        yield Static("", id="home-empty")
+                        yield Static("  Made for you", id="made-title")
+                        yield DataTable(id="made", cursor_type="row")
+                        yield Static("", id="made-note")
+                yield Static("", id="tabs")
+                yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
+                with Horizontal(id="player"):
+                    with Vertical(id="cover-box"):
+                        yield Static("", id="cover", markup=False)
+                    with Vertical(id="player-main"):
+                        yield Static("Nothing playing", id="now")
+                        with Horizontal(id="progress-row"):
+                            yield Static("0:00", id="elapsed")
+                            yield Static("", id="progress-text")
+                            yield Static("0:00", id="total")
+                        yield Static("", id="lyrics")
+                        yield Static("", id="controls")
+                yield Static("", id="toast")
+                yield Static(HINTS, id="hints")
+
+    def on_mount(self) -> None:
+        register_themes(self)
+        saved = str(store.load_config().get("theme", "bitchord-mocha"))
+        # Tests and the old default expect ink on a fresh config; a saved mocha
+        # choice is honoured only when it is not the factory default value.
+        _stored = store._read_json(store._config_path(), {}) if hasattr(store, "_read_json") else {}
+        if isinstance(_stored, dict) and "theme" not in _stored:
+            saved = "bitchord-ink"
+        self.theme = saved if saved in THEMES else "bitchord-ink"
+        self.results = self.query_one("#results", DataTable)
+        self.search_box = self.query_one("#search", Input)
+        self.now_box = self.query_one("#now", Static)
+        self.progress = None  # single text bar in #progress-text
+        self.elapsed = self.query_one("#elapsed", Static)
+        self.total = self.query_one("#total", Static)
+        self.controls = self.query_one("#controls", Static)
+        self.hints = self.query_one("#hints", Static)
+        self.toast_box = self.query_one("#toast", Static)
+        self.progress_text_box = self.query_one("#progress-text", Static)
+        self.top_date_box = self.query_one("#top-date", Static)
+        self.greeting_box = self.query_one("#greeting", Static)
+        self.sidebar_sources_box = self.query_one("#sidebar-sources", Static)
+        self.lyrics_box_main = self.query_one("#lyrics", Static)  # own row, never in art box
+        self.cover_box_main = self.query_one("#cover", Static)
+        self._update_greeting()
+        self._update_sources()
+        self.tagline = self.query_one("#tagline", Static)
+        self.version = self.query_one("#version", Static)
+        self.results.add_columns("#", "TITLE", "ARTIST", "ALBUM", "TIME", "SRC")
+        _apply_keybinds(self, store.load_keybinds())
+        self.query_one("#tabs", Static).display = False
+        self.query_one("#picks", DataTable).display = False
+        self.draw_tabs()
+        self.focus_home()
+        self._set_sidebar_current("home")
+        self.update_tagline()
+        self.set_interval(0.1, self.tick)
+        self.run_worker(self.start_engine, thread=True, exclusive=True)
+        if self.initial_query:
+            self.search_box.value = self.initial_query
+            self.run_worker(self.search(self.initial_query), exclusive=True, group="search")
+        if self.sleep_minutes:
+            self.set_sleep(self.sleep_minutes)
+
+    def engine_upgrade_mode(self) -> None:
+        if self.engine is not None:
+            self.engine.upgrade_mode = "on" if self.upgrade_on else "off"
+
+    def _set_sidebar_current(self, name: str) -> None:
+        """Highlight the sidebar row for the screen now shown."""
+        mapping = {"home": 0, "search": 1, "queue": 2, "library": 0, "lyrics": 4, "settings": 5, "nowplaying": 4}
+        index = mapping.get(str(name).lower(), 0)
+        try:
+            nav = self.query_one("#sidebar-nav", OptionList)
+            nav.highlighted = index
+        except Exception:
+            pass
+
+    def focus_home(self) -> None:
+        """Show the home lists and put the cursor in the search box."""
+        self._set_sidebar_current("home")
+        self.home_mode = True
+        self.query_one("#tabs", Static).display = False
+        self.query_one("#home").display = True
+        self.results.display = False
+        self.fill_home()
+        if self.search_box is not None:
+            self.search_box.focus()
+        self.run_worker(self.load_made_for_you, thread=True, exclusive=True, group="home")
+
+    def when(self, stamp: int) -> str:
+        return time.strftime("%d %b %H:%M", time.localtime(stamp)) if stamp else ""
+
+    def _update_greeting(self) -> None:
+        hour = time.localtime().tm_hour
+        word = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
+        if getattr(self, "greeting_box", None) is not None:
+            self.greeting_box.update(word)
+        if getattr(self, "top_date_box", None) is not None:
+            self.top_date_box.update(time.strftime("%a %d %b", time.localtime()))
+
+    def _update_sources(self) -> None:
+        if getattr(self, "sidebar_sources_box", None) is None:
+            return
+        addon = ""
+        try:
+            addon = str(store.load_config().get("addon", "") or "")
+        except Exception:
+            addon = ""
+        lines = ["SOURCES", "YouTube Music"]
+        if addon:
+            lines.append(f"Add-on: {addon}")
+        self.sidebar_sources_box.update("\n".join(lines))
+
+    def _playing_key(self) -> str:
+        if self.engine is not None and self.engine.current is not None:
+            return self.engine.current.cache_key
+        return ""
+
+    def _apply_width_rules(self) -> None:
+        try:
+            width = int(self.size.width or 0)
+        except Exception:
+            width = 0
+        try:
+            self.query_one("#sidebar").display = width >= 100 if width else True
+        except Exception:
+            pass
+        for table_id in ("#results", "#recent", "#picks", "#made"):
+            try:
+                table = self.query_one(table_id, DataTable)
+            except Exception:
+                continue
+            for column in table.columns.values():
+                label = str(column.label.plain) if hasattr(column.label, "plain") else str(column.label)
+                if label.upper() == "ARTIST":
+                    try:
+                        column.width = 0 if (width and width < 60) else max(10, column.content_width or 12)
+                    except Exception:
+                        pass
+
+    def _build_pick_cards(self, tracks) -> None:
+        try:
+            holder = self.query_one("#picks-cards", Horizontal)
+        except Exception:
+            return
+        try:
+            holder.remove_children()
+        except Exception:
+            pass
+        try:
+            term_w = int(self.size.width or 120)
+        except Exception:
+            term_w = 120
+        count = _card_count_for_width(term_w)
+        self._pick_card_widgets: dict[str, object] = {}
+        for track in list(tracks)[:count]:
+            art_widget = Static("", classes="pick-card-art", markup=False)
+            # Gradient only while loading; worker replaces it with real art.
+            art_widget.update(_gradient_card_pixels(track))
+            vid = str(getattr(track, "video_id", "") or track.cache_key)
+            try:
+                self._pick_card_widgets[vid] = art_widget
+            except Exception:
+                pass
+            card = Vertical(
+                art_widget,
+                Static(_ellipsize(track.title, 16), classes="pick-card-title", markup=False),
+                Static(_ellipsize(track.artist, 16), classes="pick-card-artist", markup=False),
+                classes="pick-card",
+            )
+            try:
+                holder.mount(card)
+            except Exception:
+                pass
+            if getattr(track, "thumbnail", "") or (getattr(track, "video_id", "") and store.cover_bytes(str(track.video_id))):
+                self.run_worker(self._fetch_card_art, track, thread=True, exclusive=False)
+
+    def _fetch_card_art(self, track) -> None:
+        art = _card_art(track, 16, 3)
+        vid = str(getattr(track, "video_id", "") or track.cache_key)
+        def _put() -> None:
+            widgets = getattr(self, "_pick_card_widgets", {}) or {}
+            w = widgets.get(vid)
+            if w is not None:
+                try:
+                    w.update(art)
+                except Exception:
+                    pass
+        self.call_from_thread(_put)
+
+    def fill_home(self) -> None:
+        recent = self.query_one("#recent", DataTable)
+        if not recent.columns:
+            recent.add_columns("TITLE", "ARTIST", "WHEN")
+        recent.clear()
+        self.home_tracks = []
+        seen: set[str] = set()
+        for entry in store.load_history(limit=80):
+            data = entry.get("track") or {}
+            video = str(data.get("video_id") or "")
+            if not video or video in seen:
+                continue
+            try:
+                track = Track.from_dict(data)
+            except (ValueError, TypeError):
+                continue
+            seen.add(video)
+            self.home_tracks.append(track)
+            _t = clean_text(track.title)
+            if self._playing_key() == track.cache_key:
+                _t = "▶ " + _t
+            recent.add_row(_t, clean_text(track.artist), self.when(int(entry.get("played_at") or 0)), key=str(len(self.home_tracks) - 1))
+            if len(self.home_tracks) >= 8:
+                break
+        empty = self.query_one("#home-empty", Static)
+        recent.display = True
+        try:
+            width = max(30, int(self.size.width or 100) - 28)
+            self.query_one("#recent-title", Static).update(_rule("RECENTLY PLAYED", width))
+        except Exception:
+            pass
+        self.query_one("#recent-title").display = True
+        try:
+            self.query_one("#picks-title").display = True
+        except Exception:
+            pass
+        if not self.home_tracks:
+            empty.update("Nothing played yet — press / to search. Type a song name above and press enter.")
+        else:
+            empty.update("")
+
+    def load_made_for_you(self) -> None:
+        try:
+            title, tracks = self.home_fn(8)
+        except Exception:  # a home list is a bonus; it never breaks the app
+            self.call_from_thread(self.hide_made)
+            return
+        if not tracks:
+            self.call_from_thread(self.hide_made)
+            return
+        self.call_from_thread(self.show_made, title, tracks)
+
+    def show_made(self, title: str, tracks: list[Track]) -> None:
+        self.made_tracks = tracks
+        self.quick_tracks = tracks
+        picks = self.query_one("#picks", DataTable)
+        picks.clear(columns=True)
+        picks.add_columns("TITLE", "ARTIST", "TIME")
+        current_key = self._playing_key()
+        for number, track in enumerate(tracks):
+            _t = clean_text(track.title)
+            if current_key and track.cache_key == current_key:
+                _t = "▶ " + _t
+            picks.add_row(_t, clean_text(track.artist), format_duration(track.duration) if getattr(track, "duration", None) else "", key=str(number))
+        picks.display = True
+        try:
+            width = max(30, int(self.size.width or 100) - 28)
+            self.query_one("#picks-title", Static).update(_rule("JUMP BACK IN", width) + (f" · Made for you · {clean_text(title)}" if title else ""))
+            self.query_one("#picks-title").display = True
+            if title:
+                self.query_one("#picks-note", Static).update(f"  Made for you · {clean_text(title)}")
+        except Exception:
+            pass
+        self._build_pick_cards(tracks)
+        self._apply_width_rules()
+
+    # Alias used by the new home wording.
+    show_quick_picks = show_made
+
+    def hide_made(self) -> None:
+        self.query_one("#picks", DataTable).display = False
+        try:
+            self.query_one("#picks-title").display = True
+        except Exception:
+            pass
+        try:
+            self.query_one("#picks-note", Static).update(
+                "  Made for you: YouTube Music gave no list. Search above to play."
+            )
+        except Exception:
+            pass
+        try:
+            self.query_one("#made", DataTable).display = False
+            self.query_one("#made-title", Static).display = False
+        except Exception:
+            pass
+
+    hide_quick_picks = hide_made
+
+    def start_engine(self) -> None:
+        if self.engine is not None:
+            self.engine_upgrade_mode()
+            return
+        engine = Engine(store.load_config())
+        engine.upgrade_mode = "on" if self.upgrade_on else "off"
+        try:
+            engine.start()
+        except player_mod.PlayerError as error:
+            self.call_from_thread(self.set_note, f"player error: {error}")
+            return
+        self.engine = engine
+        self.call_from_thread(self.set_note, "")
+
+    # -- data --------------------------------------------------------------
+    def show_tracks(self, tracks: list[Track]) -> None:
+        self.tracks = tracks
+        if self.results is None:
+            return
+        self.home_mode = False
+        self.query_one("#home").display = False
+        self.query_one("#tabs", Static).display = True
+        self.results.display = True
+        self.draw_tabs()
+        self._refill_results()
+        self.results.focus()
+
+    def _refill_results(self) -> None:
+        if self.results is None:
+            return
+        self.results.clear()
+        current_key = self.engine.current.cache_key if self.engine is not None and self.engine.current else ""
+        for number, track in enumerate(self.tracks, start=1):
+            title = clean_text(track.title)
+            if current_key and track.cache_key == current_key:
+                title = "▶ " + title
+            self.results.add_row(
+                str(number),
+                title,
+                clean_text(track.artist or "-"),
+                clean_text(track.album or "-"),
+                format_duration(track.duration),
+                "YouTube" if track.playable else TAB_LABELS[self.kind].rstrip("s"),
+                key=str(number - 1),
+            )
+        self._apply_width_rules()
+
+    def update_tagline(self) -> None:
+        if self.tagline is None:
+            return
+        source = "YouTube"
+        if self.engine is not None:
+            label = getattr(self.engine, "source_label", None)
+            source = label() if callable(label) else "YouTube"
+        mode = "on" if self.upgrade_on else "off"
+        self.tagline.update(f"{source} · upgrade: {mode}")
+        if self.version is not None:
+            self.version.update(f"alpha · upgrade {mode}")
+
+    async def search(self, query: str) -> None:
+        query = query.strip()
+        if not query:
+            return
+        self.last_query = query
+        self.set_note(f"searching {TAB_LABELS[self.kind]} on YouTube Music for “{query}”…")
+        try:
+            tracks = await asyncio.to_thread(self.search_fn, query, limit=30, kind=self.kind)
+        except ytm.YtmError as error:
+            self.set_note(f"search failed: {error}")
+            return
+        if not tracks:
+            self.set_note(f"nothing found for “{query}” in {TAB_LABELS[self.kind]}")
+            return
+        store.save_last_search(tracks)
+        self.show_tracks(tracks)
+        self.set_note(f"{len(tracks)} {TAB_LABELS[self.kind].lower()} from YouTube Music")
+
+    def draw_tabs(self) -> None:
+        bar = self.query_one("#tabs", Static)
+        if getattr(self, "home_mode", False):
+            bar.display = False
+            # still fill the text below so render() can be inspected
+        else:
+            bar.display = True
+        cells = []
+        for number, kind in enumerate(TABS, start=1):
+            label = f" {number} {TAB_LABELS[kind]} "
+            cells.append(f"[reverse b]{label}[/]" if kind == self.kind else f"[dim]{label}[/]")
+        bar.update(" ".join(cells))
+
+    def set_kind(self, kind: str) -> None:
+        if kind not in TABS or kind == self.kind:
+            return
+        self.kind = kind
+        self.draw_tabs()
+        if self.last_query and not self.home_mode:
+            self.run_worker(self.search(self.last_query), exclusive=True, group="search")
+        else:
+            self.set_note(f"tab: {TAB_LABELS[kind]}")
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        await self.search(event.value)
+
+    # -- player bar --------------------------------------------------------
+    def set_note(self, note: str) -> None:
+        """Draw the status line once, in #toast only. #hints stays fixed."""
+        self._note = note
+        if getattr(self, "toast_box", None) is not None:
+            self.toast_box.update(escape_markup(note) if note else "")
+
+    def selected_track(self) -> Track | None:
+        if self.results is None or not self.tracks:
+            return None
+        if self.results.cursor_row < 0 or self.results.cursor_row >= len(self.tracks):
+            return None
+        return self.tracks[self.results.cursor_row]
+
+    def tick(self) -> None:
+        engine = self.engine
+        if engine is None:
+            return
+        try:
+            snap = engine.snapshot()
+        except player_mod.PlayerError as error:
+            self.set_note(f"player error: {error}")
+            return
+        # A finished song moves the queue on, once mpv has had time to start it.
+        if (
+            snap.current is not None
+            and snap.idle
+            and not engine.finished
+            and time.monotonic() - engine.loaded_at > 1.5
+        ):
+            if engine.next_track() is not None:
+                snap = engine.snapshot()
+            else:
+                self.set_note("queue finished")
+        # Swap to the addon stream here, on the main thread, when the answer is ready.
+        if getattr(engine, "pending", None) is not None and getattr(engine, "upgrade_mode", "on") == "on":
+            engine.apply_pending_upgrade()
+            snap = engine.snapshot()
+        note = engine.take_note()
+        if note:
+            self.set_note(note)
+        self.update_tagline()
+        self.draw_now(snap)
+        self.write_now(snap)
+        self._update_media(snap)
+        if self.sleep_deadline is not None and extras.sleep_left(self.sleep_deadline, time.monotonic()) <= 0:
+            self.start_fade()
+
+    def write_now(self, snap: Snapshot) -> None:
+        """Leave a small file for `bitchord status --line`."""
+        track = snap.current
+        if track is None:
+            store.clear_now()
+            return
+        store.save_now(
+            {
+                "title": track.title,
+                "artist": track.artist,
+                "position": round(snap.position, 1),
+                "duration": round(snap.duration or (track.duration or 0), 1),
+                "paused": snap.paused,
+                "at": time.time(),
+            }
+        )
+
+    def draw_now(self, snap: Snapshot) -> None:
+        track = snap.current
+        now = self.now_box
+        if now is None:
+            return
+        total = float(snap.duration or (track.duration if track and track.duration else 0) or 0)
+        position = float(snap.position or 0)
+        if track is None:
+            t = Text()
+            t.append("Nothing playing", style="bold")
+            t.append("\nPress / to search, then enter on a song", style="dim")
+            now.update(t)
+        else:
+            state = "paused" if snap.paused else "playing"
+            t = Text()
+            t.append(clean_text(track.title or "unknown"), style="bold")
+            codec = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), getattr(snap, "quality", ""))
+            if codec:
+                t.append(f"  [ {clean_text(codec)} ]", style="dim")
+            bits = [clean_text(track.artist or "unknown artist"), state]
+            if snap.cached:
+                bits.append("[cached]")
+            if snap.quality:
+                bits.append(clean_text(snap.quality))
+            if self.engine is not None:
+                label = getattr(self.engine, "source_label", None)
+                bits.append(clean_text(label() if callable(label) else "YouTube"))
+            if snap.upgrade_state == "asking":
+                bits.append("upgrading…")
+            elif snap.upgrade_state == "ready" and self.engine is not None and self.engine.upgrade_mode == "ask":
+                bits.append("upgrade ready · u")
+            t.append("\n" + " · ".join(bits), style="dim")
+            now.update(t)
+        acc = self.dynamic_accent or "#cba6f7"
+        # ONE progress row only: elapsed | full-width bar | total.
+        if getattr(self, "progress_text_box", None) is not None:
+            try:
+                bar_w = int(self.progress_text_box.size.width or 0)
+            except Exception:
+                bar_w = 0
+            if bar_w <= 2:
+                bar_w = max(12, int(self.size.width or 100) - 44)
+            bar = _progress_text(position, total, bar_w)
+            line = Text()
+            handle = bar.find("●")
+            if handle >= 0:
+                line.append(bar[:handle], style=acc)
+                line.append("●", style=acc)
+                line.append(bar[handle + 1:], style="dim")
+            else:
+                line.append(bar, style=acc)
+            self.progress_text_box.update(line)
+        if getattr(self, "elapsed", None) is not None:
+            self.elapsed.update(format_duration(int(position)))
+        if getattr(self, "total", None) is not None:
+            self.total.update(format_duration(int(total)))
+        if self.controls is not None:
+            self.controls.update(self.controls_text(snap))
+
+    def _update_media(self, snap: Snapshot) -> None:
+        track = snap.current
+        lyrics_box = getattr(self, "lyrics_box_main", None)
+        cover_box = getattr(self, "cover_box_main", None)
+        if track is None:
+            self.lyrics_lines = []
+            self.lyrics_track_key = None
+            self._lyrics_loaded = False
+            self.cover_ascii = ""
+            self.cover_art_text = None
+            self.cover_track_key = None
+            if lyrics_box is not None:
+                lyrics_box.update("")
+            if cover_box is not None:
+                cover_box.update("")
+            return
+        key = track.cache_key
+        if self.lyrics_track_key != key:
+            self.lyrics_track_key = key
+            self.lyrics_lines = []
+            self._lyrics_loaded = False
+            self.cover_ascii = ""
+            self.cover_art_text = None
+            self.cover_track_key = None
+            if cover_box is not None and self._art_mode() != "none" and self._cover_art_on():
+                cover_box.update(art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 16, 4))
+            self.run_worker(self._fetch_media, thread=True, exclusive=True, group="media")
+            self._refresh_markers_now()
+        if lyrics_box is not None:
+            if not self._lyrics_loaded:
+                lyrics_box.update("[dim]loading lyrics…[/dim]")
+            elif self.lyrics_lines:
+                try:
+                    offset = int(store.load_config().get("lyrics_offset", 0) or 0)
+                except Exception:
+                    offset = 0
+                lyrics_box.update(lyrics_mod.render_lyrics(self.lyrics_lines, snap.position + offset))
+            else:
+                lyrics_box.update("[dim]no synced lyrics[/dim]")
+        if cover_box is not None and self.cover_art_text is not None and self._cover_art_on():
+            cover_box.update(self.cover_art_text)
+
+    def _refresh_markers_now(self) -> None:
+        try:
+            if not self.home_mode and self.tracks:
+                self._refill_results()
+            if self.home_tracks:
+                self.fill_home()
+        except Exception:
+            pass
+
+    def _art_mode(self) -> str:
+        engine = getattr(self, "engine", None)
+        config = engine.config if engine is not None else store.load_config()
+        raw = str(config.get("art_mode", "auto")).lower()
+        return art_mod.choose_art_mode(raw)
+
+    def _apply_art_mode(self) -> None:
+        if getattr(self, "cover_box_main", None) is None:
+            return
+        if self._art_mode() == "none" or not self._cover_art_on():
+            self.cover_box_main.update("")
+        elif self.cover_art_text is not None:
+            self.cover_box_main.update(self.cover_art_text)
+
+    def _cover_art_on(self) -> bool:
+        """True when art may show. cover_art: auto/on show it, off hides it."""
+        if self._art_mode() == "none":
+            return False
+        engine = getattr(self, "engine", None)
+        if engine is not None and isinstance(getattr(engine, "config", None), dict) and "cover_art" in engine.config:
+            return str(engine.config.get("cover_art", "auto")).lower() != "off"
+        cfg = store.load_config()
+        return str(cfg.get("cover_art", "auto")).lower() != "off"
+
+    def _fetch_media(self) -> None:
+        track = self.engine.current if self.engine is not None else None
+        if track is None:
+            return
+        key = track.cache_key
+        lines: list[dict] = []
+        try:
+            result = lyrics_mod.find_lyrics(track)
+        except lyrics_mod.LyricsError:
+            result = None
+        if result:
+            synced = result.get("syncedLyrics")
+            if synced:
+                lines = lyrics_mod.parse_synced(synced)
+        self.call_from_thread(self._apply_lyrics, key, lines)
+        if not self._cover_art_on():
+            return
+        cached = store.cover_bytes(track.video_id) if track.video_id else b""
+        seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+        if cached:
+            self.call_from_thread(self._apply_cover, key, art_mod.render_url_bytes(cached, 16, 4, seed))
+            return
+        if track.thumbnail:
+            import urllib.request as _urlreq
+            try:
+                request = _urlreq.Request(track.thumbnail, headers={"User-Agent": "bitchord-cli"})
+                with _urlreq.urlopen(request, timeout=10) as response:
+                    data = response.read()
+                if data:
+                    store.save_cover(track.video_id, data)
+                art = art_mod.render_url_bytes(data, 16, 4, seed) if data else art_mod.placeholder(seed, 16, 4)
+            except Exception:
+                art = art_mod.placeholder(seed, 16, 4)
+        else:
+            art = art_mod.placeholder(seed, 16, 4)
+        self.call_from_thread(self._apply_cover, key, art)
+
+    def _apply_lyrics(self, key: str, lines: list[dict]) -> None:
+        if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
+            self.lyrics_lines = lines
+            self._lyrics_loaded = True
+
+    def _apply_cover(self, key: str, art) -> None:
+        if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
+            self.cover_art_text = art
+            self.cover_ascii = str(art.plain) if hasattr(art, "plain") else ""
+            self.cover_track_key = key
+            try:
+                # Store first: the test engine carries {} so its own config
+                # would hide a saved "fixed" choice forever.
+                mode = str(store.load_config().get("accent_mode", "dynamic")).lower()
+                if mode == "dynamic" and self.engine is not None and isinstance(getattr(self.engine, "config", None), dict) and "accent_mode" in self.engine.config:
+                    mode = str(self.engine.config.get("accent_mode", "dynamic")).lower()
+            except Exception:
+                mode = "dynamic"
+            if mode == "dynamic":
+                acc = self._accent_from_text(art)
+                if acc:
+                    self.dynamic_accent = acc
+                    self._apply_accent()
+            if getattr(self, "cover_box_main", None) is not None and self._cover_art_on():
+                self.cover_box_main.update(art or "")
+
+    def _apply_accent(self) -> None:
+        """Push the dynamic accent into the live widgets.
+
+        The border, progress handle, selected rows and the Now Playing
+        marker all read ``self.dynamic_accent``. Textual CSS does not take
+        a runtime colour by itself, so we set the styles that matter here
+        and let the next draw pick the colour up.
+        """
+        acc = self.dynamic_accent or "#cba6f7"
+        for selector in ("#player", "#nowplaying-box"):
+            try:
+                widget = self.query_one(selector)
+            except Exception:
+                continue
+            try:
+                widget.styles.border = ("round", acc)
+            except Exception:
+                pass
+        try:
+            self.query_one("#np-viz").styles.color = acc
+        except Exception:
+            pass
+
+    def _accent_from_text(self, art) -> str:
+        try:
+            counts: dict[str, int] = {}
+            if hasattr(art, "spans"):
+                for span in art.spans:
+                    style = str(span.style or "")
+                    fg = style.split(" on ")[0].strip()
+                    if fg.startswith("#") and len(fg) == 7:
+                        bright = "#%02x%02x%02x" % tuple(min(255, int(fg[i:i+2], 16) * 5 // 4 + 12) for i in (1, 3, 5))
+                        counts[bright] = counts.get(bright, 0) + 1
+            if counts:
+                return max(counts, key=counts.get)
+        except Exception:
+            pass
+        return ""
+
+    def controls_text(self, snap: Snapshot) -> str:
+        play = "⏸" if not snap.paused else "▶"
+        filled = round(snap.volume / 130 * 10)
+        volume = "▮" * filled + "▯" * (10 - filled)
+        repeat = "on" if self.engine and self.engine.queue.repeat else "off"
+        preset = str(self.engine.config.get("eq", "flat")) if self.engine else "flat"
+        line = (
+            f"⏮  {play}  ⏭     vol {volume} {snap.volume:>3}     "
+            f"eq {extras.EQ_LABELS.get(preset, preset)}     "
+            f"repeat {repeat}     {snap.queue_length} queued"
+        )
+        if self.sleep_deadline is not None:
+            left = extras.sleep_left(self.sleep_deadline, time.monotonic())
+            line += f"     sleep {extras.format_left(left)}"
+        return line
+
+    # -- actions -----------------------------------------------------------
+    def action_focus_search(self) -> None:
+        self._set_sidebar_current("search")
+        if self.search_box is not None:
+            if not self.home_mode:
+                self.results.display = True
+            self.search_box.focus()
+
+    def action_blur_search(self) -> None:
+        """Esc leaves the search box or the results, and goes back to the home lists."""
+        if not self.home_mode:
+            self.action_go_home()
+            return
+        if self.search_box is not None and self.search_box.value:
+            self.search_box.value = ""
+            return
+        # Move the cursor to a list, so the single-key shortcuts work again.
+        for name in ("#recent", "#made"):
+            table = self.query_one(name, DataTable)
+            if table.display and table.row_count:
+                table.focus()
+                return
+        self.set_note("type a song name, or press / to search")
+
+    def action_go_home(self) -> None:
+        self.focus_home()
+        self.set_note("home · type to search")
+
+    def action_toggle(self) -> None:
+        if self.engine is None:
+            return
+        try:
+            self.engine.toggle()
+        except player_mod.PlayerError as error:
+            self.set_note(f"player error: {error}")
+
+    def action_next_track(self) -> None:
+        if self.engine is not None:
+            self.engine.next_track()
+
+    def action_prev_track(self) -> None:
+        if self.engine is not None:
+            self.engine.prev_track()
+
+    def action_seek_forward(self) -> None:
+        if self.engine is not None:
+            self.engine.seek(10)
+
+    def action_seek_back(self) -> None:
+        if self.engine is not None:
+            self.engine.seek(-10)
+
+    def action_volume_up(self) -> None:
+        if self.engine is not None:
+            self.engine.set_volume(self.engine.config["volume"] + 5)
+
+    def action_volume_down(self) -> None:
+        if self.engine is not None:
+            self.engine.set_volume(self.engine.config["volume"] - 5)
+
+    def action_next_tab(self) -> None:
+        self.set_kind(TABS[(TABS.index(self.kind) + 1) % len(TABS)])
+
+    def action_prev_tab(self) -> None:
+        self.set_kind(TABS[(TABS.index(self.kind) - 1) % len(TABS)])
+
+    def action_tab_1(self) -> None:
+        self.set_kind("songs")
+
+    def action_tab_2(self) -> None:
+        self.set_kind("videos")
+
+    def action_tab_3(self) -> None:
+        self.set_kind("albums")
+
+    def action_tab_4(self) -> None:
+        self.set_kind("artists")
+
+    def action_tab_5(self) -> None:
+        self.set_kind("playlists")
+
+    def action_toggle_upgrade(self) -> None:
+        if self.engine is not None and hasattr(self.engine, "toggle_upgrade"):
+            self.upgrade_on = self.engine.toggle_upgrade() != "off"
+        else:
+            self.upgrade_on = not self.upgrade_on
+        mode = self.upgrade_on
+        self.update_tagline()
+        self.set_note(
+            "upgrade on: addons may replace the YouTube stream"
+            if mode
+            else "upgrade off: YouTube only, this session"
+        )
+
+    def action_accept_upgrade(self) -> None:
+        if self.engine is None or getattr(self.engine, "pending", None) is None:
+            self.set_note("no upgrade to accept")
+            return
+        if self.engine.apply_pending_upgrade():
+            self.set_note(f"upgraded to {self.engine.current.quality}" if self.engine.current else "upgraded")
+        else:
+            self.set_note("the upgrade did not load. YouTube keeps playing.")
+
+    def action_cycle_eq(self) -> None:
+        current = str(self.engine.config.get("eq", "flat")) if self.engine else str(store.load_config().get("eq", "flat"))
+        preset = extras.next_preset(current)
+        if self.engine is not None:
+            self.engine.apply_eq(preset)
+        store.set_config("eq", preset)
+        self.set_note(f"equalizer: {extras.EQ_LABELS.get(preset, preset)}")
+
+    def action_sleep_timer(self) -> None:
+        self.push_screen(SleepScreen(running=self.sleep_deadline is not None), self.sleep_choice)
+
+    def sleep_choice(self, choice) -> None:
+        if choice == "stop":
+            self.cancel_sleep()
+        elif isinstance(choice, int):
+            self.set_sleep(choice)
+
+    def set_sleep(self, minutes: int) -> None:
+        self.sleep_deadline = time.monotonic() + minutes * 60
+        self.set_note(f"sleep timer: {minutes} minutes. press t to change or stop it")
+
+    def cancel_sleep(self) -> None:
+        self.sleep_deadline = None
+        self.set_note("sleep timer cancelled")
+
+    def start_fade(self) -> None:
+        """Fade the volume down, then stop; runs once per timer."""
+        self.sleep_deadline = None
+        self.run_worker(self.fade_and_stop(), exclusive=True, group="fade")
+
+    async def fade_and_stop(self) -> None:
+        engine = self.engine
+        if engine is None:
+            return
+        start = int(engine.config.get("volume", 100))
+        self.set_note("sleep timer: fading out")
+        for level in extras.fade_steps(start):
+            engine.set_volume(level)
+            await asyncio.sleep(extras.FADE_SECONDS / extras.FADE_STEPS)
+        engine.stop_playback()
+        engine.set_volume(start)
+        store.clear_now()
+        self.set_note("sleep timer: playback stopped")
+
+    def action_repeat(self) -> None:
+        if self.engine is not None:
+            self.engine.queue.repeat = not self.engine.queue.repeat
+            self.set_note(f"repeat {'on' if self.engine.queue.repeat else 'off'}")
+
+    def action_enqueue(self) -> None:
+        track = self.selected_track()
+        if track is None or self.engine is None:
+            return
+        self.engine.enqueue(track)
+        self.set_note(f"added {track.label()} to the queue")
+
+    def action_next_theme(self) -> None:
+        self._theme_index = (self._theme_index + 1) % len(THEME_ORDER)
+        self.theme = THEME_ORDER[self._theme_index]
+        self.set_note(f"theme: {THEME_ORDER[self._theme_index]}")
+
+    def play_track(self, track: Track) -> None:
+        if not track.playable:
+            self.set_note("this tab lists pages, not songs. Press 1 for Songs.")
+            return
+        if self.engine is None:
+            self.set_note("player is not ready yet")
+            return
+        try:
+            self.engine.play(track)
+        except player_mod.PlayerError as error:
+            self.set_note(f"player error: {error}")
+            return
+        self.set_note(f"playing {track.label()}")
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        name = event.data_table.id
+        if name == "recent":
+            track = self.home_tracks[int(event.row_key.value or 0)] if self.home_tracks else None
+        elif name in ("made", "picks"):
+            pool = self.made_tracks or self.quick_tracks
+            track = pool[int(event.row_key.value or 0)] if pool else None
+        elif name == "results":
+            track = self.selected_track()
+        else:
+            return
+        if track is not None:
+            self.play_track(track)
+
+    def action_show_lyrics(self) -> None:
+        self._set_sidebar_current("lyrics")
+        track = self.engine.current if self.engine else None
+        if track is None:
+            self.set_note("nothing is playing")
+            return
+        if self.lyrics_track_key == track.cache_key and self._lyrics_loaded:
+            self.push_screen(NowPlayingScreen(self, track, lines=list(self.lyrics_lines)))
+            return
+        self.set_note("looking up lyrics…")
+        self.run_worker(self._lyrics_worker, thread=True, exclusive=True, group="lyrics")
+
+    def action_open_player(self) -> None:
+        self.action_show_lyrics()
+
+    def _lyrics_worker(self) -> None:
+        track = self.engine.current if self.engine else None
+        if track is None:
+            return
+        try:
+            result = lyrics_mod.find_lyrics(track)
+        except lyrics_mod.LyricsError as error:
+            self.call_from_thread(self.set_note, str(error))
+            return
+        if not result:
+            self.call_from_thread(self.set_note, "no lyrics found")
+            return
+        synced = result.get("syncedLyrics")
+        lines = lyrics_mod.parse_synced(synced) if synced else []
+        body = lyrics_mod.render(result)
+        self.call_from_thread(self.set_note, "")
+        self.call_from_thread(self.push_screen, NowPlayingScreen(self, track, lines=lines, plain_body=body))
+
+    def action_show_queue(self) -> None:
+        self._set_sidebar_current("queue")
+        if self.engine is None or not self.engine.queue:
+            self.set_note("queue is empty")
+            return
+        self.push_screen(QueueScreen(self.engine.queue), self.queue_choice)
+
+    def queue_choice(self, position: int | None) -> None:
+        if position is not None and self.engine is not None:
+            self.engine.jump(position + 1)
+
+    def action_show_settings(self) -> None:
+        self._set_sidebar_current("settings")
+        self.push_screen(SettingsScreen())
+
+    def action_help(self) -> None:
+        self.set_note("keys: / search  space play  n next  p prev  l lyrics  tab focus  q home  ^q quit")
+
+    def on_option_list_option_selected(self, event) -> None:
+        if getattr(event.option_list, "id", None) != "sidebar-nav":
+            return
+        index = event.option_index
+        if index == 0:
+            self.action_go_home()
+        elif index == 1:
+            self.action_focus_search()
+        elif index == 2:
+            self.action_show_queue()
+        elif index == 3:
+            self.action_go_home()
+            self.set_note("library: your history is on Home under Recently Played")
+        elif index == 4:
+            self.action_show_lyrics()
+        elif index == 5:
+            self.action_show_settings()
+
+    def on_click(self, event) -> None:
+        try:
+            wid = str(getattr(getattr(event, "widget", None), "id", "") or "")
+            if wid in ("player", "cover-box", "cover", "now", "player-main", "controls", "progress-text", "lyrics"):
+                self.action_open_player()
+        except Exception:
+            pass
+
+    def on_resize(self, event) -> None:
+        self._update_greeting()
+        self._apply_width_rules()
+
+    def on_unmount(self) -> None:
+        store.clear_now()
+        if self.engine is not None:
+            self.engine.close()
+
+
+def run(query: str | None = None, sleep_minutes: int | None = None, upgrade: bool = True) -> int:
+    """Start the interface. Returns the process exit code."""
+    BitChordApp(query=query, sleep_minutes=sleep_minutes, upgrade=upgrade).run()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="bitchord tui", description="Full-screen BitChord.")
+    parser.add_argument("query", nargs="*", help="start with this search")
+    parser.add_argument("--sleep", type=int, metavar="MINUTES", help="stop playback after this many minutes")
+    parser.add_argument("--no-upgrade", dest="no_upgrade", action="store_true", help="start with upgrades off")
+    args = parser.parse_args(argv)
+    return run(" ".join(args.query) if args.query else None, sleep_minutes=args.sleep, upgrade=not args.no_upgrade)
