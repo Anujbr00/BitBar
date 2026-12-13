@@ -188,7 +188,9 @@ def render_pixels(pixels: list[list[tuple[int, int, int] | tuple[str, str]]],
                   width: int, half_rows: int, use_blocks: bool = True) -> Text:
     """Pixels -> styled Text. Each cell is "▀": fg = top pixel, bg = bottom."""
     out = Text()
-    rows = pixels[: half_rows * 2]
+    rows = list(pixels[: half_rows * 2])
+    while len(rows) < half_rows * 2:
+        rows.append([(0, 0, 0)] * width)
     for y in range(0, len(rows) - 1, 2):
         top, bottom = rows[y], rows[y + 1]
         for x in range(width):
@@ -234,23 +236,44 @@ def dominant_colour(pixels) -> str:
 
 
 def render_image(path: str, width: int, half_rows: int) -> Text | None:
-    """One picture file -> half-block Text of the given size, or None."""
+    """One picture file -> half-block Text, exactly ``width`` by ``half_rows``.
+
+    The picture is resized to exactly (cell_width x cell_height*2) pixels.
+    One ``▀`` cell per pair: fg = top pixel, bg = bottom pixel. Every row
+    is emitted. Returns None only on a real failure, so callers can show
+    the gradient placeholder only while loading or on failure.
+    """
+    width = max(1, int(width)); px_rows = max(1, int(half_rows) * 2)
     image = _pil_image(path)
     if image is not None:
         try:
-            image = image.resize((width, half_rows * 2))
-            pixels = [[image.getpixel((x, y)) for x in range(width)] for y in range(half_rows * 2)]
-            return render_pixels(pixels, width, half_rows)
+            try:
+                image = image.convert("RGB")
+            except Exception:
+                pass
+            resample = getattr(image, "Resampling", image.__class__)
+            try:
+                image = image.resize((width, px_rows), resample.LANCZOS)
+            except Exception:
+                image = image.resize((width, px_rows))
+            pixels = [[image.getpixel((x, y)) for x in range(width)] for y in range(px_rows)]
+            text = render_pixels(pixels, width, half_rows)
+            if len(text.plain.splitlines()) == half_rows:
+                return text
         except Exception:
             pass
     grid = _img2txt_pixels(path, width, half_rows)
     if grid:
-        # img2txt gives foreground pairs per cell; keep the foreground as the
-        # visible colour and paint a black top under it by using blocks.
+        # img2txt cells are (fg, bg) pairs; use fg as top, bg as bottom so
+        # no row is lost and the middle is never blank.
         pixels = []
         for row in grid:
+            for cell in row:
+                pass
             pixels.append([tuple(_as_rgb((cell[0], ""))) for cell in row])
-        for _ in range(len(pixels), half_rows * 2):
+            pixels.append([tuple(_as_rgb((cell[1], ""))) if len(cell) > 1 else (0, 0, 0) for cell in row])
+        pixels = pixels[:px_rows]
+        while len(pixels) < px_rows:
             pixels.append([(0, 0, 0)] * width)
         return render_pixels(pixels, width, half_rows)
     return None

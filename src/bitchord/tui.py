@@ -75,6 +75,46 @@ def _gradient_card_pixels(track) -> Text:
     return art_mod.placeholder(seed, 16, 3)
 
 
+def _card_count_for_width(term_width: int) -> int:
+    """How many pick cards fit across the row: 4-6 by terminal width."""
+    if term_width >= 160:
+        return 6
+    if term_width >= 120:
+        return 5
+    return 4
+
+
+def _card_art(track, width: int = 16, half_rows: int = 3):
+    """Real cover for one home card, gradient only while loading/on failure."""
+    seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
+    vid = str(getattr(track, "video_id", "") or "")
+    thumb = str(getattr(track, "thumbnail", "") or "")
+    try:
+        cached = store.cover_bytes(vid) if vid else b""
+    except Exception:
+        cached = b""
+    if cached:
+        art = art_mod.render_url_bytes(cached, width, half_rows, seed)
+        if art is not None and art.plain.strip(" \n▀"):
+            return art
+        return art
+    if thumb:
+        try:
+            import urllib.request as _u
+            req = _u.Request(thumb, headers={"User-Agent": "bitchord-cli"})
+            with _u.urlopen(req, timeout=10) as resp:
+                data = resp.read()
+            if data:
+                try:
+                    store.save_cover(vid, data)
+                except Exception:
+                    pass
+                return art_mod.render_url_bytes(data, width, half_rows, seed)
+        except Exception:
+            pass
+    return art_mod.placeholder(seed, width, half_rows)
+
+
 THEMES: dict[str, dict[str, str]] = {
     "bitchord-mocha": {
         "primary": "#cba6f7",
@@ -1054,7 +1094,10 @@ class SettingsScreen(ModalScreen):
                 shown = "—"
             else:
                 shown = "›"
-            table.add_row(label, shown, key=row_id)
+            opt = Text()
+            opt.append(label)
+            opt.append(f"  {desc}", style="dim")
+            table.add_row(opt, shown, key=row_id)
         self._update_desc()
 
     def _update_desc(self) -> None:
@@ -1315,8 +1358,8 @@ class BitChordApp(App):
     #home { height: auto; padding: 0 1 1 1; }
     #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
     #picks-title, #recent-title, #made-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
-    #picks-cards { height: 7; }
-    .pick-card { width: 18; height: 7; margin: 0 1 0 0; padding: 0 1; border: round #313244; background: #313244; }
+    #picks-cards { height: 7; width: 100%; }
+    .pick-card { width: 1fr; min-width: 14; height: 7; margin: 0 1 0 0; padding: 0 1; border: round #313244; background: #313244; }
     .pick-card-title { height: 1; color: #cdd6f4; text-style: bold; }
     .pick-card-artist { height: 1; color: #6c7086; }
     .pick-card-art { height: 3; }
@@ -1335,11 +1378,11 @@ class BitChordApp(App):
     #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
     #player-main { width: 1fr; height: 100%; padding: 0 1; }
     #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
-    #progress-row { height: 1; }
-    #elapsed, #total { width: 8; color: #6c7086; }
+    #progress-row { height: 1; width: 100%; }
+    #elapsed, #total { width: 6; color: #6c7086; }
     #elapsed { text-align: right; padding: 0 1 0 0; }
     #total { padding: 0 0 0 1; }
-    #progress { width: 1fr; }
+    #progress { width: 1fr; display: none; }
     #progress-text { height: 1; color: #6c7086; overflow: hidden hidden; }
     #controls { height: 1; color: #6c7086; overflow: hidden hidden; }
     #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
@@ -1353,14 +1396,14 @@ class BitChordApp(App):
     #np-progress { height: 1; }
     #np-viz { height: 1; color: #cba6f7; }
     #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
-    #settings-box { width: 85%; height: 85%; background: #1e1e2e; border: round #cba6f7; }
+    #settings-box { width: 90%; max-width: 92; height: 90%; max-height: 42; background: #1e1e2e; border: round #cba6f7; align: center middle; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
     #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
     #settings-right { width: 1fr; height: 100%; }
-    #settings-table { height: 1fr; background: #1e1e2e; }
+    #settings-table { height: 1fr; background: #1e1e2e; } #settings-table > .datatable--cursor { height: 1; }
     #settings-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
-    #settings-desc { height: 2; color: #6c7086; padding: 0 1; }
+    #settings-desc { height: 1; color: #6c7086; padding: 0 1; }
     #settings-hint { height: 1; color: #45475a; }
     #settings-input { height: 3; margin: 0 1 1 1; border: round #313244; background: #313244; }
     #lyrics-box, #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
@@ -1499,14 +1542,13 @@ class BitChordApp(App):
                 with Horizontal(id="player"):
                     with Vertical(id="cover-box"):
                         yield Static("", id="cover", markup=False)
-                        yield Static("", id="lyrics")
                     with Vertical(id="player-main"):
                         yield Static("Nothing playing", id="now")
                         with Horizontal(id="progress-row"):
                             yield Static("0:00", id="elapsed")
-                            yield ProgressBar(total=100, show_eta=False, show_percentage=False, id="progress")
+                            yield Static("", id="progress-text")
                             yield Static("0:00", id="total")
-                        yield Static("", id="progress-text")
+                        yield Static("", id="lyrics")
                         yield Static("", id="controls")
                 yield Static("", id="toast")
                 yield Static(HINTS, id="hints")
@@ -1523,7 +1565,7 @@ class BitChordApp(App):
         self.results = self.query_one("#results", DataTable)
         self.search_box = self.query_one("#search", Input)
         self.now_box = self.query_one("#now", Static)
-        self.progress = self.query_one("#progress", ProgressBar)
+        self.progress = None  # single text bar in #progress-text
         self.elapsed = self.query_one("#elapsed", Static)
         self.total = self.query_one("#total", Static)
         self.controls = self.query_one("#controls", Static)
@@ -1533,7 +1575,7 @@ class BitChordApp(App):
         self.top_date_box = self.query_one("#top-date", Static)
         self.greeting_box = self.query_one("#greeting", Static)
         self.sidebar_sources_box = self.query_one("#sidebar-sources", Static)
-        self.lyrics_box_main = self.query_one("#lyrics", Static)
+        self.lyrics_box_main = self.query_one("#lyrics", Static)  # own row, never in art box
         self.cover_box_main = self.query_one("#cover", Static)
         self._update_greeting()
         self._update_sources()
@@ -1545,6 +1587,7 @@ class BitChordApp(App):
         self.query_one("#picks", DataTable).display = False
         self.draw_tabs()
         self.focus_home()
+        self._set_sidebar_current("home")
         self.update_tagline()
         self.set_interval(0.1, self.tick)
         self.run_worker(self.start_engine, thread=True, exclusive=True)
@@ -1558,8 +1601,19 @@ class BitChordApp(App):
         if self.engine is not None:
             self.engine.upgrade_mode = "on" if self.upgrade_on else "off"
 
+    def _set_sidebar_current(self, name: str) -> None:
+        """Highlight the sidebar row for the screen now shown."""
+        mapping = {"home": 0, "search": 1, "queue": 2, "library": 0, "lyrics": 4, "settings": 5, "nowplaying": 4}
+        index = mapping.get(str(name).lower(), 0)
+        try:
+            nav = self.query_one("#sidebar-nav", OptionList)
+            nav.highlighted = index
+        except Exception:
+            pass
+
     def focus_home(self) -> None:
         """Show the home lists and put the cursor in the search box."""
+        self._set_sidebar_current("home")
         self.home_mode = True
         self.query_one("#tabs", Static).display = False
         self.query_one("#home").display = True
@@ -1629,9 +1683,21 @@ class BitChordApp(App):
             holder.remove_children()
         except Exception:
             pass
-        for track in tracks[:3]:
+        try:
+            term_w = int(self.size.width or 120)
+        except Exception:
+            term_w = 120
+        count = _card_count_for_width(term_w)
+        self._pick_card_widgets: dict[str, object] = {}
+        for track in list(tracks)[:count]:
             art_widget = Static("", classes="pick-card-art", markup=False)
+            # Gradient only while loading; worker replaces it with real art.
             art_widget.update(_gradient_card_pixels(track))
+            vid = str(getattr(track, "video_id", "") or track.cache_key)
+            try:
+                self._pick_card_widgets[vid] = art_widget
+            except Exception:
+                pass
             card = Vertical(
                 art_widget,
                 Static(_ellipsize(track.title, 16), classes="pick-card-title", markup=False),
@@ -1642,6 +1708,21 @@ class BitChordApp(App):
                 holder.mount(card)
             except Exception:
                 pass
+            if getattr(track, "thumbnail", "") or (getattr(track, "video_id", "") and store.cover_bytes(str(track.video_id))):
+                self.run_worker(self._fetch_card_art, track, thread=True, exclusive=False)
+
+    def _fetch_card_art(self, track) -> None:
+        art = _card_art(track, 16, 3)
+        vid = str(getattr(track, "video_id", "") or track.cache_key)
+        def _put() -> None:
+            widgets = getattr(self, "_pick_card_widgets", {}) or {}
+            w = widgets.get(vid)
+            if w is not None:
+                try:
+                    w.update(art)
+                except Exception:
+                    pass
+        self.call_from_thread(_put)
 
     def fill_home(self) -> None:
         recent = self.query_one("#recent", DataTable)
@@ -1675,6 +1756,10 @@ class BitChordApp(App):
         except Exception:
             pass
         self.query_one("#recent-title").display = True
+        try:
+            self.query_one("#picks-title").display = True
+        except Exception:
+            pass
         if not self.home_tracks:
             empty.update("Nothing played yet — press / to search. Type a song name above and press enter.")
         else:
@@ -1702,7 +1787,7 @@ class BitChordApp(App):
             _t = clean_text(track.title)
             if current_key and track.cache_key == current_key:
                 _t = "▶ " + _t
-            picks.add_row(_t, clean_text(track.artist), format_duration(track.duration), key=str(number))
+            picks.add_row(_t, clean_text(track.artist), format_duration(track.duration) if getattr(track, "duration", None) else "", key=str(number))
         picks.display = True
         try:
             width = max(30, int(self.size.width or 100) - 28)
@@ -1720,6 +1805,10 @@ class BitChordApp(App):
 
     def hide_made(self) -> None:
         self.query_one("#picks", DataTable).display = False
+        try:
+            self.query_one("#picks-title").display = True
+        except Exception:
+            pass
         try:
             self.query_one("#picks-note", Static).update(
                 "  Made for you: YouTube Music gave no list. Search above to play."
@@ -1839,11 +1928,10 @@ class BitChordApp(App):
 
     # -- player bar --------------------------------------------------------
     def set_note(self, note: str) -> None:
+        """Draw the status line once, in #toast only. #hints stays fixed."""
         self._note = note
         if getattr(self, "toast_box", None) is not None:
             self.toast_box.update(escape_markup(note) if note else "")
-        if self.hints is not None:
-            self.hints.update(note or HINTS)
 
     def selected_track(self) -> Track | None:
         if self.results is None or not self.tracks:
@@ -1937,11 +2025,16 @@ class BitChordApp(App):
             t.append("\n" + " · ".join(bits), style="dim")
             now.update(t)
         acc = self.dynamic_accent or "#cba6f7"
+        # ONE progress row only: elapsed | full-width bar | total.
         if getattr(self, "progress_text_box", None) is not None:
-            width = max(12, int(self.size.width or 100) - 30)
-            bar = _progress_text(position, total, width)
+            try:
+                bar_w = int(self.progress_text_box.size.width or 0)
+            except Exception:
+                bar_w = 0
+            if bar_w <= 2:
+                bar_w = max(12, int(self.size.width or 100) - 44)
+            bar = _progress_text(position, total, bar_w)
             line = Text()
-            line.append(f"{format_duration(int(position))} ", style="dim")
             handle = bar.find("●")
             if handle >= 0:
                 line.append(bar[:handle], style=acc)
@@ -1949,13 +2042,7 @@ class BitChordApp(App):
                 line.append(bar[handle + 1:], style="dim")
             else:
                 line.append(bar, style=acc)
-            line.append(f"  {format_duration(int(total))}", style="dim")
             self.progress_text_box.update(line)
-        if getattr(self, "progress", None) is not None:
-            try:
-                self.progress.update(total=total or 1, progress=min(position, total or 0))
-            except Exception:
-                pass
         if getattr(self, "elapsed", None) is not None:
             self.elapsed.update(format_duration(int(position)))
         if getattr(self, "total", None) is not None:
@@ -2158,6 +2245,7 @@ class BitChordApp(App):
 
     # -- actions -----------------------------------------------------------
     def action_focus_search(self) -> None:
+        self._set_sidebar_current("search")
         if self.search_box is not None:
             if not self.home_mode:
                 self.results.display = True
@@ -2348,6 +2436,7 @@ class BitChordApp(App):
             self.play_track(track)
 
     def action_show_lyrics(self) -> None:
+        self._set_sidebar_current("lyrics")
         track = self.engine.current if self.engine else None
         if track is None:
             self.set_note("nothing is playing")
@@ -2380,6 +2469,7 @@ class BitChordApp(App):
         self.call_from_thread(self.push_screen, NowPlayingScreen(self, track, lines=lines, plain_body=body))
 
     def action_show_queue(self) -> None:
+        self._set_sidebar_current("queue")
         if self.engine is None or not self.engine.queue:
             self.set_note("queue is empty")
             return
@@ -2390,6 +2480,7 @@ class BitChordApp(App):
             self.engine.jump(position + 1)
 
     def action_show_settings(self) -> None:
+        self._set_sidebar_current("settings")
         self.push_screen(SettingsScreen())
 
     def action_help(self) -> None:
