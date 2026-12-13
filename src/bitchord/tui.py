@@ -101,7 +101,7 @@ def _card_art(track, width: int = 16, half_rows: int = 3):
     if thumb:
         try:
             import urllib.request as _u
-            req = _u.Request(thumb, headers={"User-Agent": "bitchord-cli"})
+            req = _u.Request(art_mod.hi_res_thumbnail(thumb), headers={"User-Agent": "bitchord-cli"})
             with _u.urlopen(req, timeout=10) as resp:
                 data = resp.read()
             if data:
@@ -989,7 +989,7 @@ class SettingsScreen(ModalScreen):
             ("theme", "Theme", "Colour theme.", "cycle"),
             ("accent_mode", "Accent", "Dynamic uses the cover colour.", "cycle"),
             ("cover_art", "Cover art", "Auto, on or off. Auto picks kitty, sixel or blocks.", "cycle"),
-            ("art_mode", "Art mode", "How art is drawn (blocks).", "cycle"),
+            ("art_mode", "Art mode", "How art is drawn (auto picks kitty, sixel or blocks).", "cycle"),
             ("compact_mode", "Compact", "Tighter spacing.", "toggle"),
         ],
         "Lyrics": [
@@ -2150,7 +2150,7 @@ class BitChordApp(App):
         if track.thumbnail:
             import urllib.request as _urlreq
             try:
-                request = _urlreq.Request(track.thumbnail, headers={"User-Agent": "bitchord-cli"})
+                request = _urlreq.Request(art_mod.hi_res_thumbnail(track.thumbnail), headers={"User-Agent": "bitchord-cli"})
                 with _urlreq.urlopen(request, timeout=10) as response:
                     data = response.read()
                 if data:

@@ -22,14 +22,15 @@ DEFAULTS = {
     "upgrade": "on",
     "cover_art": "auto",
     "theme": "bitchord-mocha",
-    "art_mode": "blocks",
+    "art_mode": "auto",
     "accent_mode": "dynamic",
     "compact_mode": "off",
     "gapless": "on",
     "cache_ahead": "on",
     "crossfade": "0",
     "normalization": "off",
-    "lyrics_provider": "lrclib",
+    "lyrics_provider": "auto",
+    "word_by_word": "on",
     "lyrics_offset": 0,
     "keybinds": {},
 }
@@ -127,6 +128,10 @@ def set_config(key: str, value: str) -> None:
         raise ValueError("cover_art must be on, off or auto")
     if key == "art_mode" and str(value).strip().lower() not in ("on", "off", "blocks", "none", "auto", "kitty", "sixel"):
         raise ValueError("art_mode must be auto, blocks, kitty, sixel or none")
+    if key == "lyrics_provider" and str(value).strip().lower() not in ("auto", "ytmusic", "syncedlyrics", "lrclib"):
+        raise ValueError("lyrics_provider must be auto, ytmusic, syncedlyrics or lrclib")
+    if key == "word_by_word" and str(value).strip().lower() not in ("on", "off"):
+        raise ValueError("word_by_word must be on or off")
     if key == "keybinds":
         try:
             parsed = json.loads(value) if isinstance(value, str) else value

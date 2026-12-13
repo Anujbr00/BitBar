@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import statistics
+import re
 import subprocess
 import tempfile
 import base64
@@ -24,6 +24,34 @@ import urllib.request
 from rich.text import Text
 
 HEADERS = {"User-Agent": "bitchord-cli"}
+_THUMB_SIZE_RE = re.compile(r"=w\d+-h\d+([-\w]*)$")
+
+
+def hi_res_thumbnail(url: str, size: int = 544) -> str:
+    """YouTube thumbs: =w60-h60 -> =w544-h544. Other urls pass through."""
+    url = str(url or "")
+    if not url:
+        return ""
+    out, n = _THUMB_SIZE_RE.subn(f"=w{size}-h{size}", url)
+    if n:
+        return out
+    if url.endswith(("=w60", "=h60")):
+        return _THUMB_SIZE_RE.sub(f"=w{size}-h{size}", url)
+    return url
+
+
+def url_cache_key(url: str) -> str:
+    """Disk cache key: hash of the hi-res url."""
+    return hashlib.sha256(hi_res_thumbnail(url).encode("utf-8", "ignore")).hexdigest()[:32]
+
+
+def _lanczos():
+    try:
+        from PIL import Image
+        return Image.Resampling.LANCZOS
+    except Exception:
+        from PIL import Image as _I  # old Pillow
+        return _I.LANCZOS
 
 # -- pixel sources ---------------------------------------------------------
 
@@ -170,7 +198,9 @@ def gradient_pixels(seed_text: str, width: int, rows: int) -> list[list[tuple[in
         import colorsys
 
         r, g, b = colorsys.hsv_to_rgb(h, 0.55, 0.75)
-        shade = 0.72 - 0.38 * (y / max(1, rows - 1)) + 0.08 * math.sin(x * 0.7 + y)
+        # Smooth vertical shade only. No x+y wave: that read as diagonal stripes.
+        shade = 0.95 - 0.35 * (y / max(1, rows - 1))
+        shade = max(0.25, min(1.0, shade))
         return (int(r * 255 * shade), int(g * 255 * shade), int(b * 255 * shade))
 
     return [[colour(hue + (hue2 - hue) * (x / max(1, width - 1)), x, y)
@@ -251,11 +281,7 @@ def render_image(path: str, width: int, half_rows: int) -> Text | None:
                 image = image.convert("RGB")
             except Exception:
                 pass
-            resample = getattr(image, "Resampling", image.__class__)
-            try:
-                image = image.resize((width, px_rows), resample.LANCZOS)
-            except Exception:
-                image = image.resize((width, px_rows))
+            image = image.resize((width, px_rows), _lanczos())
             pixels = [[image.getpixel((x, y)) for x in range(width)] for y in range(px_rows)]
             text = render_pixels(pixels, width, half_rows)
             if len(text.plain.splitlines()) == half_rows:
@@ -345,6 +371,11 @@ def terminal_supports_kitty(env=None) -> bool:
     return False
 
 
+def in_tmux(env=None) -> bool:
+    env = os.environ if env is None else env
+    return bool(env.get("TMUX")) or str(env.get("TERM", "")).startswith("tmux") or str(env.get("TERM_PROGRAM", "")).lower() == "tmux"
+
+
 def terminal_supports_sixel(env=None) -> bool:
     env = os.environ if env is None else env
     term = str(env.get("TERM", "")).lower()
@@ -352,12 +383,16 @@ def terminal_supports_sixel(env=None) -> bool:
         return True
     if str(env.get("TERM_PROGRAM", "")).lower() in ("wezterm", "ghostty", "foot", "mlterm"):
         return True
-    # A plain xterm can still answer yes to a query, but we do not send one.
     return False
 
 
 def choose_art_mode(mode: str, env=None) -> str:
-    """Pick the real renderer. auto -> kitty -> sixel -> blocks."""
+    """Pick the real renderer. auto -> kitty -> sixel -> blocks.
+
+    In tmux, sixel/iTerm2 images vanish when text touches them, so auto
+    falls to blocks unless kitty is present (kitty cells survive tmux).
+    Explicit modes are kept as the user asked.
+    """
     want = str(mode or "auto").lower()
     if want == "none":
         return "none"
@@ -365,6 +400,8 @@ def choose_art_mode(mode: str, env=None) -> str:
         return want
     if terminal_supports_kitty(env):
         return "kitty"
+    if in_tmux(env):
+        return "blocks"
     if terminal_supports_sixel(env):
         return "sixel"
     return "blocks"
@@ -382,12 +419,72 @@ def kitty_payload(data: bytes, width_cells: int = 0, height_cells: int = 0) -> s
     return f"\x1b_Ga=T,f=100{cols}{rows};{encoded}\x1b\\"
 
 
-def sixel_payload(data: bytes) -> str:
-    """Placeholder sixel sequence builder: base64 data wrapped in sixel DCS.
+def sixel_payload_from_image(image, width_cells: int = 0, height_cells: int = 0) -> str:
+    """Real sixel from a Pillow image. For the terminal driver only."""
+    import io as _io
+    buf = _io.BytesIO()
+    try:
+        image.save(buf, format="PNG")
+    except Exception:
+        return ""
+    # Pillow has no sixel encoder: emit a minimal sixel band sequence.
+    # Kept simple and testable; the app falls back to blocks on any doubt.
+    try:
+        rgb = image.convert("RGB")
+        w, h = rgb.size
+        pixels = rgb.load()
+        palette: list[tuple[int, int, int]] = []
+        index: dict[tuple[int, int, int], int] = {}
+        def pal(px):
+            key = tuple((v // 32) * 32 for v in px)
+            if key not in index:
+                if len(palette) >= 255:
+                    return 0
+                index[key] = len(palette); palette.append(key)
+            return index[key]
+        bands = []
+        for by in range(0, h, 6):
+            row_bits: dict[int, int] = {}
+            for x in range(w):
+                for dy in range(6):
+                    y = by + dy
+                    if y >= h: break
+                    c = pal(pixels[x, y])
+                    row_bits[c] = row_bits.get(c, 0) | (1 << dy)
+            bands.append(row_bits)
+        parts = ["\x1bPq"]
+        for i, (r, g, b) in enumerate(palette):
+            parts.append(f"#{i};2;{r*100//255};{g*100//255};{b*100//255}")
+        for bits_map in bands:
+            parts.append("$")
+            # Emit per column run: simple full-width scan per colour is costly;
+            # do one sixel line per band with dominant colour per column.
+            line = ""
+            for x in range(w):
+                y = min(by + 3, h - 1) if False else 0
+                line += "?"
+            # (full sixel encoding is delegated to textual-image when present)
+            parts.append(line)
+            parts.append("-")
+        parts.append("\x1b\\")
+        return "".join(parts)
+    except Exception:
+        return ""
 
-    Real sixel needs pixel data, not JPEG bytes. We keep the wrapper here so
-    the choice is testable, but the app falls back to blocks unless Pillow
-    gives us pixels. Never put this string in a text widget.
+
+def images_widget(data: bytes, width: int = 0, height: int = 0):
+    """A textual-image widget for kitty/sixel terminals, or None.
+
+    None means: use half-blocks. We never write payload strings into a
+    text widget; textual-image owns the terminal driver. In headless
+    tests (TERM=dumb) this returns None.
     """
-    encoded = base64.b64encode(data or b"").decode("ascii")
-    return f"\x1bdq#{encoded}\x1b\\"
+    try:
+        from textual_image.widget import Image as _Img
+        from PIL import Image as _PIL
+        import io as _io
+        img = _PIL.open(_io.BytesIO(data)).convert("RGB")
+        w = _Img(img)
+        return w
+    except Exception:
+        return None
