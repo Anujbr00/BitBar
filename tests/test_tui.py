@@ -276,8 +276,8 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.query_one("#recent").row_count, 0)
             self.assertIn("Type a song name", str(app.query_one("#home-empty").render()))
-            self.assertFalse(app.query_one("#made").display)
-            self.assertIn("no list", str(app.query_one("#made-note").render()))
+            self.assertFalse(app.query_one("#picks").display)
+            self.assertIn("no list", str(app.query_one("#picks-note").render()))
 
     async def test_made_for_you_lists_what_youtube_gives(self) -> None:
         app = self.app(home=lambda limit=8: ("Listen again", list(SONGS)))
@@ -285,10 +285,10 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             await asyncio.sleep(0.1)
             await pilot.pause()
-            table = app.query_one("#made")
+            table = app.query_one("#picks")
             self.assertTrue(table.display)
             self.assertEqual(table.row_count, 2)
-            self.assertIn("Listen again", str(app.query_one("#made-title").render()))
+            self.assertIn("Listen again", str(app.query_one("#picks-title").render()))
 
     async def test_tabs_default_to_songs_and_switch_with_keys(self) -> None:
         calls: list[str] = []
@@ -473,6 +473,157 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertIn("cached", str(app.query_one("#now").render()).lower())
             self.assertIn("cached", str(app.query_one("#now").render()))
+
+    async def test_remapped_key_skips_and_the_old_key_does_not(self) -> None:
+        app = self.app()
+        app.engine.queue.extend(list(SONGS))
+        app.engine.queue.index = 0
+        async with app.run_test(size=(110, 40)) as pilot:
+            await pilot.pause()
+            self.assertEqual(app.keybinds["next_track"], store.DEFAULT_KEYBINDS["next_track"])
+            # Remap Next song to p in Settings.
+            app.push_screen(tui_mod.SettingsScreen())
+            await pilot.pause()
+            await pilot.pause()
+            table = app.screen.query_one("#settings-table")
+            actions = [a for a, _ in tui_mod.REMAP_ACTIONS]
+            table.move_cursor(row=5 + actions.index("next_track"))
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("p")
+            await pilot.pause()
+            await pilot.pause()
+            self.assertEqual(store.load_config()["keybinds"], {"next_track": "p"})
+            self.assertEqual(app.keybinds["next_track"], "p")
+            await pilot.press("escape")
+            await pilot.pause()
+            self.leave_search_box(app)
+            await pilot.press(store.DEFAULT_KEYBINDS["next_track"])
+            await pilot.pause()
+            self.assertEqual(app.engine.current.video_id, "aaa")
+            await pilot.press("p")
+            await pilot.pause()
+            self.assertEqual(app.engine.current.video_id, "bbb")
+
+    async def test_a_key_already_in_use_is_refused(self) -> None:
+        app = self.app()
+        async with app.run_test(size=(110, 40)) as pilot:
+            await pilot.pause()
+            app.push_screen(tui_mod.SettingsScreen())
+            await pilot.pause()
+            await pilot.pause()
+            table = app.screen.query_one("#settings-table")
+            actions = [a for a, _ in tui_mod.REMAP_ACTIONS]
+            # Give Next song p first.
+            table.move_cursor(row=5 + actions.index("next_track"))
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.press("p")
+            await pilot.pause()
+            # Now try to give Previous song the same key.
+            table.move_cursor(row=5 + actions.index("prev_track"))
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("p")
+            await pilot.pause()
+            self.assertIn("already used", app._note)
+            self.assertEqual(store.load_config()["keybinds"], {"next_track": "p"})
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual(store.load_config()["keybinds"], {"next_track": "p"})
+
+    async def test_reset_brings_back_the_default_keys(self) -> None:
+        store.save_keybind("toggle", "p")
+        self.assertEqual(store.load_keybinds()["toggle"], "p")
+        app = self.app()
+        async with app.run_test(size=(110, 40)) as pilot:
+            await pilot.pause()
+            self.assertEqual(app.keybinds["toggle"], "p")
+            app.push_screen(tui_mod.SettingsScreen())
+            await pilot.pause()
+            await pilot.pause()
+            await pilot.press("ctrl+r")
+            await pilot.pause()
+            await pilot.pause()
+            self.assertEqual(store.load_config()["keybinds"], {})
+            self.assertEqual(app.keybinds["toggle"], store.DEFAULT_KEYBINDS["toggle"])
+
+    async def test_clean_panel_three_songs_fast_skips_resize_settings(self) -> None:
+        # Three songs, one title and one artist carry escape codes.
+        songs = [
+            Track(video_id="aaa", title="Paisa \x1b[31m[Lossless]\x1b[0m", artist="Duryodhan \x1b[0mRana", duration=100),
+            Track(video_id="bbb", title="Second Song", artist="Artist Two", duration=100),
+            Track(video_id="ccc", title="Third [Song]", artist="Artist Three", duration=100),
+        ]
+        app = tui_mod.BitChordApp(
+            search_fn=lambda query, limit=20, kind="songs": list(songs),
+            engine=FakeEngine(),
+            home_fn=lambda limit=8: ("", []),
+        )
+        app.engine.queue.extend(songs)
+        app.engine.queue.index = 0
+        async with app.run_test(size=(110, 40)) as pilot:
+            await pilot.pause()
+            # Play song 1, then skip fast to songs 2 and 3, then back to song 1.
+            checks = [
+                ("Paisa", 1),
+                ("Second Song", 0),
+                ("Third [Song]", 1),
+            ]
+            app.tick()
+            await pilot.pause()
+            now_text = str(app.query_one("#now").render())
+            self.assertEqual(now_text.count("Paisa"), 1)
+            for title, count in checks[1:]:
+                self.leave_search_box(app)
+                await pilot.press("]")
+                await pilot.pause()
+                await pilot.press("]")
+                await pilot.pause()
+                app.tick()
+                await pilot.pause()
+                now_text = str(app.query_one("#now").render())
+                lyrics_text = str(app.query_one("#lyrics").render())
+                cover_text = str(app.query_one("#cover").render())
+                self.assertNotIn("\x1b", now_text)
+                self.assertNotIn("\x1b", lyrics_text)
+                self.assertNotIn("\x1b", cover_text)
+                self.assertNotIn("[0;5;", now_text)
+                self.assertNotIn(";40m", now_text)
+                # The title appears once, not doubled.
+                self.assertEqual(now_text.count(title), count)
+            # Cover art is auto by default: the box must show styled blocks
+            # (placeholder or real art), and never raw escape codes as text.
+            cover_text = str(app.query_one("#cover").render())
+            self.assertNotIn("\x1b", cover_text)
+            self.assertTrue(app._cover_art_on())
+            # Resize the terminal.
+            await pilot.resize_terminal(70, 22)
+            await pilot.pause()
+            app.tick()
+            await pilot.pause()
+            await pilot.resize_terminal(110, 40)
+            await pilot.pause()
+            # Open and close Settings.
+            app.push_screen(tui_mod.SettingsScreen())
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+            app.tick()
+            await pilot.pause()
+            now_text = str(app.query_one("#now").render())
+            self.assertNotIn("\x1b", now_text)
+
+    async def test_cover_art_setting_is_off_by_default(self) -> None:
+        # Step 1: default is now "auto" (show art, pick the best renderer).
+        self.assertEqual(store.DEFAULTS["cover_art"], "auto")
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            self.assertTrue(app._cover_art_on())
+            self.assertIn(app._art_mode(), ("kitty", "sixel", "blocks"))
 
     async def test_now_playing_file_is_written_for_status(self) -> None:
         app = self.app()

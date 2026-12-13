@@ -47,10 +47,52 @@ def format_duration(seconds: int | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-_]")
+
+
+def clean_text(text) -> str:
+    """Remove ANSI escapes and carriage returns so text widgets stay clean."""
+    if text is None:
+        return ""
+    out = ANSI_RE.sub("", str(text))
+    return out.replace("\r\n", "\n").replace("\r", "")
+
+
+def escape_markup(text) -> str:
+    """Escape Rich markup brackets after cleaning, for markup=True widgets."""
+    return clean_text(text).replace("[", "\\[")
+
+
 def truncate(text: str, width: int) -> str:
     if width <= 0:
         return ""
+    text = clean_text(text).replace("\n", " ")
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def codec_label(codec_name: str = "", samplerate: int | None = None, quality: str = "") -> str:
+    q = clean_text(quality or "").strip().lower()
+    if q in ("max",):
+        return "max"
+    if q.startswith("hires") or "hi-res" in q or "hires" in q:
+        return "Hi-Res Lossless"
+    if q.startswith("lossless"):
+        return "Lossless"
+    if q and q not in ("auto", "aac", "medium"):
+        # e.g. "flac 16/44"
+        first = q.split()[0]
+        if first in ("flac", "alac", "pcm", "wav"):
+            return "Lossless"
+        return q
+    name = clean_text(codec_name or "").strip().lower()
+    mapping = {"opus": "Opus", "aac": "AAC", "mp3": "MP3", "vorbis": "Vorbis", "flac": "Lossless", "alac": "Lossless", "pcm": "Lossless", "wav": "Lossless"}
+    if name in mapping:
+        if name == "flac" and samplerate and int(samplerate) >= 96000:
+            return "Hi-Res Lossless"
+        return mapping[name]
+    if q == "aac":
+        return "AAC"
+    return "audio"
 
 
 def table(headers: list[str], rows: list[list[str]]) -> str:

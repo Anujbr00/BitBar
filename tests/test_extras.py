@@ -111,6 +111,33 @@ class StatusCommandTests(unittest.TestCase):
         store.set_config("eq", "vocal")
         self.assertEqual(store.load_config()["eq"], "vocal")
 
+    def test_no_saved_keys_gives_the_defaults(self) -> None:
+        self.assertEqual(store.load_keybinds(), store.DEFAULT_KEYBINDS)
+
+    def test_a_saved_key_overrides_only_that_action(self) -> None:
+        store.save_keybind("toggle", "p")
+        effective = store.load_keybinds()
+        self.assertEqual(effective["toggle"], "p")
+        self.assertEqual(effective["next_track"], store.DEFAULT_KEYBINDS["next_track"])
+        self.assertEqual(store.load_config()["keybinds"], {"toggle": "p"})
+
+    def test_reset_forgets_the_saved_keys(self) -> None:
+        store.save_keybind("toggle", "p")
+        store.reset_keybinds()
+        self.assertEqual(store.load_keybinds()["toggle"], store.DEFAULT_KEYBINDS["toggle"])
+        self.assertEqual(store.load_config()["keybinds"], {})
+
+    def test_bad_saved_keys_fall_back_to_the_defaults(self) -> None:
+        store.save_config({"keybinds": {"toggle": 5, "bogus": "x", "next_track": "p,q"}})  # type: ignore[arg-type]
+        effective = store.load_keybinds()
+        self.assertEqual(effective["toggle"], store.DEFAULT_KEYBINDS["toggle"])
+        self.assertEqual(effective["next_track"], store.DEFAULT_KEYBINDS["next_track"])
+        self.assertNotIn("bogus", effective)
+
+    def test_keybinds_can_be_set_as_json_from_the_cli(self) -> None:
+        store.set_config("keybinds", '{"toggle": "p"}')
+        self.assertEqual(store.load_keybinds()["toggle"], "p")
+
 
 if __name__ == "__main__":
     unittest.main()

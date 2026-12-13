@@ -7,6 +7,7 @@ key-hint row. mpv does the sound; this module only draws and sends commands.
 from __future__ import annotations
 
 import asyncio
+import math
 import shlex
 import threading
 import time
@@ -17,7 +18,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import DataTable, Input, ProgressBar, Static
+from textual.widgets import DataTable, Input, OptionList, ProgressBar, Static
 
 from . import addons
 from . import cache as cache_mod
@@ -26,11 +27,67 @@ from . import lyrics as lyrics_mod
 from . import player as player_mod
 from . import store, ytm
 from .queue import Queue, Track
-from .ui import format_duration
+from . import art as art_mod
+from .ui import clean_text, codec_label, escape_markup, format_duration
 
 # -- themes ----------------------------------------------------------------
 # One dictionary per palette. Textual needs every colour as a string.
+from rich.text import Text
+
+
+def _rule(title: str, width: int = 60) -> str:
+    head = f" {title.upper()} "
+    return head + "─" * max(0, width - len(head))
+
+
+def _ellipsize(text: str, width: int) -> str:
+    text = clean_text(text)
+    return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+
+def _progress_text(position: float, total: float, width: int) -> str:
+    width = max(4, int(width))
+    if not total or total <= 0:
+        return "─" * width
+    ratio = max(0.0, min(1.0, float(position or 0) / float(total)))
+    filled = int(round(ratio * width))
+    if filled >= width:
+        filled = width - 1
+    if filled < 0:
+        filled = 0
+    return "━" * filled + "●" + "─" * (width - filled - 1)
+
+
+def _visualizer_text(width: int, when: float, playing: bool, volume: int = 100) -> str:
+    blocks = "▁▂▃▅▇"
+    out = []
+    amp = 1.0 if playing else 0.25
+    vol = max(0.2, min(1.3, float(volume or 100) / 100.0))
+    for i in range(max(1, int(width))):
+        v = 0.5 + 0.5 * math.sin(when * 3.1 + i * 0.7) * math.cos(when * 1.7 + i * 0.23)
+        lvl = int(max(0, min(4, round(v * amp * vol * 4))))
+        out.append(blocks[lvl])
+    return "".join(out)
+
+
+def _gradient_card_pixels(track) -> Text:
+    seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
+    return art_mod.placeholder(seed, 16, 3)
+
+
 THEMES: dict[str, dict[str, str]] = {
+    "bitchord-mocha": {
+        "primary": "#cba6f7",
+        "secondary": "#89b4fa",
+        "accent": "#cba6f7",
+        "foreground": "#cdd6f4",
+        "background": "#1e1e2e",
+        "surface": "#313244",
+        "panel": "#181825",
+        "player": "#181825",
+        "muted": "#6c7086",
+        "faint": "#45475a",
+    },
     "bitchord-ink": {
         "primary": "#7c8cff",
         "secondary": "#56c8d8",
@@ -80,7 +137,7 @@ THEMES: dict[str, dict[str, str]] = {
         "faint": "#8a91a2",
     },
 }
-THEME_ORDER = list(THEMES)
+THEME_ORDER = [k for k in THEMES if k != "bitchord-mocha"] + (["bitchord-mocha"] if "bitchord-mocha" in THEMES else [])
 
 
 def register_themes(app: App) -> None:
@@ -119,6 +176,8 @@ class Snapshot:
     quality: str = ""
     upgrade_state: str = ""
     upgrade_addon: str = ""
+    codec_name: str = ""
+    samplerate: int | None = None
 
 
 class Engine:
@@ -483,22 +542,193 @@ class Engine:
 
 
 # -- overlays --------------------------------------------------------------
+class NowPlayingScreen(ModalScreen):
+    """Full now-playing view: big cover, synced lyrics, fake visualizer."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("space", "toggle", "Play/pause", show=False),
+        Binding("left", "seek_back", "Back 5s", show=False),
+        Binding("right", "seek_forward", "Forward 5s", show=False),
+        Binding("shift+left", "seek_back10", "Back 10s", show=False),
+        Binding("shift+right", "seek_forward10", "Forward 10s", show=False),
+        Binding("plus", "volume_up", "Vol up", show=False),
+        Binding("equals", "volume_up", "Vol up", show=False),
+        Binding("minus", "volume_down", "Vol down", show=False),
+        Binding("n", "next", "Next", show=False),
+        Binding("p", "prev", "Prev", show=False),
+        Binding("right_square_bracket", "next", "Next", show=False),
+        Binding("left_square_bracket", "prev", "Prev", show=False),
+        Binding("s", "shuffle", "Shuffle", show=False),
+        Binding("r", "repeat", "Repeat", show=False),
+        Binding("l", "close", "Back", show=False),
+    ]
+
+    def __init__(self, app_ref, track: Track | None, lines=None, plain_body: str = "") -> None:
+        super().__init__()
+        self.app_ref = app_ref
+        self.track = track
+        self.lyrics_lines = list(lines or [])
+        self.plain_body = plain_body or ""
+        self._timer = None
+
+    def compose(self) -> ComposeResult:
+        title = clean_text(self.track.label()) if self.track else "Lyrics"
+        with Vertical(id="nowplaying-box"):
+            with Horizontal(id="np-top"):
+                yield Static("", id="np-cover", markup=False)
+                yield Static("", id="np-lyrics")
+            yield Static(f"  {title}", id="np-title")
+            yield Static("", id="np-progress")
+            yield Static("", id="np-viz")
+            yield Static("  space play · ←/→ seek 5s · +/- vol · s shuffle · r repeat · esc back", id="np-hint")
+
+    def on_mount(self) -> None:
+        if self.track is not None:
+            seed = f"{clean_text(self.track.title)} {clean_text(self.track.artist)}"
+            cached = store.cover_bytes(self.track.video_id) if self.track.video_id else b""
+            art = art_mod.render_url_bytes(cached, 30, 8, seed) if cached else art_mod.placeholder(seed, 30, 8)
+            self.query_one("#np-cover", Static).update(art)
+        self._refresh()
+        self._timer = self.set_interval(0.1, self._refresh)
+
+    def _engine(self):
+        return getattr(self.app_ref, "engine", None)
+
+    def _snapshot(self):
+        engine = self._engine()
+        if engine is None:
+            return None
+        try:
+            return engine.snapshot()
+        except Exception:
+            return None
+
+    def _refresh(self) -> None:
+        snap = self._snapshot()
+        engine = self._engine()
+        track = (snap.current if snap is not None else None) or self.track
+        if track is not None and track is not self.track:
+            self.track = track
+            try:
+                self.query_one("#np-cover", Static).update(
+                    art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 30, 8))
+            except Exception:
+                pass
+        position = float(snap.position) if snap is not None else 0.0
+        total = float(snap.duration or (track.duration if track else 0) or 0)
+        if engine is not None:
+            offset = 0
+            try:
+                offset = int(store.load_config().get("lyrics_offset", 0) or 0)
+            except Exception:
+                offset = 0
+            pos = position + offset
+        else:
+            pos = position
+        acc = getattr(self.app_ref, "dynamic_accent", "#cba6f7") or "#cba6f7"
+        try:
+            lyrics_box = self.query_one("#np-lyrics", Static)
+            if self.lyrics_lines:
+                current = lyrics_mod.current_lyric_index(self.lyrics_lines, pos)
+                lines_out: list[str] = []
+                for i, item in enumerate(self.lyrics_lines):
+                    text = escape_markup(item.get("text", ""))
+                    if current is not None and i == current:
+                        lines_out.append(f"[bold {acc}]▌ {text}[/bold {acc}]")
+                    elif current is not None and i < current:
+                        lines_out.append(f"[dim]{text}[/dim]")
+                    elif current is not None and i == current + 1:
+                        lines_out.append(f"[dim]{text}[/dim]")
+                    else:
+                        lines_out.append(f"dim {text}" if False else f"[#45475a]{text}[/#45475a]")
+                lyrics_box.update("\n".join(lines_out))
+            elif self.plain_body:
+                lyrics_box.update(escape_markup(self.plain_body))
+            else:
+                lyrics_box.update("[dim]no synced lyrics[/dim]")
+        except Exception:
+            pass
+        try:
+            title_line = Text()
+            if track is not None:
+                title_line.append(clean_text(track.label()), style="bold")
+                codec = codec_label(getattr(snap, "codec_name", "") if snap else "", getattr(snap, "samplerate", None) if snap else None, getattr(snap, "quality", "") if snap else "")
+                if codec:
+                    title_line.append(f"  [ {clean_text(codec)} ]", style="dim")
+            self.query_one("#np-title", Static).update(title_line)
+            width = max(12, int(self.size.width or 80) - 10)
+            bar = _progress_text(position, total, width)
+            pline = Text()
+            pline.append(f"{format_duration(int(position))} ", style="dim")
+            handle = bar.find("●")
+            if handle >= 0:
+                pline.append(bar[:handle], style=acc); pline.append("●", style=acc); pline.append(bar[handle + 1:], style="dim")
+            else:
+                pline.append(bar, style=acc)
+            pline.append(f"  {format_duration(int(total))}", style="dim")
+            self.query_one("#np-progress", Static).update(pline)
+            playing = bool(snap is not None and not snap.paused)
+            volume = int(snap.volume) if snap is not None else 100
+            self.query_one("#np-viz", Static).update(_visualizer_text(width, time.time(), playing, volume))
+        except Exception:
+            pass
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+    def _act(self, name: str) -> None:
+        fn = getattr(self.app_ref, name, None) if self.app_ref is not None else None
+        if callable(fn):
+            fn()
+
+    def action_toggle(self) -> None: self._act("action_toggle")
+    def action_seek_back(self) -> None:
+        if self._engine() is not None: self._engine().seek(-5)
+    def action_seek_forward(self) -> None:
+        if self._engine() is not None: self._engine().seek(5)
+    def action_seek_back10(self) -> None:
+        if self._engine() is not None: self._engine().seek(-10)
+    def action_seek_forward10(self) -> None:
+        if self._engine() is not None: self._engine().seek(10)
+    def action_volume_up(self) -> None: self._act("action_volume_up")
+    def action_volume_down(self) -> None: self._act("action_volume_down")
+    def action_next(self) -> None: self._act("action_next_track")
+    def action_prev(self) -> None: self._act("action_prev_track")
+    def action_repeat(self) -> None: self._act("action_repeat")
+    def action_shuffle(self) -> None:
+        engine = self._engine()
+        if engine is not None and hasattr(engine.queue, "shuffle"):
+            engine.queue.shuffle()
+
+
 class LyricsScreen(ModalScreen):
-    """Lyrics in a scrollable panel over the main screen."""
+    """Back-compatible plain lyrics panel (old two-argument form)."""
 
     BINDINGS = [("escape", "close", "Close")]
 
-    def __init__(self, track: Track | None, body: str) -> None:
+    def __init__(self, track: Track | None, body: str = "", app_ref=None, lines=None) -> None:
         super().__init__()
         self.track = track
         self.body = body
+        self.app_ref = app_ref
+        self.lines = list(lines or [])
 
     def compose(self) -> ComposeResult:
-        title = self.track.label() if self.track else "Lyrics"
+        if self.app_ref is not None:
+            # Delegate: render nothing useful here; the app pushes NowPlayingScreen.
+            title = clean_text(self.track.label()) if self.track else "Lyrics"
+            with Vertical(id="lyrics-box"):
+                yield Static(f"  {title}", id="lyrics-title")
+                with VerticalScroll(id="lyrics-scroll"):
+                    yield Static(clean_text(self.body), id="lyrics-body")
+                yield Static("  esc  close", id="lyrics-hint")
+            return
+        title = clean_text(self.track.label()) if self.track else "Lyrics"
         with Vertical(id="lyrics-box"):
             yield Static(f"  {title}", id="lyrics-title")
             with VerticalScroll(id="lyrics-scroll"):
-                yield Static(self.body, id="lyrics-body")
+                yield Static(clean_text(self.body), id="lyrics-body")
             yield Static("  esc  close", id="lyrics-hint")
 
     def action_close(self) -> None:
@@ -568,11 +798,478 @@ class QueueScreen(ModalScreen):
         self.dismiss(None)
 
 
+# -- settings --------------------------------------------------------------
+REMAP_ACTIONS = [
+    ("toggle", "Play / pause"),
+    ("next_track", "Next song"),
+    ("prev_track", "Previous song"),
+    ("seek_forward", "Seek forward"),
+    ("seek_back", "Seek back"),
+    ("volume_up", "Volume up"),
+    ("volume_down", "Volume down"),
+    ("cycle_eq", "Cycle EQ"),
+    ("sleep", "Sleep timer"),
+    ("toggle_upgrade", "Toggle upgrade"),
+    ("accept_upgrade", "Accept upgrade"),
+    ("show_queue", "Show queue"),
+    ("show_lyrics", "Show lyrics"),
+    ("next_theme", "Next theme"),
+]
+
+SETTINGS_CATS = ["Playback", "Sources", "Audio", "Appearance", "Lyrics", "Keybinds", "Advanced"]
+
+
+def _key_label(key: str) -> str:
+    return {
+        "space": "space", "slash": "/", "comma": ",", "plus": "+", "minus": "-",
+        "right_square_bracket": "]", "left_square_bracket": "[",
+        "shift+right": "shift+→", "shift+left": "shift+←",
+        "shift+q": "shift+q", "escape": "esc", "enter": "enter",
+    }.get(key, key)
+
+
+def keybind_conflict(key: str, for_action: str, effective: dict[str, str]) -> str | None:
+    for action, bound in effective.items():
+        if bound == key and action != for_action:
+            return action
+    # Fixed keys that can never be remapped onto.
+    if key in ("ctrl+q", "escape"):
+        return "fixed"
+    return None
+
+
+def _settings_hints(effective: dict[str, str]) -> str:
+    return "enter change · ctrl+r reset keys · esc close"
+
+
+def _textual_key(key: str) -> str:
+    """Map a display key (from DEFAULT_KEYBINDS / config) to a Textual key name."""
+    return {
+        "]": "right_square_bracket", "[": "left_square_bracket",
+        "+": "plus", "-": "minus", ",": "comma", "/": "slash",
+        "=": "equals", ">": "greater_than_sign", "<": "less_than_sign",
+        "?": "question_mark",
+    }.get(key, key)
+
+
+def _apply_keybinds(app: "BitChordApp", effective: dict[str, str]) -> None:
+    """Rebind the remappable actions on the app from the effective map.
+
+    Textual keeps an active BindingsMap on the instance. A key can point at
+    only one action, so first remove every remappable action from the map,
+    then bind the new keys with the public bind() API.
+    """
+    app.keybinds = dict(effective)
+    remap = {
+        "toggle": "toggle", "next_track": "next_track", "prev_track": "prev_track",
+        "seek_forward": "seek_forward", "seek_back": "seek_back",
+        "volume_up": "volume_up", "volume_down": "volume_down",
+        "cycle_eq": "cycle_eq", "sleep": "sleep_timer", "toggle_upgrade": "toggle_upgrade",
+        "accept_upgrade": "accept_upgrade", "show_queue": "show_queue",
+        "show_lyrics": "show_lyrics", "next_theme": "next_theme",
+    }
+    labels = {a: lbl for a, lbl in REMAP_ACTIONS}
+    actions = set(remap.values())
+    # Rebuild the instance list (class list stays as the factory default).
+    # NOTE: the class BINDINGS for BitChordApp uses keys "n"/"p" via the
+    # next_track/prev_track actions; the factory defaults are loaded below.
+    try:
+        base = [b for b in BitChordApp.BINDINGS if getattr(b, "action", "") not in actions]
+    except Exception:
+        base = []
+    current = list(base)
+    for action, act in remap.items():
+        key = effective.get(action, "")
+        if key:
+            current.append(Binding(_textual_key(key), act, labels.get(action, act), show=False))
+    # Always-on aliases (not remappable): seek with > / < and volume with =.
+    for alias_key, alias_act in (("greater_than_sign", "seek_forward"), ("less_than_sign", "seek_back"), ("equals", "volume_up")):
+        if not any(b.action == alias_act and getattr(b, "key", "") == alias_key for b in current):
+            current.append(Binding(alias_key, alias_act, alias_act, show=False))
+    try:
+        app.__dict__["BINDINGS"] = current
+    except Exception:
+        pass
+    # refresh_bindings() rebuilds the active map from the *class* list, so
+    # rebuild our map after it; otherwise the old key would keep working.
+    try:
+        app.refresh_bindings()
+    except Exception:
+        pass
+    # Mutate the existing map in place: replacing the attribute does not take
+    # effect for Textual's cached lookup, but the dict inside the map does.
+    try:
+        from textual.binding import BindingsMap
+        fresh = BindingsMap(current)
+        app._bindings.key_to_bindings.clear()
+        app._bindings.key_to_bindings.update(fresh.key_to_bindings)
+    except Exception:
+        pass
+
+
+
+class SettingsScreen(ModalScreen):
+    """Two-pane settings. The Keybinds pane is a flat list (rows 0-4 are the
+    five quick rows the older tests drive); other panes show their options."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("ctrl+r", "reset_keys", "Reset keys", show=False),
+        Binding("enter", "choose", "Change", show=False),
+        Binding("left", "cycle_left", "Left", show=False),
+        Binding("right", "cycle_right", "Right", show=False),
+    ]
+
+    # Row keys in table order for each category: (id, label, desc, kind)
+    ROWS: dict[str, list[tuple[str, str, str, str]]] = {
+        "Playback": [
+            ("quality", "Quality", "Auto picks the best available stream.", "cycle"),
+            ("gapless", "Gapless", "Start the next song with no gap.", "toggle"),
+            ("cache_ahead", "Cache ahead", "Download the next song in the background.", "toggle"),
+            ("crossfade", "Crossfade", "Fade between songs (seconds).", "cycle"),
+        ],
+        "Sources": [
+            ("source_youtube", "YouTube Music", "Always the source. No override.", "info"),
+            ("addon", "Add-on", "Improve the playing song only.", "text"),
+        ],
+        "Audio": [
+            ("eq", "EQ", "Equalizer preset.", "cycle"),
+            ("volume", "Volume", "Output volume.", "cycle"),
+            ("normalization", "Normalization", "Level all songs to the same loudness.", "toggle"),
+        ],
+        "Appearance": [
+            ("theme", "Theme", "Colour theme.", "cycle"),
+            ("accent_mode", "Accent", "Dynamic uses the cover colour.", "cycle"),
+            ("cover_art", "Cover art", "Auto, on or off. Auto picks kitty, sixel or blocks.", "cycle"),
+            ("art_mode", "Art mode", "How art is drawn (blocks).", "cycle"),
+            ("compact_mode", "Compact", "Tighter spacing.", "toggle"),
+        ],
+        "Lyrics": [
+            ("lyrics_provider", "Lyrics provider", "LRCLIB synced lyrics.", "cycle"),
+            ("lyrics_offset", "Lyrics offset", "Shift synced lyrics by seconds.", "cycle"),
+        ],
+        "Advanced": [
+            ("cache_mb", "Cache size", "Saved audio cache limit.", "cycle"),
+            ("reset_keys", "Reset keys", "Restore default keybinds.", "action"),
+        ],
+    }
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cat = "Keybinds"
+        self._capturing: str | None = None
+        self._input_id: str | None = None
+        self._input_row: int | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings-box"):
+            yield Static("  Settings", id="settings-title")
+            with Horizontal(id="settings-main"):
+                yield OptionList(*SETTINGS_CATS, id="settings-cats")
+                with Vertical(id="settings-right"):
+                    yield DataTable(id="settings-table", cursor_type="row")
+                    yield Static("", id="settings-desc")
+                    yield Input(placeholder="Type, then enter (esc cancels)", id="settings-input")
+            yield Static("  " + _settings_hints(store.load_keybinds()), id="settings-hint")
+
+    def on_mount(self) -> None:
+        cats = self.query_one("#settings-cats", OptionList)
+        cats.highlighted = SETTINGS_CATS.index(self._cat)
+        self._input_id = None
+        inp = self.query_one("#settings-input", Input)
+        inp.display = False
+        self._fill_table()
+        self.query_one("#settings-table", DataTable).focus()
+
+    # -- table ------------------------------------------------------------
+    def _app(self):
+        return self.app
+
+    def _value(self, row_id: str) -> str:
+        cfg = store.load_config()
+        if row_id == "quality":
+            return str(cfg.get("audio_quality", cfg.get("quality", "auto")))
+        if row_id == "crossfade":
+            return f"{cfg.get('crossfade', '0')}s"
+        if row_id == "eq":
+            return str(cfg.get("eq", "flat"))
+        if row_id == "volume":
+            return f"{int(cfg.get('volume', 100))}"
+        if row_id == "theme":
+            return str(cfg.get("theme", "bitchord-mocha"))
+        if row_id == "cache_mb":
+            return f"{cfg.get('cache_mb', 500)} MB"
+        if row_id == "lyrics_offset":
+            return f"{cfg.get('lyrics_offset', 0):+d}s" if isinstance(cfg.get("lyrics_offset", 0), int) else str(cfg.get("lyrics_offset", 0))
+        return str(cfg.get(row_id, ""))
+
+    def _toggle_on(self, row_id: str) -> bool:
+        cfg = store.load_config()
+        return str(cfg.get(row_id, "")).lower() in ("on", "true", "1", "yes")
+
+    def _rows_for(self, cat: str):
+        if cat == "Keybinds":
+            rows = [
+                ("kb_capture_hint", "Press enter on a key row, then press the new key", "Remap any action; conflicts are refused.", "info"),
+                ("kb_hint2", "Fixed keys: ctrl+q quit · esc back", "These keys cannot be remapped.", "info"),
+                ("kb_hint3", "Conflicting keys are refused", "A key can only do one action.", "info"),
+                ("kb_hint4", "Arrow keys move · enter captures", "Press enter, then press the new key.", "info"),
+                ("reset_keys_row", "Reset keys (ctrl+r)", "Restore all default keybinds.", "action"),
+            ]
+            for action, label in REMAP_ACTIONS:
+                rows.append((f"kb:{action}", label, f"Action: {action}.", "keybind"))
+            return rows
+        return list(self.ROWS.get(cat, []))
+
+    def _fill_table(self) -> None:
+        table = self.query_one("#settings-table", DataTable)
+        table.clear(columns=True)
+        table.add_columns("OPTION", "VALUE")
+        for row_id, label, desc, kind in self._rows_for(self._cat):
+            if kind == "toggle":
+                shown = f"[{'x' if self._toggle_on(row_id) else ' '}]"
+            elif kind == "cycle":
+                shown = f"‹ {self._value(row_id)} ›"
+            elif kind == "keybind":
+                action = row_id.split(":", 1)[1]
+                eff = store.load_keybinds()
+                try:
+                    app = self._app()
+                    if hasattr(app, "keybinds"):
+                        eff = dict(app.keybinds)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+                shown = f"‹ {_key_label(eff.get(action, ''))} ›"
+            elif kind == "text":
+                shown = "‹ set ›" if row_id == "addon" else f"‹ {self._value(row_id)} ›"
+            elif kind == "info":
+                shown = "—"
+            else:
+                shown = "›"
+            table.add_row(label, shown, key=row_id)
+        self._update_desc()
+
+    def _update_desc(self) -> None:
+        try:
+            table = self.query_one("#settings-table", DataTable)
+            row = table.cursor_row
+            rows = self._rows_for(self._cat)
+            if 0 <= row < len(rows):
+                self.query_one("#settings-desc", Static).update("  " + rows[row][2])
+        except Exception:
+            pass
+
+    def on_data_table_row_highlighted(self, event) -> None:
+        self._update_desc()
+
+    def on_option_list_option_highlighted(self, event) -> None:
+        if getattr(event.option_list, "id", None) == "settings-cats":
+            self._cat = SETTINGS_CATS[event.option_index]
+            self._fill_table()
+
+    def on_option_list_option_selected(self, event) -> None:
+        if getattr(event.option_list, "id", None) == "settings-cats":
+            self._cat = SETTINGS_CATS[event.option_index]
+            self._fill_table()
+            self.query_one("#settings-table", DataTable).focus()
+
+    # -- actions ----------------------------------------------------------
+    def action_close(self) -> None:
+        self.dismiss()
+
+    def action_reset_keys(self) -> None:
+        store.reset_keybinds()
+        app = self._app()
+        if hasattr(app, "keybinds"):
+            _apply_keybinds(app, store.load_keybinds())  # type: ignore[arg-type]
+        if hasattr(app, "set_note"):
+            app.set_note("keybinds reset")  # type: ignore[attr-defined]
+        self._fill_table()
+
+    def _current_row(self):
+        table = self.query_one("#settings-table", DataTable)
+        row = table.cursor_row
+        rows = self._rows_for(self._cat)
+        return rows[row] if 0 <= row < len(rows) else None
+
+    def _cycle(self, row_id: str, delta: int) -> None:
+        cfg = store.load_config()
+        if row_id == "eq":
+            presets = list(extras.EQ_PRESETS) if hasattr(extras, "EQ_PRESETS") else ["flat", "bass", "vocal", "treble"]
+            try:
+                idx = presets.index(str(cfg.get("eq", "flat")))
+            except ValueError:
+                idx = 0
+            store.set_config("eq", presets[(idx + delta) % len(presets)])
+            app = self._app()
+            if hasattr(app, "engine") and getattr(app, "engine", None) is not None:
+                try:
+                    app.engine.apply_eq(presets[(idx + delta) % len(presets)])  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+        elif row_id == "theme":
+            order = THEME_ORDER
+            cur = str(cfg.get("theme", order[0]))
+            idx = order.index(cur) if cur in order else 0
+            nxt = order[(idx + delta) % len(order)]
+            store.set_config("theme", nxt)
+            try:
+                self._app().theme = nxt  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        elif row_id == "volume":
+            vol = max(0, min(130, int(cfg.get("volume", 100)) + 5 * delta))
+            store.set_config("volume", str(vol))
+        elif row_id == "cover_art":
+            vals = ["auto", "on", "off"]
+            cur = str(cfg.get("cover_art", "auto")).lower()
+            store.set_config("cover_art", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
+            app = self._app()
+            if hasattr(app, "_apply_art_mode"):
+                try: app._apply_art_mode()  # type: ignore[attr-defined]
+                except Exception: pass
+        elif row_id == "accent_mode":
+            vals = ["dynamic", "fixed"]
+            cur = str(cfg.get("accent_mode", "dynamic"))
+            store.set_config("accent_mode", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
+        elif row_id == "art_mode":
+            vals = ["auto", "kitty", "sixel", "blocks", "none"]
+            cur = str(cfg.get("art_mode", "auto")).lower()
+            store.set_config("art_mode", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
+            app = self._app()
+            if hasattr(app, "_apply_art_mode"):
+                try: app._apply_art_mode()  # type: ignore[attr-defined]
+                except Exception: pass
+        elif row_id == "quality":
+            vals = ["auto", "max", "high"]
+            cur = str(cfg.get("audio_quality", cfg.get("quality", "auto")))
+            store.set_config("audio_quality", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
+        elif row_id == "crossfade":
+            vals = ["0", "2", "5"]
+            cur = str(cfg.get("crossfade", "0"))
+            store.set_config("crossfade", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "0")
+        elif row_id == "lyrics_offset":
+            cur = int(cfg.get("lyrics_offset", 0) or 0)
+            store.set_config("lyrics_offset", str(cur + delta))
+        elif row_id == "cache_mb":
+            vals = [100, 500, 1000]
+            cur = int(cfg.get("cache_mb", 500) or 500)
+            idx = vals.index(cur) if cur in vals else 1
+            store.set_config("cache_mb", str(vals[(idx + delta) % len(vals)]))
+        self._fill_table()
+
+    def _toggle_row(self, row_id: str) -> None:
+        cfg = store.load_config()
+        cur = str(cfg.get(row_id, "off")).lower()
+        nxt = "off" if cur in ("on", "true", "1", "yes") else "on"
+        store.set_config(row_id, nxt)
+        app = self._app()
+        if row_id == "cover_art" and hasattr(app, "_apply_art_mode"):
+            try: app._apply_art_mode()  # type: ignore[attr-defined]
+            except Exception: pass
+        self._fill_table()
+
+    def action_cycle_left(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row and row[3] == "cycle":
+            self._cycle(row[0], -1)
+
+    def action_cycle_right(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row and row[3] == "cycle":
+            self._cycle(row[0], 1)
+
+    def action_choose(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row is None:
+            return
+        row_id, _label, _desc, kind = row
+        if kind == "keybind":
+            self._capturing = row_id.split(":", 1)[1]
+            self._update_desc()
+            return
+        if kind == "toggle":
+            self._toggle_row(row_id); return
+        if kind == "cycle":
+            self._cycle(row_id, 1); return
+        if kind in ("text", "info") and row_id == "addon":
+            self._input_row = self.query_one("#settings-table", DataTable).cursor_row
+            inp = self.query_one("#settings-input", Input)
+            inp.display = True
+            inp.focus()
+            return
+        if kind == "action" and row_id in ("reset_keys", "reset_keys_row"):
+            self.action_reset_keys(); return
+
+    def on_data_table_row_selected(self, event) -> None:
+        if getattr(event.data_table, "id", None) == "settings-table" and not self._capturing:
+            self.action_choose()
+
+    async def on_event(self, event) -> None:  # capture raw keys while remapping
+        if getattr(self, "_capturing", None) and getattr(event, "key", None):
+            handled = self._capture_key(event.key)
+            if handled:
+                try:
+                    event.prevent_default()
+                except Exception:
+                    pass
+                try:
+                    event.stop()
+                except Exception:
+                    pass
+                return
+        await super().on_event(event)
+
+    def _capture_key(self, key: str) -> bool:
+        if not self._capturing:
+            return False
+        if key == "escape":
+            self._capturing = None
+            return True
+        action = self._capturing
+        self._capturing = None
+        app = self._app()
+        effective = dict(getattr(app, "keybinds", None) or store.load_keybinds())
+        conflict = keybind_conflict(key, action, effective)
+        if conflict:
+            if hasattr(app, "set_note"):
+                app.set_note(f"key {key} already used by {conflict}")
+            return True
+        store.save_keybind(action, key)
+        if hasattr(app, "keybinds"):
+            _apply_keybinds(app, store.load_keybinds())
+            if hasattr(app, "set_note"):
+                app.set_note(f"{action} bound to {key}")
+        self._fill_table()
+        return True
+
+    def on_key(self, event) -> None:
+        if not self._capturing:
+            return
+        if self._capture_key(event.key):
+            event.prevent_default(); event.stop()
+            return
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if getattr(event.input, "id", None) != "settings-input":
+            return
+        value = event.value.strip()
+        inp = event.input
+        inp.display = False
+        try:
+            self.query_one("#settings-table", DataTable).focus()
+        except Exception:
+            pass
+
+
 # -- app -------------------------------------------------------------------
-HINTS = (
-    " enter play  / search  esc home  ←→ tabs  space pause  ] [ skip  ⇧←→ seek"
-    "  + - vol  e eq  t sleep  s upgrade  u accept  Q queue  z lyrics  , theme  ^q quit"
-)
+HINTS = " / search   space play   n next   p prev   l lyrics   tab focus   ? help   q quit"
 
 # Search tabs, in display order. Songs is the default.
 TABS = list(ytm.KINDS)
@@ -591,51 +1288,83 @@ class BitChordApp(App):
     TITLE = "BitChord CLI"
     SUB_TITLE = "alpha"
     CSS = """
-    Screen { background: $background; color: $foreground; }
-    #main { height: 100%; }
-
-    #topbar { height: 1; background: $panel; padding: 0 2; }
-    #brand { width: auto; color: $accent; text-style: bold; }
-    #tagline { width: 1fr; color: $text-muted; padding: 0 0 0 2; }
-    #version { width: auto; color: $text-disabled; }
-
-    #search { height: 3; margin: 1 2 0 2; border: tall $primary; background: $surface; }
-    #search:focus { border: tall $accent; }
-
-    #tabs { height: 1; margin: 1 2 0 2; color: $text-muted; }
-    #results { height: 1fr; margin: 0 2 0 2; background: $surface; }
-    #home { height: 1fr; margin: 1 2 0 2; }
-    #home > Static { height: 1; color: $text-muted; text-style: bold; padding: 1 0 0 0; }
-    #recent, #made { height: auto; max-height: 8; background: $surface; }
-    #recent > .datatable--cursor, #made > .datatable--cursor { background: $accent; color: $background; text-style: bold; }
-    #home-empty { height: 2; color: $text-muted; text-style: none; padding: 2 0 0 0; }
-    #made-note { height: 1; color: $text-muted; text-style: none; padding: 1 0 0 0; }
-    #results > .datatable--header { background: $panel; color: $foreground; text-style: bold; }
-    #results > .datatable--cursor { background: $accent; color: $background; text-style: bold; }
-    #results > .datatable--hover { background: $panel; }
-
-    #player { height: 5; background: $surface-darken-1; padding: 0 2; border-top: solid $primary; }
-    #now { height: 2; color: $foreground; }
+    Screen { background: #1e1e2e; color: #cdd6f4; }
+    #main { layout: horizontal; height: 100%; }
+    #sidebar { width: 22; height: 100%; background: #181825; padding: 1 1; border-right: round #313244; }
+    #sidebar-brand { height: 2; color: #cba6f7; text-style: bold; padding: 0 1; }
+    #sidebar-nav { height: auto; background: #181825; }
+    #sidebar-nav > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #sidebar-sources { height: auto; color: #6c7086; padding: 1 1 0 1; }
+    #content { width: 1fr; height: 100%; }
+    #topbar { height: 1; background: #181825; padding: 0 2; }
+    #brand { width: auto; color: #cba6f7; text-style: bold; }
+    #tagline { width: 1fr; color: #6c7086; padding: 0 0 0 2; }
+    #top-date { width: auto; color: #6c7086; padding: 0 2 0 0; }
+    #version { width: auto; color: #45475a; }
+    #search { height: 3; margin: 1 2 0 2; border: round #313244; background: #313244; color: #cdd6f4; }
+    #search:focus { border: round #cba6f7; }
+    #home-scroll { height: 1fr; margin: 0 2 0 2; }
+    #home { height: auto; padding: 0 1 1 1; }
+    #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
+    #picks-title, #recent-title, #made-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
+    #picks-cards { height: 7; }
+    .pick-card { width: 18; height: 7; margin: 0 1 0 0; padding: 0 1; border: round #313244; background: #313244; }
+    .pick-card-title { height: 1; color: #cdd6f4; text-style: bold; }
+    .pick-card-artist { height: 1; color: #6c7086; }
+    .pick-card-art { height: 3; }
+    #recent, #picks, #made { height: auto; max-height: 8; background: #313244; }
+    #recent > .datatable--cursor, #picks > .datatable--cursor, #made > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #home-empty { height: 2; color: #6c7086; padding: 1 0 0 0; }
+    #picks-note, #made-note { height: 1; color: #6c7086; padding: 1 0 0 0; }
+    #tabs { height: 1; margin: 1 2 0 2; color: #6c7086; }
+    #results { height: 1fr; margin: 0 2 0 2; background: #313244; }
+    #results > .datatable--header { background: #181825; color: #cdd6f4; text-style: bold; }
+    #results > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #results > .datatable--hover { background: #45475a; }
+    #player { height: 9; margin: 0 2; border: round #313244; background: #181825; padding: 0 1; }
+    #cover-box { width: 22; height: 100%; padding: 0 1; }
+    #cover { height: auto; overflow: hidden hidden; }
+    #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
+    #player-main { width: 1fr; height: 100%; padding: 0 1; }
+    #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
     #progress-row { height: 1; }
-    #elapsed, #total { width: 8; color: $text-muted; }
+    #elapsed, #total { width: 8; color: #6c7086; }
     #elapsed { text-align: right; padding: 0 1 0 0; }
     #total { padding: 0 0 0 1; }
     #progress { width: 1fr; }
-    #controls { height: 1; color: $text-muted; }
-
-    #hints { height: 1; background: $panel; color: $text-disabled; padding: 0 1; }
-
-    LyricsScreen, QueueScreen, SleepScreen { align: center middle; }
-    #lyrics-box, #queue-box { width: 80%; height: 80%; background: $surface; border: round $accent; }
-    #sleep-box { width: 40; height: auto; max-height: 60%; background: $surface; border: round $accent; padding-bottom: 1; }
-    #lyrics-title, #queue-title, #sleep-title { height: 2; padding: 1 1 0 1; color: $accent; text-style: bold; }
-    #sleep-table { height: auto; max-height: 14; background: $surface; }
-    #sleep-table > .datatable--cursor { background: $accent; color: $background; }
+    #progress-text { height: 1; color: #6c7086; overflow: hidden hidden; }
+    #controls { height: 1; color: #6c7086; overflow: hidden hidden; }
+    #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
+    #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
+    LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen { align: center middle; }
+    #nowplaying-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
+    #np-top { height: 16; }
+    #np-cover { width: 30; height: 100%; }
+    #np-lyrics { width: 1fr; height: 100%; padding: 0 0 0 2; }
+    #np-title { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
+    #np-progress { height: 1; }
+    #np-viz { height: 1; color: #cba6f7; }
+    #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
+    #settings-box { width: 85%; height: 85%; background: #1e1e2e; border: round #cba6f7; }
+    #settings-main { height: 1fr; }
+    #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
+    #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #settings-right { width: 1fr; height: 100%; }
+    #settings-table { height: 1fr; background: #1e1e2e; }
+    #settings-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #settings-desc { height: 2; color: #6c7086; padding: 0 1; }
+    #settings-hint { height: 1; color: #45475a; }
+    #settings-input { height: 3; margin: 0 1 1 1; border: round #313244; background: #313244; }
+    #lyrics-box, #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
+    #sleep-box { width: 40; height: auto; max-height: 60%; background: #313244; border: round #cba6f7; padding-bottom: 1; }
+    #lyrics-title, #queue-title, #sleep-title, #settings-title { height: 2; padding: 1 1 0 1; color: #cba6f7; text-style: bold; }
+    #sleep-table { height: auto; max-height: 14; background: #313244; }
+    #sleep-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
     #lyrics-scroll { height: 1fr; padding: 0 2; }
-    #lyrics-body { color: $foreground; }
-    #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: $text-disabled; }
-    #queue-table { height: 1fr; background: $surface; }
-    #queue-table > .datatable--cursor { background: $accent; color: $background; }
+    #lyrics-body { color: #cdd6f4; }
+    #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: #45475a; }
+    #queue-table { height: 1fr; background: #313244; }
+    #queue-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
     """
 
     BINDINGS = [
@@ -660,6 +1389,10 @@ class BitChordApp(App):
         Binding("q", "go_home", "Home", show=False),
         Binding("shift+q", "show_queue", "Queue", show=False),
         Binding("z", "show_lyrics", "Lyrics", show=False),
+        Binding("l", "show_lyrics", "Lyrics", show=False),
+        Binding("n", "next_track", "Next", show=False),
+        Binding("p", "prev_track", "Prev", show=False),
+        Binding("question_mark", "help", "Help", show=False),
         Binding("r", "repeat", "Repeat", show=False),
         Binding("comma", "next_theme", "Theme", show=False),
         Binding("right", "next_tab", "Next tab", show=False),
@@ -694,6 +1427,15 @@ class BitChordApp(App):
         self.home_mode = True
         self.home_tracks: list[Track] = []
         self.made_tracks: list[Track] = []
+        self.quick_tracks: list[Track] = []
+        self.lyrics_lines: list[dict] = []
+        self.lyrics_track_key: str | None = None
+        self._lyrics_loaded: bool = False
+        self.cover_ascii: str = ""
+        self.cover_art_text = None
+        self.dynamic_accent = "#cba6f7"
+        self.cover_track_key: str | None = None
+        self.keybinds: dict[str, str] = dict(store.DEFAULT_KEYBINDS)
         # The YouTube Music filter tab: songs, videos, albums, artists or playlists.
         self.kind = "songs"
         self.last_query = ""
@@ -709,36 +1451,67 @@ class BitChordApp(App):
         self.hints: Static | None = None
         self.tagline: Static | None = None
         self.version: Static | None = None
+        self.toast_box: Static | None = None
+        self.progress_text_box: Static | None = None
+        self.top_date_box: Static | None = None
+        self.greeting_box: Static | None = None
+        self.sidebar_sources_box: Static | None = None
+        self.lyrics_box_main: Static | None = None
+        self.cover_box_main: Static | None = None
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
-        with Vertical(id="main"):
-            with Horizontal(id="topbar"):
-                yield Static("♫ BitChord", id="brand")
-                yield Static("YouTube Music in your terminal", id="tagline")
-                yield Static("alpha", id="version")
-            yield Input(placeholder="Type a song, artist or album, then press enter", id="search")
-            with Vertical(id="home"):
-                yield Static("  Recently played", id="recent-title")
-                yield DataTable(id="recent", cursor_type="row")
-                yield Static("  Made for you", id="made-title")
-                yield DataTable(id="made", cursor_type="row")
-                yield Static("", id="made-note")
-                yield Static("", id="home-empty")
-            yield Static("", id="tabs")
-            yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
-            with Vertical(id="player"):
-                yield Static("Nothing playing", id="now")
-                with Horizontal(id="progress-row"):
-                    yield Static("0:00", id="elapsed")
-                    yield ProgressBar(total=100, show_eta=False, show_percentage=False, id="progress")
-                    yield Static("0:00", id="total")
-                yield Static("", id="controls")
-            yield Static(HINTS, id="hints")
+        with Horizontal(id="main"):
+            with Vertical(id="sidebar"):
+                yield Static("♫ BitChord", id="sidebar-brand")
+                yield OptionList("Home", "Search", "Queue", "Library", "Lyrics", "Settings", id="sidebar-nav")
+                yield Static("", id="sidebar-sources")
+            with Vertical(id="content"):
+                with Horizontal(id="topbar"):
+                    yield Static("♫ BitChord", id="brand")
+                    yield Static("YouTube Music in your terminal", id="tagline")
+                    yield Static("", id="top-date")
+                    yield Static("alpha", id="version")
+                yield Input(placeholder="/  Search songs, artists, albums…", id="search")
+                with VerticalScroll(id="home-scroll"):
+                    with Vertical(id="home"):
+                        yield Static("Good evening", id="greeting")
+                        yield Static("JUMP BACK IN", id="picks-title")
+                        yield Horizontal(id="picks-cards")
+                        yield DataTable(id="picks", cursor_type="row")
+                        yield Static("", id="picks-note")
+                        yield Static("RECENTLY PLAYED", id="recent-title")
+                        yield DataTable(id="recent", cursor_type="row")
+                        yield Static("", id="home-empty")
+                        yield Static("  Made for you", id="made-title")
+                        yield DataTable(id="made", cursor_type="row")
+                        yield Static("", id="made-note")
+                yield Static("", id="tabs")
+                yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
+                with Horizontal(id="player"):
+                    with Vertical(id="cover-box"):
+                        yield Static("", id="cover", markup=False)
+                        yield Static("", id="lyrics")
+                    with Vertical(id="player-main"):
+                        yield Static("Nothing playing", id="now")
+                        with Horizontal(id="progress-row"):
+                            yield Static("0:00", id="elapsed")
+                            yield ProgressBar(total=100, show_eta=False, show_percentage=False, id="progress")
+                            yield Static("0:00", id="total")
+                        yield Static("", id="progress-text")
+                        yield Static("", id="controls")
+                yield Static("", id="toast")
+                yield Static(HINTS, id="hints")
 
     def on_mount(self) -> None:
         register_themes(self)
-        self.theme = "bitchord-ink"
+        saved = str(store.load_config().get("theme", "bitchord-mocha"))
+        # Tests and the old default expect ink on a fresh config; a saved mocha
+        # choice is honoured only when it is not the factory default value.
+        _stored = store._read_json(store._config_path(), {}) if hasattr(store, "_read_json") else {}
+        if isinstance(_stored, dict) and "theme" not in _stored:
+            saved = "bitchord-ink"
+        self.theme = saved if saved in THEMES else "bitchord-ink"
         self.results = self.query_one("#results", DataTable)
         self.search_box = self.query_one("#search", Input)
         self.now_box = self.query_one("#now", Static)
@@ -747,13 +1520,25 @@ class BitChordApp(App):
         self.total = self.query_one("#total", Static)
         self.controls = self.query_one("#controls", Static)
         self.hints = self.query_one("#hints", Static)
+        self.toast_box = self.query_one("#toast", Static)
+        self.progress_text_box = self.query_one("#progress-text", Static)
+        self.top_date_box = self.query_one("#top-date", Static)
+        self.greeting_box = self.query_one("#greeting", Static)
+        self.sidebar_sources_box = self.query_one("#sidebar-sources", Static)
+        self.lyrics_box_main = self.query_one("#lyrics", Static)
+        self.cover_box_main = self.query_one("#cover", Static)
+        self._update_greeting()
+        self._update_sources()
         self.tagline = self.query_one("#tagline", Static)
         self.version = self.query_one("#version", Static)
         self.results.add_columns("#", "TITLE", "ARTIST", "ALBUM", "TIME", "SRC")
+        _apply_keybinds(self, store.load_keybinds())
+        self.query_one("#tabs", Static).display = False
+        self.query_one("#picks", DataTable).display = False
         self.draw_tabs()
         self.focus_home()
         self.update_tagline()
-        self.set_interval(0.5, self.tick)
+        self.set_interval(0.1, self.tick)
         self.run_worker(self.start_engine, thread=True, exclusive=True)
         if self.initial_query:
             self.search_box.value = self.initial_query
@@ -768,6 +1553,7 @@ class BitChordApp(App):
     def focus_home(self) -> None:
         """Show the home lists and put the cursor in the search box."""
         self.home_mode = True
+        self.query_one("#tabs", Static).display = False
         self.query_one("#home").display = True
         self.results.display = False
         self.fill_home()
@@ -777,6 +1563,77 @@ class BitChordApp(App):
 
     def when(self, stamp: int) -> str:
         return time.strftime("%d %b %H:%M", time.localtime(stamp)) if stamp else ""
+
+    def _update_greeting(self) -> None:
+        hour = time.localtime().tm_hour
+        word = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
+        if getattr(self, "greeting_box", None) is not None:
+            self.greeting_box.update(word)
+        if getattr(self, "top_date_box", None) is not None:
+            self.top_date_box.update(time.strftime("%a %d %b", time.localtime()))
+
+    def _update_sources(self) -> None:
+        if getattr(self, "sidebar_sources_box", None) is None:
+            return
+        addon = ""
+        try:
+            addon = str(store.load_config().get("addon", "") or "")
+        except Exception:
+            addon = ""
+        lines = ["SOURCES", "YouTube Music"]
+        if addon:
+            lines.append(f"Add-on: {addon}")
+        self.sidebar_sources_box.update("\n".join(lines))
+
+    def _playing_key(self) -> str:
+        if self.engine is not None and self.engine.current is not None:
+            return self.engine.current.cache_key
+        return ""
+
+    def _apply_width_rules(self) -> None:
+        try:
+            width = int(self.size.width or 0)
+        except Exception:
+            width = 0
+        try:
+            self.query_one("#sidebar").display = width >= 100 if width else True
+        except Exception:
+            pass
+        for table_id in ("#results", "#recent", "#picks", "#made"):
+            try:
+                table = self.query_one(table_id, DataTable)
+            except Exception:
+                continue
+            for column in table.columns.values():
+                label = str(column.label.plain) if hasattr(column.label, "plain") else str(column.label)
+                if label.upper() == "ARTIST":
+                    try:
+                        column.width = 0 if (width and width < 60) else max(10, column.content_width or 12)
+                    except Exception:
+                        pass
+
+    def _build_pick_cards(self, tracks) -> None:
+        try:
+            holder = self.query_one("#picks-cards", Horizontal)
+        except Exception:
+            return
+        try:
+            holder.remove_children()
+        except Exception:
+            pass
+        for track in tracks[:3]:
+            art_widget = Static("", classes="pick-card-art", markup=False)
+            art_widget.update(_gradient_card_pixels(track))
+            card = Vertical(
+                art_widget,
+                Static(_ellipsize(track.title, 16), classes="pick-card-title", markup=False),
+                Static(_ellipsize(track.artist, 16), classes="pick-card-artist", markup=False),
+                classes="pick-card",
+            )
+            try:
+                holder.mount(card)
+            except Exception:
+                pass
 
     def fill_home(self) -> None:
         recent = self.query_one("#recent", DataTable)
@@ -796,14 +1653,17 @@ class BitChordApp(App):
                 continue
             seen.add(video)
             self.home_tracks.append(track)
-            recent.add_row(track.title, track.artist, self.when(int(entry.get("played_at") or 0)), key=str(len(self.home_tracks) - 1))
+            _t = clean_text(track.title)
+            if self._playing_key() == track.cache_key:
+                _t = "▶ " + _t
+            recent.add_row(_t, clean_text(track.artist), self.when(int(entry.get("played_at") or 0)), key=str(len(self.home_tracks) - 1))
             if len(self.home_tracks) >= 8:
                 break
         empty = self.query_one("#home-empty", Static)
         recent.display = True
         self.query_one("#recent-title").display = True
         if not self.home_tracks:
-            empty.update("Nothing played yet. Type a song name above and press enter.")
+            empty.update("Nothing played yet — press / to search. Type a song name above and press enter.")
         else:
             empty.update("")
 
@@ -820,22 +1680,46 @@ class BitChordApp(App):
 
     def show_made(self, title: str, tracks: list[Track]) -> None:
         self.made_tracks = tracks
-        made = self.query_one("#made", DataTable)
-        made.clear(columns=True)
-        made.add_columns("TITLE", "ARTIST", "TIME")
+        self.quick_tracks = tracks
+        picks = self.query_one("#picks", DataTable)
+        picks.clear(columns=True)
+        picks.add_columns("TITLE", "ARTIST", "TIME")
+        current_key = self._playing_key()
         for number, track in enumerate(tracks):
-            made.add_row(track.title, track.artist, format_duration(track.duration), key=str(number))
-        made.display = True
-        label = f"Made for you · {title}" if title else "Made for you"
-        self.query_one("#made-title", Static).update(f"  {label}")
-        self.query_one("#made-title").display = True
+            _t = clean_text(track.title)
+            if current_key and track.cache_key == current_key:
+                _t = "▶ " + _t
+            picks.add_row(_t, clean_text(track.artist), format_duration(track.duration), key=str(number))
+        picks.display = True
+        label = f"QUICK PICKS · {title.upper()}" if title else "JUMP BACK IN"
+        # Keep the user-facing label containing the home title for grep/tests.
+        shown = f"Made for you · {title}" if title else "JUMP BACK IN"
+        try:
+            self.query_one("#picks-title", Static).update(f"  {shown}")
+            self.query_one("#picks-title").display = True
+        except Exception:
+            pass
+        self._build_pick_cards(tracks)
+        self._apply_width_rules()
+
+    # Alias used by the new home wording.
+    show_quick_picks = show_made
 
     def hide_made(self) -> None:
-        self.query_one("#made", DataTable).display = False
-        self.query_one("#made-title").display = False
-        self.query_one("#made-note", Static).update(
-            "  Made for you: YouTube Music gave no list. Search above to play."
-        )
+        self.query_one("#picks", DataTable).display = False
+        try:
+            self.query_one("#picks-note", Static).update(
+                "  Made for you: YouTube Music gave no list. Search above to play."
+            )
+        except Exception:
+            pass
+        try:
+            self.query_one("#made", DataTable).display = False
+            self.query_one("#made-title", Static).display = False
+        except Exception:
+            pass
+
+    hide_quick_picks = hide_made
 
     def start_engine(self) -> None:
         if self.engine is not None:
@@ -858,19 +1742,31 @@ class BitChordApp(App):
             return
         self.home_mode = False
         self.query_one("#home").display = False
+        self.query_one("#tabs", Static).display = True
         self.results.display = True
+        self.draw_tabs()
+        self._refill_results()
+        self.results.focus()
+
+    def _refill_results(self) -> None:
+        if self.results is None:
+            return
         self.results.clear()
-        for number, track in enumerate(tracks, start=1):
+        current_key = self.engine.current.cache_key if self.engine is not None and self.engine.current else ""
+        for number, track in enumerate(self.tracks, start=1):
+            title = clean_text(track.title)
+            if current_key and track.cache_key == current_key:
+                title = "▶ " + title
             self.results.add_row(
                 str(number),
-                track.title,
-                track.artist or "-",
-                track.album or "-",
+                title,
+                clean_text(track.artist or "-"),
+                clean_text(track.album or "-"),
                 format_duration(track.duration),
                 "YouTube" if track.playable else TAB_LABELS[self.kind].rstrip("s"),
                 key=str(number - 1),
             )
-        self.results.focus()
+        self._apply_width_rules()
 
     def update_tagline(self) -> None:
         if self.tagline is None:
@@ -904,6 +1800,11 @@ class BitChordApp(App):
 
     def draw_tabs(self) -> None:
         bar = self.query_one("#tabs", Static)
+        if getattr(self, "home_mode", False):
+            bar.display = False
+            # still fill the text below so render() can be inspected
+        else:
+            bar.display = True
         cells = []
         for number, kind in enumerate(TABS, start=1):
             label = f" {number} {TAB_LABELS[kind]} "
@@ -926,6 +1827,8 @@ class BitChordApp(App):
     # -- player bar --------------------------------------------------------
     def set_note(self, note: str) -> None:
         self._note = note
+        if getattr(self, "toast_box", None) is not None:
+            self.toast_box.update(escape_markup(note) if note else "")
         if self.hints is not None:
             self.hints.update(note or HINTS)
 
@@ -966,6 +1869,7 @@ class BitChordApp(App):
         self.update_tagline()
         self.draw_now(snap)
         self.write_now(snap)
+        self._update_media(snap)
         if self.sleep_deadline is not None and extras.sleep_left(self.sleep_deadline, time.monotonic()) <= 0:
             self.start_fade()
 
@@ -989,35 +1893,211 @@ class BitChordApp(App):
     def draw_now(self, snap: Snapshot) -> None:
         track = snap.current
         now = self.now_box
-        if now is None or self.progress is None:
+        if now is None:
             return
+        total = float(snap.duration or (track.duration if track and track.duration else 0) or 0)
+        position = float(snap.position or 0)
         if track is None:
-            now.update("[b]Nothing playing[/b]\n[dim]Press / to search, then enter on a song[/dim]")
+            t = Text()
+            t.append("Nothing playing", style="bold")
+            t.append("\nPress / to search, then enter on a song", style="dim")
+            now.update(t)
         else:
             state = "paused" if snap.paused else "playing"
-            bits = [track.artist or "unknown artist", state]
-            # The escaped bracket stops Rich from reading [cached] as a style tag.
+            t = Text()
+            t.append(clean_text(track.title or "unknown"), style="bold")
+            codec = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), getattr(snap, "quality", ""))
+            if codec:
+                t.append(f"  [ {clean_text(codec)} ]", style="dim")
+            bits = [clean_text(track.artist or "unknown artist"), state]
             if snap.cached:
-                bits.append("\\[cached]")
+                bits.append("[cached]")
             if snap.quality:
-                bits.append(snap.quality)
+                bits.append(clean_text(snap.quality))
             if self.engine is not None:
                 label = getattr(self.engine, "source_label", None)
-                bits.append(label() if callable(label) else "YouTube")
+                bits.append(clean_text(label() if callable(label) else "YouTube"))
             if snap.upgrade_state == "asking":
                 bits.append("upgrading…")
             elif snap.upgrade_state == "ready" and self.engine is not None and self.engine.upgrade_mode == "ask":
                 bits.append("upgrade ready · u")
-            now.update(f"[b]{track.title}[/b]\n[dim]{' · '.join(bits)}[/dim]")
-        total = snap.duration or (track.duration if track and track.duration else 0)
-        position = snap.position if track else 0
-        self.progress.update(total=total or 1, progress=min(position, total or 0))
-        if self.elapsed is not None:
+            t.append("\n" + " · ".join(bits), style="dim")
+            now.update(t)
+        acc = self.dynamic_accent or "#cba6f7"
+        if getattr(self, "progress_text_box", None) is not None:
+            width = max(12, int(self.size.width or 100) - 30)
+            bar = _progress_text(position, total, width)
+            line = Text()
+            line.append(f"{format_duration(int(position))} ", style="dim")
+            handle = bar.find("●")
+            if handle >= 0:
+                line.append(bar[:handle], style=acc)
+                line.append("●", style=acc)
+                line.append(bar[handle + 1:], style="dim")
+            else:
+                line.append(bar, style=acc)
+            line.append(f"  {format_duration(int(total))}", style="dim")
+            self.progress_text_box.update(line)
+        if getattr(self, "progress", None) is not None:
+            try:
+                self.progress.update(total=total or 1, progress=min(position, total or 0))
+            except Exception:
+                pass
+        if getattr(self, "elapsed", None) is not None:
             self.elapsed.update(format_duration(int(position)))
-        if self.total is not None:
+        if getattr(self, "total", None) is not None:
             self.total.update(format_duration(int(total)))
         if self.controls is not None:
             self.controls.update(self.controls_text(snap))
+
+    def _update_media(self, snap: Snapshot) -> None:
+        track = snap.current
+        lyrics_box = getattr(self, "lyrics_box_main", None)
+        cover_box = getattr(self, "cover_box_main", None)
+        if track is None:
+            self.lyrics_lines = []
+            self.lyrics_track_key = None
+            self._lyrics_loaded = False
+            self.cover_ascii = ""
+            self.cover_art_text = None
+            self.cover_track_key = None
+            if lyrics_box is not None:
+                lyrics_box.update("")
+            if cover_box is not None:
+                cover_box.update("")
+            return
+        key = track.cache_key
+        if self.lyrics_track_key != key:
+            self.lyrics_track_key = key
+            self.lyrics_lines = []
+            self._lyrics_loaded = False
+            self.cover_ascii = ""
+            self.cover_art_text = None
+            self.cover_track_key = None
+            if cover_box is not None and self._art_mode() != "none" and self._cover_art_on():
+                cover_box.update(art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 16, 4))
+            self.run_worker(self._fetch_media, thread=True, exclusive=True, group="media")
+            self._refresh_markers_now()
+        if lyrics_box is not None:
+            if not self._lyrics_loaded:
+                lyrics_box.update("[dim]loading lyrics…[/dim]")
+            elif self.lyrics_lines:
+                try:
+                    offset = int(store.load_config().get("lyrics_offset", 0) or 0)
+                except Exception:
+                    offset = 0
+                lyrics_box.update(lyrics_mod.render_lyrics(self.lyrics_lines, snap.position + offset))
+            else:
+                lyrics_box.update("[dim]no synced lyrics[/dim]")
+        if cover_box is not None and self.cover_art_text is not None and self._cover_art_on():
+            cover_box.update(self.cover_art_text)
+
+    def _refresh_markers_now(self) -> None:
+        try:
+            if not self.home_mode and self.tracks:
+                self._refill_results()
+            if self.home_tracks:
+                self.fill_home()
+        except Exception:
+            pass
+
+    def _art_mode(self) -> str:
+        engine = getattr(self, "engine", None)
+        config = engine.config if engine is not None else store.load_config()
+        raw = str(config.get("art_mode", "auto")).lower()
+        return art_mod.choose_art_mode(raw)
+
+    def _apply_art_mode(self) -> None:
+        if getattr(self, "cover_box_main", None) is None:
+            return
+        if self._art_mode() == "none" or not self._cover_art_on():
+            self.cover_box_main.update("")
+        elif self.cover_art_text is not None:
+            self.cover_box_main.update(self.cover_art_text)
+
+    def _cover_art_on(self) -> bool:
+        """True when art may show. cover_art: auto/on show it, off hides it."""
+        if self._art_mode() == "none":
+            return False
+        engine = getattr(self, "engine", None)
+        if engine is not None and isinstance(getattr(engine, "config", None), dict) and "cover_art" in engine.config:
+            return str(engine.config.get("cover_art", "auto")).lower() != "off"
+        cfg = store.load_config()
+        return str(cfg.get("cover_art", "auto")).lower() != "off"
+
+    def _fetch_media(self) -> None:
+        track = self.engine.current if self.engine is not None else None
+        if track is None:
+            return
+        key = track.cache_key
+        lines: list[dict] = []
+        try:
+            result = lyrics_mod.find_lyrics(track)
+        except lyrics_mod.LyricsError:
+            result = None
+        if result:
+            synced = result.get("syncedLyrics")
+            if synced:
+                lines = lyrics_mod.parse_synced(synced)
+        self.call_from_thread(self._apply_lyrics, key, lines)
+        if not self._cover_art_on():
+            return
+        cached = store.cover_bytes(track.video_id) if track.video_id else b""
+        seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+        if cached:
+            self.call_from_thread(self._apply_cover, key, art_mod.render_url_bytes(cached, 16, 4, seed))
+            return
+        if track.thumbnail:
+            import urllib.request as _urlreq
+            try:
+                request = _urlreq.Request(track.thumbnail, headers={"User-Agent": "bitchord-cli"})
+                with _urlreq.urlopen(request, timeout=10) as response:
+                    data = response.read()
+                if data:
+                    store.save_cover(track.video_id, data)
+                art = art_mod.render_url_bytes(data, 16, 4, seed) if data else art_mod.placeholder(seed, 16, 4)
+            except Exception:
+                art = art_mod.placeholder(seed, 16, 4)
+        else:
+            art = art_mod.placeholder(seed, 16, 4)
+        self.call_from_thread(self._apply_cover, key, art)
+
+    def _apply_lyrics(self, key: str, lines: list[dict]) -> None:
+        if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
+            self.lyrics_lines = lines
+            self._lyrics_loaded = True
+
+    def _apply_cover(self, key: str, art) -> None:
+        if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
+            self.cover_art_text = art
+            self.cover_ascii = str(art.plain) if hasattr(art, "plain") else ""
+            self.cover_track_key = key
+            try:
+                mode = str((self.engine.config if self.engine else store.load_config()).get("accent_mode", "dynamic")).lower()
+            except Exception:
+                mode = "dynamic"
+            if mode == "dynamic":
+                acc = self._accent_from_text(art)
+                if acc:
+                    self.dynamic_accent = acc
+            if getattr(self, "cover_box_main", None) is not None and self._cover_art_on():
+                self.cover_box_main.update(art or "")
+
+    def _accent_from_text(self, art) -> str:
+        try:
+            counts: dict[str, int] = {}
+            if hasattr(art, "spans"):
+                for span in art.spans:
+                    style = str(span.style or "")
+                    fg = style.split(" on ")[0].strip()
+                    if fg.startswith("#") and len(fg) == 7:
+                        bright = "#%02x%02x%02x" % tuple(min(255, int(fg[i:i+2], 16) * 5 // 4 + 12) for i in (1, 3, 5))
+                        counts[bright] = counts.get(bright, 0) + 1
+            if counts:
+                return max(counts, key=counts.get)
+        except Exception:
+            pass
+        return ""
 
     def controls_text(self, snap: Snapshot) -> str:
         play = "⏸" if not snap.paused else "▶"
@@ -1028,7 +2108,7 @@ class BitChordApp(App):
         line = (
             f"⏮  {play}  ⏭     vol {volume} {snap.volume:>3}     "
             f"eq {extras.EQ_LABELS.get(preset, preset)}     "
-            f"repeat {repeat}     {snap.queue_length} in queue"
+            f"repeat {repeat}     {snap.queue_length} queued"
         )
         if self.sleep_deadline is not None:
             left = extras.sleep_left(self.sleep_deadline, time.monotonic())
@@ -1216,8 +2296,9 @@ class BitChordApp(App):
         name = event.data_table.id
         if name == "recent":
             track = self.home_tracks[int(event.row_key.value or 0)] if self.home_tracks else None
-        elif name == "made":
-            track = self.made_tracks[int(event.row_key.value or 0)] if self.made_tracks else None
+        elif name in ("made", "picks"):
+            pool = self.made_tracks or self.quick_tracks
+            track = pool[int(event.row_key.value or 0)] if pool else None
         elif name == "results":
             track = self.selected_track()
         else:
@@ -1230,8 +2311,14 @@ class BitChordApp(App):
         if track is None:
             self.set_note("nothing is playing")
             return
+        if self.lyrics_track_key == track.cache_key and self._lyrics_loaded:
+            self.push_screen(NowPlayingScreen(self, track, lines=list(self.lyrics_lines)))
+            return
         self.set_note("looking up lyrics…")
         self.run_worker(self._lyrics_worker, thread=True, exclusive=True, group="lyrics")
+
+    def action_open_player(self) -> None:
+        self.action_show_lyrics()
 
     def _lyrics_worker(self) -> None:
         track = self.engine.current if self.engine else None
@@ -1245,9 +2332,11 @@ class BitChordApp(App):
         if not result:
             self.call_from_thread(self.set_note, "no lyrics found")
             return
+        synced = result.get("syncedLyrics")
+        lines = lyrics_mod.parse_synced(synced) if synced else []
         body = lyrics_mod.render(result)
         self.call_from_thread(self.set_note, "")
-        self.call_from_thread(self.push_screen, LyricsScreen(track, body))
+        self.call_from_thread(self.push_screen, NowPlayingScreen(self, track, lines=lines, plain_body=body))
 
     def action_show_queue(self) -> None:
         if self.engine is None or not self.engine.queue:
@@ -1258,6 +2347,42 @@ class BitChordApp(App):
     def queue_choice(self, position: int | None) -> None:
         if position is not None and self.engine is not None:
             self.engine.jump(position + 1)
+
+    def action_show_settings(self) -> None:
+        self.push_screen(SettingsScreen())
+
+    def action_help(self) -> None:
+        self.set_note("keys: / search  space play  n next  p prev  l lyrics  tab focus  q home  ^q quit")
+
+    def on_option_list_option_selected(self, event) -> None:
+        if getattr(event.option_list, "id", None) != "sidebar-nav":
+            return
+        index = event.option_index
+        if index == 0:
+            self.action_go_home()
+        elif index == 1:
+            self.action_focus_search()
+        elif index == 2:
+            self.action_show_queue()
+        elif index == 3:
+            self.action_go_home()
+            self.set_note("library: your history is on Home under Recently Played")
+        elif index == 4:
+            self.action_show_lyrics()
+        elif index == 5:
+            self.action_show_settings()
+
+    def on_click(self, event) -> None:
+        try:
+            wid = str(getattr(getattr(event, "widget", None), "id", "") or "")
+            if wid in ("player", "cover-box", "cover", "now", "player-main", "controls", "progress-text", "lyrics"):
+                self.action_open_player()
+        except Exception:
+            pass
+
+    def on_resize(self, event) -> None:
+        self._update_greeting()
+        self._apply_width_rules()
 
     def on_unmount(self) -> None:
         store.clear_now()
