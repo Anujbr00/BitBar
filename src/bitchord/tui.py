@@ -881,7 +881,8 @@ class QueueScreen(ModalScreen):
         table.add_columns("#", "TITLE", "ARTIST", "TIME")
         for number, track in enumerate(self.queue_data.tracks, start=1):
             marker = "▶" if number - 1 == self.queue_data.index else " "
-            table.add_row(marker + str(number), track.title, track.artist, format_duration(track.duration))
+            thumb = "\u2588\u2588" if getattr(track, "thumbnail", "") or (getattr(track, "video_id", "") and store.cover_bytes(str(track.video_id))) else "  "
+            table.add_row(marker + str(number), f"{thumb} {track.title}", track.artist, format_duration(track.duration) if track.duration else "")
         if self.queue_data.tracks:
             table.move_cursor(row=max(0, self.queue_data.index))
 
@@ -1407,6 +1408,7 @@ class BitChordApp(App):
     #search:focus { border: round #cba6f7; }
     #home-scroll { height: 1fr; margin: 0 2 0 2; }
     #home { height: auto; padding: 0 1 1 1; }
+    #mood-chips { height: 1; color: #cba6f7; padding: 0 0 1 0; }
     #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
     #picks-title, #recent-title, #made-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
     #picks-cards { height: 7; width: 100%; }
@@ -1581,6 +1583,7 @@ class BitChordApp(App):
                 yield Input(placeholder="/  Search songs, artists, albums…", id="search")
                 with VerticalScroll(id="home-scroll"):
                     with Vertical(id="home"):
+                        yield Static("Feel good · Romance · Relax · Energize · Party · Workout · Commute · Sad · Focus · Sleep", id="mood-chips")
                         yield Static("Good evening", id="greeting")
                         yield Static("JUMP BACK IN", id="picks-title")
                         yield Horizontal(id="picks-cards")
@@ -2590,9 +2593,30 @@ class BitChordApp(App):
         elif index == 5:
             self.action_show_settings()
 
+    MOODS = ("Feel good", "Romance", "Relax", "Energize", "Party", "Workout", "Commute", "Sad", "Focus", "Sleep")
+
+    def action_mood(self, mood: str = "") -> None:
+        pick = mood or self.MOODS[0]
+        self._set_sidebar_current("home")
+        self.set_note(f"mood: {pick}")
+        self.run_worker(self._load_mood(pick), exclusive=True, group="search")
+
+    def _load_mood(self, mood: str):
+        def work():
+            query = f"{mood} playlist"
+            try:
+                tracks = self.search_fn(query, 20) if callable(getattr(self, "search_fn", None)) else ytm_mod.search(query, 20)
+            except Exception:
+                tracks = []
+            self.call_from_thread(self.show_tracks, list(tracks or []))
+        return work
+
     def on_click(self, event) -> None:
         try:
             wid = str(getattr(getattr(event, "widget", None), "id", "") or "")
+            if wid == "mood-chips":
+                self.action_mood()
+                return
             if wid in ("player", "cover-box", "cover", "now", "player-main", "controls", "progress-text", "lyrics"):
                 self.action_open_player()
         except Exception:

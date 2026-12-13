@@ -57,3 +57,12 @@ Started. Decisions log below. I add to this file after each step.
   since the earlier batch fix. Tests now check #toast+#hints. Verified the failures exist on
   the pre-Step-3 code too (stashed step 3 and reran).
 - Check: tests.test_now_playing_step3 OK; full now-playing suite rerun in final check.
+
+## Step 4 — home and chrome (done)
+- Mood chips row on Home: Feel good, Romance, Relax, Energize, Party, Workout, Commute, Sad, Focus, Sleep.
+  Clicking loads "<mood> playlist" via the search worker and shows tracks.
+- One persistent bottom player bar already existed (thumb, title/artist, one progress row with knob,
+  volume in controls line, elapsed/total once). Verified: exactly one #player, #elapsed, #total.
+- Sidebar highlights current screen via _set_sidebar_current (home/search/queue/lyrics/settings).
+- Queue rows: small thumb slot when the track has art; TIME blank when duration is unknown.
+- Section headers (JUMP BACK IN / RECENTLY PLAYED / Made for you) already present.
