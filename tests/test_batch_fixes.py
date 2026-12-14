@@ -4,7 +4,7 @@ import unittest
 from bitchord import art
 from bitchord.tui import _card_count_for_width, _progress_text, _card_art
 from bitchord.queue import Track
-from tests.test_tui import SONGS, TuiTests
+from tests.test_tui import SONGS, TuiTests, _wait_for_ui
 
 
 class KnownImageCardTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class BatchAppTests(TuiTests):
         async with app.run_test(size=(110, 40)) as pilot:
             await pilot.pause()
             app.action_show_settings()
-            await pilot.pause(0.3)
+            await _wait_for_ui(pilot, lambda: bool(app.screen.query("#settings-table")), "Settings table")
             screen = app.screen
             table = screen.query_one("#settings-table")
             vals = []

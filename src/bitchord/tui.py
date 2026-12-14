@@ -1449,6 +1449,7 @@ class NowPlayingScreen(ModalScreen):
         self.lyrics_source = ""
         self.plain_body = plain_body or ""
         self._timer = None
+        self._visualizer_clock = time.time
 
     # Fixed rows: title, artist, progress with knob, transport, small
     # visualiser, hint. The cover sits exactly in its left box; the lyrics
@@ -1723,7 +1724,7 @@ class NowPlayingScreen(ModalScreen):
             self.query_one("#np-progress", Static).update(pline)
             volume = int(snap.volume) if snap is not None else 100
             viz_w = max(8, min(16, width // 6))
-            self.query_one("#np-viz", Static).update("  " + _visualizer_text(viz_w, time.time(), playing, volume))
+            self.query_one("#np-viz", Static).update("  " + _visualizer_text(viz_w, self._visualizer_clock(), playing, volume))
         except Exception:
             pass
 

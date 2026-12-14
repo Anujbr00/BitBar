@@ -1,7 +1,8 @@
 """Step 3 tests: full-screen Now Playing, synced lyrics, visualizer."""
 
-import time
 import unittest
+
+import pytest
 
 from bitchord import lyrics as lyrics_mod
 from bitchord import tui as tui_mod
@@ -67,10 +68,13 @@ class NowPlayingTests(TuiTests):
             screen = tui_mod.NowPlayingScreen(app, SONGS[0], lines=list(LINES))
             app.push_screen(screen)
             await pilot.pause()
+            screen._visualizer_clock = lambda: 10.0
+            screen._refresh()
+            await pilot.pause()
             first = _text(screen.query_one("#np-viz"))
             self.assertTrue(first.strip())
             self.assertTrue(any(ch in first for ch in "▁▂▃▅▇"))
-            time.sleep(0.12)
+            screen._visualizer_clock = lambda: 11.0
             screen._refresh()
             await pilot.pause()
             second = _text(screen.query_one("#np-viz"))
@@ -85,6 +89,7 @@ class NowPlayingTests(TuiTests):
             await pilot.pause()
             self.assertIn("no synced lyrics", _text(app.screen.query_one("#np-lyrics")))
 
+    @pytest.mark.slow
     async def test_keys_seek_toggle_and_close(self) -> None:
         app = self.app()
         app.engine.play(SONGS[0])

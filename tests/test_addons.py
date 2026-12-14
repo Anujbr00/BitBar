@@ -469,12 +469,13 @@ class UpgradeTests(AddonTestBase):
         self.engine.mpv = self.FakeMpv()
         self.track = Track("yt-1", "Get Lucky", "Daft Punk", duration=369)
 
-    def wait_for_upgrade(self, timeout: float = 5.0) -> str:
+    def wait_for_upgrade(self, timeout: float = 2.0) -> str:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self.engine.upgrade_state != "asking":
-                return self.engine.upgrade_state
-            time.sleep(0.05)
+            state = self.engine.upgrade_state
+            if state != "asking":
+                return state
+            threading.Event().wait(0.01)
         return self.engine.upgrade_state
 
     def test_youtube_plays_first_then_the_addon_stream_is_ready(self) -> None:
@@ -497,8 +498,12 @@ class UpgradeTests(AddonTestBase):
         self.assertEqual(self.engine.source_label(), "YouTube + Test Addon")
 
     def test_a_slow_addon_does_not_block_playback(self) -> None:
+        started_work = threading.Event()
+        release_work = threading.Event()
+
         def slow(addon, query, limit=10):
-            time.sleep(1.2)
+            started_work.set()
+            release_work.wait(1.0)
             return []
 
         with mock.patch.object(tui_mod.addons, "search_tracks", side_effect=slow):
@@ -506,9 +511,11 @@ class UpgradeTests(AddonTestBase):
             self.engine._load(self.track)
             took = time.monotonic() - started
             self.assertLess(took, 0.5)
+            self.assertTrue(started_work.wait(1.0), "background add-on lookup did not start")
             self.assertEqual(self.engine.mpv.loaded, [self.track.url])
             self.assertEqual(self.engine.upgrade_state, "asking")
-            self.assertEqual(self.wait_for_upgrade(3.0), "failed")
+            release_work.set()
+            self.assertEqual(self.wait_for_upgrade(1.0), "failed")
         self.assertEqual(self.engine.mpv.loaded, [self.track.url])
         self.assertIsNone(self.engine.pending)
 
@@ -541,15 +548,21 @@ class UpgradeTests(AddonTestBase):
         self.assertEqual(self.engine.take_note(), "")
 
     def test_a_skip_cancels_the_addon_request(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
         def slow(addon, query, limit=10):
-            time.sleep(0.8)
+            started.set()
+            release.wait(1.0)
             return [Track("tr-1", "Get Lucky", "Daft Punk", duration=369)]
 
         second = Track("yt-2", "Instant Crush", "Daft Punk", duration=337)
         with mock.patch.object(tui_mod.addons, "search_tracks", side_effect=slow):
             self.engine._load(self.track)
+            self.assertTrue(started.wait(1.0), "background add-on lookup did not start")
             self.engine._load(second)
-            time.sleep(1.2)
+            release.set()
+            self.assertEqual(self.wait_for_upgrade(1.0), "failed")
         self.assertIsNone(self.engine.pending)
         self.assertEqual(self.engine.mpv.loaded, [self.track.url, second.url])
 
@@ -557,7 +570,6 @@ class UpgradeTests(AddonTestBase):
         self.engine.upgrade_mode = "off"
         with mock.patch.object(tui_mod.addons, "search_tracks") as search:
             self.engine._load(self.track)
-            time.sleep(0.2)
             search.assert_not_called()
         self.assertEqual(self.engine.upgrade_state, "")
         self.assertEqual(self.engine.mpv.loaded, [self.track.url])

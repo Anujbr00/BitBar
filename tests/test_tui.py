@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 import tempfile
 import time
 import unittest
 from unittest import mock
+
+import pytest
 
 from bitchord import store
 from bitchord.queue import Track
@@ -122,6 +123,15 @@ SONGS = [
 ]
 
 
+async def _wait_for_ui(pilot, predicate, message: str, attempts: int = 40) -> None:
+    """Yield to Textual workers until the expected UI state appears."""
+    for _ in range(attempts):
+        await pilot.pause()
+        if predicate():
+            return
+    raise AssertionError(f"Timed out waiting for UI state: {message}")
+
+
 @unittest.skipIf(tui_mod is None, "textual is not installed (optional tui extra)")
 class TuiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -166,9 +176,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("/")
             app.query_one("#search").value = "daft punk"
             await pilot.press("enter")
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: len(app.tracks) == 2, "search results")
             table = app.query_one("#results")
             self.assertEqual(table.row_count, 2)
             self.assertEqual(app.tracks[0].title, "Instant Crush")
@@ -209,6 +217,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.engine.seeks, [10, -10])
 
+    @pytest.mark.slow
     async def test_queue_and_theme_keys(self) -> None:
         app = self.app()
         app.engine.play(SONGS[0])
@@ -248,9 +257,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("/")
                 app.query_one("#search").value = "daft punk"
                 await pilot.press("enter")
-                await pilot.pause()
-                await asyncio.sleep(0.1)
-                await pilot.pause()
+                await _wait_for_ui(pilot, lambda: len(app.tracks) == 2, "YouTube search results")
                 addon_search.assert_not_called()
             self.assertEqual([track.video_id for track in app.tracks], ["aaa", "bbb"])
             self.assertTrue(all(track.source == "ytmusic" for track in app.tracks))
@@ -284,9 +291,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
     async def test_made_for_you_lists_what_youtube_gives(self) -> None:
         app = self.app(home=lambda limit=8: ("Listen again", list(SONGS)))
         async with app.run_test(size=(100, 30)) as pilot:
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: len(app.query("#picks-cards .pick-card")) == 2, "home recommendation cards")
             # Task 5: grid-only recommendations, no picks table.
             with self.assertRaises(Exception):
                 app.query_one("#picks")
@@ -309,21 +314,15 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("/")
             app.query_one("#search").value = "die with a smile"
             await pilot.press("enter")
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: bool(calls) and calls[-1] == "songs", "songs tab results")
             self.assertEqual(calls[-1], "songs")
             self.leave_search_box(app)
             await pilot.press("right")
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: bool(calls) and calls[-1] == "videos", "videos tab results")
             self.assertEqual(app.kind, "videos")
             self.assertEqual(calls[-1], "videos")
             await pilot.press("3")
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: bool(calls) and calls[-1] == "albums", "albums tab results")
             self.assertEqual(app.kind, "albums")
             self.assertEqual(calls[-1], "albums")
 
@@ -333,9 +332,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("/")
             app.query_one("#search").value = "daft punk"
             await pilot.press("enter")
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: app.query_one("#results").row_count > 0, "album search row")
             row = app.query_one("#results").get_row_at(0)
             self.assertEqual(row[3], "-")
 
@@ -356,9 +353,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("/")
             app.query_one("#search").value = "daft punk"
             await pilot.press("enter")
-            await pilot.pause()
-            await asyncio.sleep(0.1)
-            await pilot.pause()
+            await _wait_for_ui(pilot, lambda: bool(app.tracks), "search results before returning home")
             self.assertFalse(app.query_one("#home").display)
             await pilot.press("escape")
             await pilot.pause()
@@ -434,6 +429,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertIsNone(app.sleep_deadline)
 
+    @pytest.mark.slow
     async def test_sleep_option_starts_from_the_command_line(self) -> None:
         app = tui_mod.BitChordApp(
             search_fn=lambda query, limit=20, kind="songs": list(SONGS), engine=FakeEngine(), sleep_minutes=45
@@ -455,6 +451,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.engine.config["volume"], 100)  # put back after the fade
             self.assertIn("stopped", str(app.query_one("#toast").render()) + str(app.query_one("#hints").render()))
 
+    @pytest.mark.slow
     async def test_a_due_timer_starts_the_fade(self) -> None:
         app = self.app()
         app.engine.play(SONGS[0])
@@ -462,9 +459,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(tui_mod.extras, "FADE_SECONDS", 0):
                 app.sleep_deadline = time.monotonic() - 1
                 app.tick()
-                await pilot.pause()
-                await asyncio.sleep(0.1)
-                await pilot.pause()
+                await _wait_for_ui(pilot, lambda: app.engine.stopped, "sleep timer fade")
             self.assertIsNone(app.sleep_deadline)
             self.assertTrue(app.engine.stopped)
 
@@ -478,6 +473,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cached", str(app.query_one("#now").render()).lower())
             self.assertIn("cached", str(app.query_one("#now").render()))
 
+    @pytest.mark.slow
     async def test_remapped_key_skips_and_the_old_key_does_not(self) -> None:
         app = self.app()
         app.engine.queue.extend(list(SONGS))
@@ -558,6 +554,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.load_config()["keybinds"], {})
             self.assertEqual(app.keybinds["toggle"], store.DEFAULT_KEYBINDS["toggle"])
 
+    @pytest.mark.slow
     async def test_clean_panel_three_songs_fast_skips_resize_settings(self) -> None:
         # Three songs, one title and one artist carry escape codes.
         songs = [
@@ -633,6 +630,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app._cover_art_on())
             self.assertIn(app._art_mode(), ("kitty", "sixel", "iterm2", "blocks"))
 
+    @pytest.mark.slow
     async def test_now_playing_file_is_written_for_status(self) -> None:
         app = self.app()
         app.engine.play(SONGS[0])
