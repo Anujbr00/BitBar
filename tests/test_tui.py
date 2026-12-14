@@ -276,7 +276,9 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.query_one("#recent").row_count, 0)
             self.assertIn("Type a song name", str(app.query_one("#home-empty").render()))
-            self.assertFalse(app.query_one("#picks").display)
+            # Task 5: recommendations are grid-only; there is no list table.
+            with self.assertRaises(Exception):
+                app.query_one("#picks")
             self.assertIn("no list", str(app.query_one("#picks-note").render()))
 
     async def test_made_for_you_lists_what_youtube_gives(self) -> None:
@@ -285,10 +287,12 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             await asyncio.sleep(0.1)
             await pilot.pause()
-            table = app.query_one("#picks")
-            self.assertTrue(table.display)
-            self.assertEqual(table.row_count, 2)
-            self.assertIn("Listen again", str(app.query_one("#picks-title").render()))
+            # Task 5: grid-only recommendations, no picks table.
+            with self.assertRaises(Exception):
+                app.query_one("#picks")
+            self.assertEqual(len(app.query("#picks-cards .pick-card")), 2)
+            self.assertIn("Listen again", str(app.query_one("#picks-note").render()))
+            self.assertIn("RECOMMENDED FOR YOU", str(app.query_one("#picks-title").render()))
 
     async def test_tabs_default_to_songs_and_switch_with_keys(self) -> None:
         calls: list[str] = []

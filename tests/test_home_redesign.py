@@ -30,7 +30,7 @@ class HomeRedesignTests(TuiTests):
             await pilot.pause()
             greeting = _text(app.query_one("#greeting"))
             self.assertTrue(greeting.startswith("Good "))
-            self.assertIn("JUMP BACK IN", _text(app.query_one("#picks-title")))
+            self.assertIn("Recommended for you", _text(app.query_one("#picks-title")))
             self.assertIn("RECENTLY PLAYED", _text(app.query_one("#recent-title")))
             # Section headers carry a trailing rule line.
             self.assertIn("─", _text(app.query_one("#recent-title")))
@@ -42,10 +42,10 @@ class HomeRedesignTests(TuiTests):
             tracks = [Track(video_id="aaa", title="Paisa", artist="Duryodhan Rana", duration=186)]
             app.show_made("Listen again", tracks)
             await pilot.pause()
-            self.assertTrue(bool(app.query_one("#picks").display))
-            picks = app.query_one("#picks")
-            self.assertEqual(picks.row_count, 1)
-            self.assertIn("JUMP BACK IN", _text(app.query_one("#picks-title")))
+            # Task 5: recommendations are the card grid only, no list table.
+            with self.assertRaises(Exception):
+                app.query_one("#picks")
+            self.assertIn("RECOMMENDED FOR YOU", _text(app.query_one("#picks-title")))
             self.assertIn("Listen again", _text(app.query_one("#picks-note")))
             self.assertEqual(len(app.query("#picks-cards .pick-card")), 1)
             self.assertIn("Paisa", _text(app.query_one(".pick-card-title")))

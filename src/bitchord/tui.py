@@ -471,6 +471,33 @@ def _ellipsize(text: str, width: int) -> str:
     return text if len(text) <= width else text[: max(0, width - 1)] + "…"
 
 
+def _ellipsize_display(text: str, cols: int) -> str:
+    """Truncate to a display width, ending with an ellipsis.
+
+    Wide (CJK) characters count by display width and grapheme clusters
+    are never split, so a truncated title can never push its column.
+    """
+    cols = max(0, int(cols))
+    if cols <= 0:
+        return ""
+    text = clean_text(text).replace("\n", " ")
+    if lyrics_mod.display_width(text) <= cols:
+        return text
+    if cols == 1:
+        return "…"
+    return _truncate_display(text, cols - 1) + "…"
+
+
+def _home_table_widths(term_w: int) -> tuple[int, int, int]:
+    """(title, artist, time) column widths for the Home tables."""
+    term_w = int(term_w or 100)
+    content = max(30, term_w - (22 if term_w >= 100 else 0) - 10)
+    time_w = 8
+    artist_w = max(10, int(content * 0.32))
+    title_w = max(12, content - artist_w - time_w - 6)
+    return title_w, artist_w, time_w
+
+
 def _progress_text(position: float, total: float, width: int) -> str:
     width = max(4, int(width))
     if not total or total <= 0:
@@ -2738,16 +2765,16 @@ class BitChordApp(App):
     .mood-chip { width: auto; margin: 0 1 0 0; padding: 0 1; border: round #cba6f7; height: 3; }
     .mood-chip:hover { background: #313244; }
     #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
-    #picks-title, #recent-title, #made-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
+    #picks-title, #recent-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
     #picks-cards { height: 7; width: 100%; }
     .pick-card { width: 1fr; min-width: 14; height: 7; margin: 0 1 0 0; padding: 0 1; border: round #313244; background: #313244; }
     .pick-card-title { height: 1; color: #cdd6f4; text-style: bold; }
     .pick-card-artist { height: 1; color: #6c7086; }
     .pick-card-art { height: 3; }
-    #recent, #picks, #made { height: auto; max-height: 8; background: #313244; }
-    #recent > .datatable--cursor, #picks > .datatable--cursor, #made > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
+    #recent { height: auto; max-height: 8; background: #313244; }
+    #recent > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
     #home-empty { height: 2; color: #6c7086; padding: 1 0 0 0; }
-    #picks-note, #made-note { height: 1; color: #6c7086; padding: 1 0 0 0; }
+    #picks-note { height: 1; color: #6c7086; padding: 1 0 0 0; }
     #tabs { height: 1; margin: 1 2 0 2; color: #6c7086; }
     #results { height: 1fr; margin: 0 2 0 2; background: #313244; }
     #results > .datatable--header { background: #181825; color: #cdd6f4; text-style: bold; }
@@ -2945,16 +2972,12 @@ class BitChordApp(App):
                     with Vertical(id="home"):
                         yield Horizontal(id="mood-chips")
                         yield Static("Good evening", id="greeting")
-                        yield Static("JUMP BACK IN", id="picks-title")
+                        yield Static("Recommended for you", id="picks-title")
                         yield Horizontal(id="picks-cards")
-                        yield DataTable(id="picks", cursor_type="row")
                         yield Static("", id="picks-note")
-                        yield Static("RECENTLY PLAYED", id="recent-title")
+                        yield Static("Recently played", id="recent-title")
                         yield DataTable(id="recent", cursor_type="row")
                         yield Static("", id="home-empty")
-                        yield Static("  Made for you", id="made-title")
-                        yield DataTable(id="made", cursor_type="row")
-                        yield Static("", id="made-note")
                 yield Static("", id="tabs")
                 yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
                 with Horizontal(id="player"):
@@ -3004,7 +3027,6 @@ class BitChordApp(App):
         self.results.add_columns("#", "TITLE", "ARTIST", "ALBUM", "TIME", "SRC")
         _apply_keybinds(self, store.load_keybinds())
         self.query_one("#tabs", Static).display = False
-        self.query_one("#picks", DataTable).display = False
         self.draw_tabs()
         self.focus_home()
         self._set_sidebar_current("home")
@@ -3127,18 +3149,22 @@ class BitChordApp(App):
             self.query_one("#cover-box").display = width >= 64 if width else True
         except Exception:
             pass
-        for table_id in ("#results", "#recent", "#picks", "#made"):
+        for table_id in ("#results", "#recent"):
             try:
                 table = self.query_one(table_id, DataTable)
             except Exception:
                 continue
+            title_w, artist_w, time_w = _home_table_widths(width or 100)
+            fixed = {"TITLE": title_w, "ARTIST": artist_w, "TIME": time_w}
             for column in table.columns.values():
                 label = str(column.label.plain) if hasattr(column.label, "plain") else str(column.label)
-                if label.upper() == "ARTIST":
-                    try:
+                try:
+                    if table_id == "#recent" and label.upper() in fixed:
+                        column.width = fixed[label.upper()]
+                    elif label.upper() == "ARTIST":
                         column.width = 0 if (width and width < 60) else max(10, column.content_width or 12)
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
     def _build_pick_cards(self, tracks) -> None:
         try:
@@ -3222,9 +3248,14 @@ class BitChordApp(App):
     def fill_home(self) -> None:
         recent = self.query_one("#recent", DataTable)
         if not recent.columns:
-            recent.add_columns("TITLE", "ARTIST", "WHEN")
+            recent.add_columns("TITLE", "ARTIST", "TIME")
         recent.clear()
         self.home_tracks = []
+        try:
+            term_w = int(self.size.width or 100)
+        except Exception:
+            term_w = 100
+        title_w, artist_w, _time_w = _home_table_widths(term_w)
         seen: set[str] = set()
         for entry in store.load_history(limit=80):
             data = entry.get("track") or {}
@@ -3240,7 +3271,13 @@ class BitChordApp(App):
             _t = clean_text(track.title)
             if self._playing_key() == track.cache_key:
                 _t = "▶ " + _t
-            recent.add_row(_t, clean_text(track.artist), self.when(int(entry.get("played_at") or 0)), key=str(len(self.home_tracks) - 1))
+            duration_text = format_duration(track.duration) if getattr(track, "duration", None) else ""
+            recent.add_row(
+                _ellipsize_display(_t, title_w),
+                _ellipsize_display(clean_text(track.artist), artist_w),
+                duration_text,
+                key=str(len(self.home_tracks) - 1),
+            )
             if len(self.home_tracks) >= 8:
                 break
         empty = self.query_one("#home-empty", Static)
@@ -3272,34 +3309,46 @@ class BitChordApp(App):
         self.call_from_thread(self.show_made, title, tracks)
 
     def show_made(self, title: str, tracks: list[Track]) -> None:
-        self.made_tracks = tracks
-        self.quick_tracks = tracks
-        picks = self.query_one("#picks", DataTable)
-        picks.clear(columns=True)
-        picks.add_columns("TITLE", "ARTIST", "TIME")
-        current_key = self._playing_key()
-        for number, track in enumerate(tracks):
-            _t = clean_text(track.title)
-            if current_key and track.cache_key == current_key:
-                _t = "▶ " + _t
-            picks.add_row(_t, clean_text(track.artist), format_duration(track.duration) if getattr(track, "duration", None) else "", key=str(number))
-        picks.display = True
+        # Section 1 is the cover-card grid only. Recently played wins:
+        # a song already in history never also appears as a recommendation.
+        recent_ids: set[str] = set()
+        for t in (getattr(self, "home_tracks", []) or []):
+            recent_ids.add(str(getattr(t, "video_id", "") or ""))
+            recent_ids.add(str(getattr(t, "cache_key", "") or ""))
+        fresh: list[Track] = []
+        seen: set[str] = set()
+        for track in (tracks or []):
+            vid = str(getattr(track, "video_id", "") or "")
+            key = str(getattr(track, "cache_key", "") or "")
+            if (vid and vid in recent_ids) or (key and key in recent_ids):
+                continue
+            marker = vid or key
+            if marker and marker in seen:
+                continue
+            if marker:
+                seen.add(marker)
+            fresh.append(track)
+        self.made_tracks = fresh
+        self.quick_tracks = fresh
         try:
             width = max(30, int(self.size.width or 100) - 28)
-            self.query_one("#picks-title", Static).update(_rule("JUMP BACK IN", width) + (f" · Made for you · {clean_text(title)}" if title else ""))
+            self.query_one("#picks-title", Static).update(_rule("Recommended for you", width))
             self.query_one("#picks-title").display = True
             if title:
                 self.query_one("#picks-note", Static).update(f"  Made for you · {clean_text(title)}")
         except Exception:
             pass
-        self._build_pick_cards(tracks)
+        self._build_pick_cards(fresh)
         self._apply_width_rules()
 
     # Alias used by the new home wording.
     show_quick_picks = show_made
 
     def hide_made(self) -> None:
-        self.query_one("#picks", DataTable).display = False
+        try:
+            self._build_pick_cards([])
+        except Exception:
+            pass
         try:
             self.query_one("#picks-title").display = True
         except Exception:
@@ -3308,11 +3357,6 @@ class BitChordApp(App):
             self.query_one("#picks-note", Static).update(
                 "  Made for you: YouTube Music gave no list. Search above to play."
             )
-        except Exception:
-            pass
-        try:
-            self.query_one("#made", DataTable).display = False
-            self.query_one("#made-title", Static).display = False
         except Exception:
             pass
 
@@ -4060,7 +4104,7 @@ class BitChordApp(App):
             self.search_box.value = ""
             return
         # Move the cursor to a list, so the single-key shortcuts work again.
-        for name in ("#recent", "#made"):
+        for name in ("#recent",):
             table = self.query_one(name, DataTable)
             if table.display and table.row_count:
                 table.focus()
@@ -4235,9 +4279,6 @@ class BitChordApp(App):
         name = event.data_table.id
         if name == "recent":
             track = self.home_tracks[int(event.row_key.value or 0)] if self.home_tracks else None
-        elif name in ("made", "picks"):
-            pool = self.made_tracks or self.quick_tracks
-            track = pool[int(event.row_key.value or 0)] if pool else None
         elif name == "results":
             track = self.selected_track()
         else:
