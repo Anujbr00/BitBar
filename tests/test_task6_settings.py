@@ -22,6 +22,21 @@ class SettingsLayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(box.size.width, term_w - 6)
             self.assertGreaterEqual(box.size.height, term_h - 4)
 
+    async def test_narrow_terminal_keeps_both_settings_panes_renderable(self) -> None:
+        app = BitChordApp(
+            search_fn=lambda *a, **k: [],
+            home_fn=lambda n=8: ("", []),
+            engine=FakeEngine(),
+        )
+        async with app.run_test(size=(68, 24)) as pilot:
+            await pilot.pause()
+            app.push_screen(SettingsScreen())
+            await pilot.pause()
+            screen = app.screen
+            self.assertGreater(screen.query_one("#settings-cats").size.width, 0)
+            self.assertGreater(screen.query_one("#settings-table").size.width, 0)
+            self.assertGreater(screen.query_one("#settings-player").size.width, 0)
+
     async def test_keybinds_has_key_column_and_no_info_rows(self) -> None:
         app = BitChordApp(
             search_fn=lambda *a, **k: [],

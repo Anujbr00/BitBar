@@ -31,6 +31,7 @@ from . import store, ytm
 from .queue import Queue, Track
 from . import art as art_mod
 from . import theme as theme_mod
+from .sources_screen import SourcesScreen
 from .ui import clean_text, codec_label, escape_markup, format_duration
 
 # -- terminal image support (Step 1) ----------------------------------------
@@ -2536,6 +2537,12 @@ class SettingsScreen(ModalScreen):
         except Exception:
             pass
 
+    def on_resize(self, event) -> None:
+        try:
+            self._fill_table()
+        except Exception:
+            pass
+
     # -- table ------------------------------------------------------------
     def _app(self):
         return self.app
@@ -2608,13 +2615,25 @@ class SettingsScreen(ModalScreen):
     def _fill_table(self) -> None:
         table = self.query_one("#settings-table", DataTable)
         table.clear(columns=True)
+        term_width = int(self.size.width or 100)
+        category_width = 30 if term_width >= 100 else max(15, term_width // 3)
+        try:
+            self.query_one("#settings-cats", OptionList).styles.width = category_width
+            self.query_one("#settings-search-hint", Static).display = term_width >= 80
+        except Exception:
+            pass
+        available = max(24, term_width - category_width - 8)
         if self._cat == "Keybinds":
-            table.add_column("OPTION", width=18)
-            table.add_column("ACTION", width=30)
-            table.add_column("KEY", width=16)
+            option_width = max(10, available // 4)
+            key_width = max(7, min(12, available // 6))
+            action_width = max(10, available - option_width - key_width)
+            table.add_column("OPTION", width=option_width)
+            table.add_column("ACTION", width=action_width)
+            table.add_column("KEY", width=key_width)
         else:
-            table.add_column("OPTION", width=42)
-            table.add_column("VALUE", width=30)
+            value_width = min(30, max(11, available // 3))
+            table.add_column("OPTION", width=max(12, available - value_width))
+            table.add_column("VALUE", width=value_width)
         self.query_one("#settings-section", Static).update(self._cat)
         skip: set[int] = set()
         rows = self._rows_for(self._cat)
@@ -2913,8 +2932,7 @@ class SettingsScreen(ModalScreen):
         if kind in ("cycle", "slider"):
             self._cycle(row_id, 1); return
         if kind == "action" and row_id == "open_sources":
-            if hasattr(self.app, "set_note"):
-                self.app.set_note("Source controls are not available in this TUI build yet.")
+            self.app.push_screen(SourcesScreen())
             return
         if kind in ("text", "info") and row_id == "addon":
             self._input_row = self.query_one("#settings-table", DataTable).cursor_row
@@ -3057,7 +3075,7 @@ class BitChordApp(App):
     #controls { height: 1; color: $secondary; overflow: hidden hidden; }
     #toast { height: 1; background: $panel; color: $primary; padding: 0 2; }
     #hints { height: 1; background: $background; color: $secondary; padding: 0 2; }
-    SettingsScreen { align: center middle; }
+    SettingsScreen, SourcesScreen { align: center middle; }
     #nowplaying-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
     #np-top { height: 1fr; }
     #np-left { width: 30; height: 100%; }
@@ -3071,9 +3089,9 @@ class BitChordApp(App):
     #np-progress { height: 1; }
     #np-viz { height: 1; color: $primary; }
     #np-hint { height: 1; color: $secondary; }
-    #settings-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
+    #settings-box, #sources-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
     #settings-toolbar { height: 2; }
-    #settings-title { width: 1fr; height: 2; padding: 0 1; color: $primary; text-style: bold; }
+    #settings-title, #sources-title { width: 1fr; height: 2; padding: 0 1; color: $primary; text-style: bold; }
     #settings-search-hint { width: auto; height: 1; color: $secondary; content-align: right middle; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 30; height: 100%; background: $panel; border-right: round $accent; }
@@ -3085,7 +3103,18 @@ class BitChordApp(App):
     #settings-desc { height: 1; color: $secondary; padding: 0 1; }
     #settings-hint { height: 1; color: $secondary; }
     #settings-input { height: 3; margin: 0 1 1 1; border: round $surface; background: $panel; }
-    #settings-player { height: 1; color: $secondary; background: $panel; padding: 0 1; }
+    #settings-player, #sources-player { height: 1; color: $secondary; background: $panel; padding: 0 1; }
+    #sources-toolbar { height: 2; }
+    #sources-order-note { width: auto; height: 1; color: $secondary; content-align: right middle; }
+    #sources-table { height: 12; background: $background; }
+    #sources-table > .datatable--header { background: $panel; color: $secondary; text-style: bold; }
+    #sources-table > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
+    #sources-add { height: 2; color: $primary; padding: 0 1; }
+    #sources-footnote { height: 2; color: $secondary; padding: 0 1; }
+    #webdav-panel { height: 4; background: $panel; border: round $accent; padding: 0 1; }
+    #webdav-title { height: 1; color: $primary; text-style: bold; }
+    #webdav-detail, #sources-note { height: 1; color: $secondary; }
+    #sources-hint { height: 1; color: $secondary; }
     #lyrics-box { width: 100%; height: 100%; background: $background; padding: 0 1; }
     #queue-box { width: 80%; height: 80%; background: $panel; border: round $accent; }
     #lyrics-header { height: 1; background: $panel; padding: 0 1; }

@@ -3,7 +3,7 @@
 import unittest
 
 from bitchord import art
-from bitchord import store
+from bitchord import store, theme
 from tests.test_tui import SONGS, TuiTests
 
 
@@ -25,8 +25,8 @@ class DominantColourTests(unittest.TestCase):
         self.assertGreater(red, blue)
 
     def test_empty_pixels_fall_back_to_theme_mauve(self) -> None:
-        self.assertEqual(art.dominant_colour([]), "#cba6f7")
-        self.assertEqual(art.dominant_colour(None), "#cba6f7")
+        self.assertEqual(art.dominant_colour([]), theme.color("bitchord-mocha", "accent"))
+        self.assertEqual(art.dominant_colour(None), theme.color("bitchord-mocha", "accent"))
 
     def test_placeholder_accent_is_stable_per_title(self) -> None:
         one = art.placeholder("Paisa Duryodhan", 16, 4)
@@ -61,7 +61,7 @@ class DynamicAccentAppTests(TuiTests):
             red = art.render_pixels([[(200, 30, 30)] * 16 for _ in range(8)], 16, 4)
             app._apply_cover(app.engine.current.cache_key, red)
             await pilot.pause()
-            self.assertEqual(app.dynamic_accent, "#cba6f7")
+            self.assertEqual(app.dynamic_accent, theme.color("bitchord-mocha", "accent"))
 
 
 if __name__ == "__main__":

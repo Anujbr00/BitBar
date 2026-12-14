@@ -55,7 +55,7 @@ class PanelLayoutTests(unittest.IsolatedAsyncioTestCase):
             app.draw_now(app.engine.snapshot())
             await pilot.pause()
             now_text = str(app.query_one("#now").render())
-            self.assertTrue("playing" in now_text or "buffering" in now_text, now_text)
+            self.assertTrue("PLAYING" in now_text or "BUFFERING" in now_text, now_text)
             self.assertIn(clean_title(SONGS[0]), now_text)
 
     async def test_narrow_terminal_hides_cover_box(self) -> None:
