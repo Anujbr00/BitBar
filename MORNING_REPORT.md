@@ -119,3 +119,121 @@ Started. Decisions log below. I add to this file after each step.
 4. Ctrl+K palette: type "vol", Enter runs Volume up; Esc closes.
 5. If your terminal is kitty/wezterm/ghostty and art still looks blocky, tell me — that means the
    sixel/kitty widget path needs wiring (currently blocks). If in tmux, blocks are expected.
+
+## Round 2 — real-terminal fixes (2026-12-14)
+
+### Step 0 — doctor (done, evidence below)
+- `scripts/doctor.py` prints TERM, TERM_PROGRAM, COLORTERM,
+  TEXTUAL_COLOR_SYSTEM, tmux/screen, Textual colour system, cell pixels,
+  detected protocol; live-renders quadrant + gradient per method with
+  labels; writes `~/.cache/bitchord/doctor.log`.
+- `BITCHORD_DEBUG=1` logs per cover: URL, HTTP status, bytes, decode,
+  protocol, colour system, exceptions (`art.debug_log`).
+
+Doctor output from a real pty run on this machine (no graphics terminal
+in the sandbox pty, so protocol=none -> half-blocks; kitty/sixel live
+renders need YOUR terminal):
+
+```
+TERM=(not set)
+TERM_PROGRAM=(not set)
+COLORTERM=(not set)
+TEXTUAL_COLOR_SYSTEM=(not set)
+inside tmux: no
+inside screen: no
+stdout is a tty: True
+Textual colour system: standard
+terminal cell size in pixels: 10x20 (asked the terminal directly)
+image protocol detected: none -> half-blocks
+live render half-blocks 4-colour quadrant (red, green, blue, yellow): ok
+live render half-blocks photo-like gradient: ok
+live render bitchord-blocks 4-colour quadrant: ok
+live render bitchord-blocks gradient: ok
+```
+
+### Step 1 — cover art (wired; headless evidence, real-terminal check below)
+- `CoverImage` widget (textual-image TGP/Sixel, half-block fallback)
+  wired for player bar, home pick cards and Now Playing. Queue rows
+  keep text (screen shows autoplay tag instead of a fake thumb block).
+- Order: kitty -> sixel -> blocks. In tmux sixel is skipped (tmux drops
+  it when other text touches the cells); kitty survives via passthrough.
+- Truecolor forcing: `_ensure_truecolor()` in `run()` sets
+  `TEXTUAL_COLOR_SYSTEM=truecolor` only for known truecolor terminals
+  (kitty/wezterm/alacritty/ghostty/contour/foot/rio/ptyxis/iTerm/vscode
+  programs or terms) when the user has not chosen a system. This was
+  the quantisation root cause: `COLORTERM` unset -> Rich falls to
+  256/16 colours -> saturated primaries in big blocks.
+- Placeholder: smooth radial gradient from the title hash, bright spot
+  above the top edge so shade falls monotonically (no sin(x+y), no
+  diagonal stripes). Dead sixel stub removed.
+- Thumbnails upscaled to =w544-h544, disk-cached by video id.
+- Evidence: `tests.test_cover_step1` + `tests.test_art` pass (21 tests);
+  screenshot of Home shows real block covers in the player bar and cards
+  (headless pty cannot do kitty/sixel — see checklist).
+
+### Step 2 — Home (evidence: /tmp/shot_home.png, looked at)
+- Sidebar highlights Home on Home (index 0); Settings row highlighted
+  only on Settings (index 5).
+- 10 clickable mood chips render in one row; clicking loads that mood.
+- Player bar: cover thumbnail left, no empty box, current synced lyric
+  line under the progress bar, one status line.
+- `JUMP BACK IN` / `RECENTLY PLAYED` headers present; real durations in
+  TIME on picks, no fake TIME where unknown.
+
+### Step 3 — Settings (evidence: /tmp/shot_settings.png, looked at)
+- Box measured 110x34 on a 140x45 screen (~80% both ways), centred.
+- Gapless/Cache ahead/Autoplay render [x]/[ ]; Enter and Space toggle
+  every boolean. YouTube Music row shows "on".
+- Exactly one row highlighted; single dim description line kept.
+
+### Step 4 — Now Playing (evidence: /tmp/shot_now.png, looked at)
+- Real cover left (CoverImage), background tinted from dominant colour,
+  active lyric line doubled/bold, window now scrolls one line at a time
+  (no 9-line block jumps), visualiser small at bottom.
+
+### Autoplay similar music (root cause + fix)
+- Root cause: there was NO end-of-queue hook. `tick()` only advanced a
+  finished song and printed "queue finished". Nothing ever asked for
+  similar songs, so playback stopped.
+- Fix: single hook `_maybe_autoplay()` called from `tick()`; fires when
+  <=1 song remains. Source order: (a) `get_watch_playlist(videoId,
+  radio=True, limit=25)` skipping current; (b) `get_song_related`;
+  (c) search "<artist> songs". Retry once on empty/failure, toast
+  "Autoplay: couldn't find similar songs", never raises.
+- Appends 10-25, dedupes vs queue + last 50 played (history), tags
+  tracks `autoplay=True` and QueueScreen shows an "— Autoplay —"
+  separator. Manual queueing reseeds. Repeat-all/repeat-one and the
+  Settings toggle turn it off. Prefetch via the existing cache-ahead.
+- Config: `autoplay: on` default in store.DEFAULTS; Settings Playback
+  toggle; palette "Toggle autoplay".
+- Evidence: `tests/test_autoplay.py` (fake ytmusicapi): triggers at 1
+  remaining, dedupes, respects toggle/repeat, empty/failed handled,
+  headless smoke queues and plays. All 6 pass.
+
+### Saturation root cause (Step 1 colour finding)
+`COLORTERM` unset + a truecolor terminal -> Rich/Textual default to 256
+colours -> covers collapse to a few saturated primaries. Fixed by
+forcing truecolor for known truecolor terminals (see above).
+
+## What to check on YOUR real terminal
+1. Run `./.venv/bin/python scripts/doctor.py` in your terminal. Confirm
+   it prints your real TERM/TERM_PROGRAM/COLORTERM, cell size, and
+   kitty or sixel if your terminal supports it. The labelled kitty and
+   sixel test images must appear (not just half-blocks).
+2. `BITCHORD_DEBUG=1 bitchord tui`, play a song with real cover art.
+   Colours must look photographic on home cards, the player bar and
+   Now Playing (not red/black/cream blocks). Check
+   `~/.cache/bitchord/doctor.log` for per-cover URL/status/bytes/decode.
+3. Now Playing: no diagonal stripes; cover left, tinted background,
+   big active lyric line, smooth scroll, small visualiser at bottom.
+4. Home: sidebar highlights Home; mood chips visible and clickable;
+   player bar shows cover + current lyric line under progress; headers
+   and real TIME values.
+5. Settings (`,`, open from sidebar): box centred ~80%, Gapless/Cache
+   ahead/Autoplay show [x]/[ ], Space and Enter toggle, YouTube Music
+   shows "on", exactly one row highlighted.
+6. Autoplay: play one song with an empty queue (autoplay on). More
+   songs must queue with an "— Autoplay —" separator in Queue (Shift+Q)
+   and keep playing. Toggle it off in Settings; repeat-on must stop it.
+7. Resize the terminal and open Settings/palette over covers: images
+   must redraw cleanly, no leftovers.
