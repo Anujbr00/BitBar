@@ -511,6 +511,53 @@ def _progress_text(position: float, total: float, width: int) -> str:
     return "━" * filled + "●" + "─" * (width - filled - 1)
 
 
+def _mini_player_text(app) -> Text:
+    """One-line player summary shared by Settings and Sources."""
+    theme_name = getattr(app, "theme", "bitchord-mocha")
+    dim = theme_mod.color(theme_name, "dim")
+    accent = theme_mod.color(theme_name, "accent")
+    track_color = theme_mod.color(theme_name, "track")
+    engine = getattr(app, "engine", None)
+    try:
+        snap = engine.snapshot() if engine is not None else None
+    except Exception:
+        snap = None
+    current = getattr(snap, "current", None) if snap is not None else None
+    width = max(40, int(getattr(getattr(app, "size", None), "width", 100) or 100) - 8)
+    if current is None:
+        return Text("▸ Nothing playing", style=dim)
+    title = clean_text(getattr(current, "title", "") or "Unknown")
+    artist = clean_text(getattr(current, "artist", "") or "")
+    position = float(getattr(snap, "position", 0) or 0)
+    total = float(getattr(snap, "duration", 0) or getattr(current, "duration", 0) or 0)
+    volume = int(getattr(snap, "volume", 100) or 100)
+    quality = clean_text(getattr(snap, "quality", "") or "")
+    if not quality:
+        quality = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), "")
+    fixed = 3 + len(artist) + 4 + 14 + len(quality) + 7
+    title = _ellipsize_display(title, max(8, min(30, width - fixed)))
+    bar_width = max(4, min(18, width - fixed - lyrics_mod.display_width(title)))
+    bar = _progress_text(position, total, bar_width)
+    out = Text()
+    out.append("▸ ", style=accent)
+    out.append(title, style="bold")
+    if artist:
+        out.append(f"  {artist}", style=dim)
+    out.append(f"  {format_duration(int(position))} ", style=dim)
+    handle = bar.find("●")
+    if handle >= 0:
+        out.append(bar[:handle], style=accent)
+        out.append("●", style=accent)
+        out.append(bar[handle + 1:], style=track_color)
+    else:
+        out.append(bar, style=track_color)
+    out.append(f" {format_duration(int(total))}", style=dim)
+    if quality:
+        out.append(f"  {quality}", style=accent)
+    out.append(f"  vol {volume}", style=dim)
+    return out
+
+
 def _spectrum_levels(count: int, when: float, playing: bool, volume: int = 100) -> list[int]:
     """Bar heights 0..5 for a small spectrum strip.
 
@@ -2204,7 +2251,12 @@ REMAP_ACTIONS = [
     ("next_theme", "Next theme"),
 ]
 
-SETTINGS_CATS = ["Playback", "Sources", "Audio", "Appearance", "Lyrics", "Keybinds", "Advanced"]
+SETTINGS_CATS = [
+    "Account & integrations", "Listen together", "Sources", "Audio quality",
+    "Downloads", "Playback", "Content preferences", "Appearance",
+    "Performance", "Local music", "Storage", "Backup & restore",
+    "Miscellaneous", "Keybinds", "Language",
+]
 
 
 def _key_label(key: str) -> str:
@@ -2360,63 +2412,108 @@ class SettingsScreen(ModalScreen):
         Binding("space", "toggle_row", "Toggle", show=False),
         Binding("left", "cycle_left", "Left", show=False),
         Binding("right", "cycle_right", "Right", show=False),
+        Binding("tab", "toggle_pane", "Switch pane", show=False),
     ]
 
-    # Row keys in table order for each category: (id, label, desc, kind)
+    # Row keys in table order: (id, label, description, renderer kind).
     ROWS: dict[str, list[tuple[str, str, str, str]]] = {
-        "Playback": [
-            ("quality", "Quality", "Auto picks the best available stream.", "cycle"),
-            ("gapless", "Gapless", "Start the next song with no gap.", "toggle"),
-            ("cache_ahead", "Cache ahead", "Download the next song in the background.", "toggle"),
-            ("autoplay", "Autoplay similar music", "Keep playing similar songs when the queue runs out.", "toggle"),
-            ("crossfade", "Crossfade", "Fade between songs (seconds).", "cycle"),
-        ],
         "Sources": [
-            ("source_youtube", "YouTube Music", "Always the source. No override.", "info"),
-            ("addon", "Add-on", "Improve the playing song only.", "text"),
+            ("open_sources", "Manage sources", "Source order, add-ons and WebDAV.", "action"),
         ],
-        "Audio": [
-            ("eq", "EQ", "Equalizer preset.", "cycle"),
-            ("volume", "Volume", "Output volume.", "cycle"),
-            ("normalization", "Normalization", "Level all songs to the same loudness.", "toggle"),
+        "Audio quality": [
+            ("wifi_quality", "On Wi-Fi quality", "Streaming preference · approximate data use per hour.", "cycle"),
+            ("mobile_quality", "On mobile data quality", "Streaming preference · approximate data use per hour.", "cycle"),
+        ],
+        "Downloads": [
+            ("download_quality", "Download quality", "Saved preference; downloads remain managed by the existing CLI command.", "cycle"),
+            ("wifi_only", "Wi-Fi only", "Download policy preference; not enforced by the TUI downloader.", "toggle"),
+            ("export_compatible", "Export compatible downloads", "Export conversion is not available in this TUI yet.", "info"),
+            ("keep_playlists_updated", "Keep playlists updated", "Playlist sync is not available in this TUI yet.", "info"),
+            ("download_liked", "Download liked songs", "Liked-song downloads are not available in this TUI yet.", "info"),
+        ],
+        "Playback": [
+            ("output_precision", "Output precision", "Output device format is controlled by mpv in this TUI.", "cycle"),
+            ("prefer_usb_dac", "Prefer USB DAC", "Saved preference only; USB DAC routing is not implemented in the TUI.", "toggle"),
+            ("bitperfect_status", "Bit-perfect output status", "Not available in TUI yet.", "info"),
+            ("convert_dac", "Convert for lower-spec DACs", "Saved preference only; output conversion is not implemented in the TUI.", "toggle"),
+            ("normalization", "Loudness normalization", "Levels every track to the same loudness.", "toggle"),
+            ("crossfade", "Crossfade", "Transition duration · seconds.", "slider"),
+            ("autoplay", "Automix", "Continue with similar songs when the queue runs out.", "toggle"),
+            ("skip_silence", "Skip silence", "Saved preference only; silence detection is not wired to the audio engine.", "toggle"),
+            ("fade_before_pause", "Fade out before pausing", "Saved preference only; pause fade is not available in the TUI yet.", "toggle"),
+            ("spatial_audio", "Spatial audio", "Saved preference only; spatial processing is not available in the TUI yet.", "toggle"),
+            ("eq", "Equalizer · 7 bands", "Choose an existing EQ preset; per-band sliders are not available in the TUI yet.", "cycle"),
+        ],
+        "Content preferences": [
+            ("show_upcoming", "Show upcoming lyric lines", "Show a few upcoming synced lines, dimmed.", "toggle"),
         ],
         "Appearance": [
-            ("theme", "Theme", "Colour theme.", "cycle"),
-            ("accent_mode", "Accent", "Dynamic uses the cover colour.", "cycle"),
-            ("cover_art", "Cover art", "On, auto or off. Auto picks kitty, sixel, iTerm2 or blocks.", "cycle"),
-            ("art_mode", "Art mode", "How art is drawn (auto detects kitty, sixel, iTerm2 or blocks).", "cycle"),
-            ("compact_mode", "Compact", "Tighter spacing.", "toggle"),
-        ],
-        "Lyrics": [
-            ("lyrics_provider", "Lyrics provider", "Auto tries YouTube, syncedlyrics, then LRCLIB.", "cycle"),
-            ("lyrics_style", "Lyrics style", "Typewriter types the line; fade-in and static do not.", "cycle"),
-            ("lyrics_speed", "Typing speed", "Typewriter speed: auto, faster or slower.", "cycle"),
-            ("show_upcoming", "Show upcoming lines", "Show the next lines, dimmed.", "toggle"),
+            ("theme", "Theme", "Cycle between the available BitChord palettes.", "cycle"),
+            ("reduce_animation", "Reduce animation", "Reduce decorative motion in the interface.", "toggle"),
+            ("art_mode", "Cover art mode", "Auto, kitty, sixel, blocks or off.", "cycle"),
+            ("cover_art", "Show cover art", "Display cached or fetched artwork in supported terminals.", "toggle"),
+            ("show_duration", "Show total duration", "Display the track duration beside elapsed time.", "toggle"),
+            ("lyrics_provider", "Lyrics sources", "Auto tries the available synced-lyrics providers.", "cycle"),
+            ("lyrics_style", "Lyrics style", "Typewriter, fade-in or static rendering.", "cycle"),
+            ("lyrics_speed", "Lyrics typing speed", "Typewriter speed: auto, faster or slower.", "cycle"),
             ("lyrics_offset", "Lyrics offset", "Shift synced lyrics by seconds.", "cycle"),
+            ("accent_mode", "Accent mode", "Dynamic uses the cover colour; fixed uses the palette accent.", "cycle"),
+            ("translation_language", "Translation language", "Translation is not available in TUI yet.", "cycle"),
         ],
-        "Advanced": [
-            ("cache_mb", "Cache size", "Saved audio cache limit.", "cycle"),
-            ("reset_keys", "Reset keys", "Restore default keybinds.", "action"),
+        "Performance": [
+            ("cache_ahead", "Cache ahead", "Download the next queued song in the background.", "toggle"),
+            ("compact_mode", "Compact spacing", "Use tighter screen spacing.", "toggle"),
         ],
+        "Storage": [
+            ("cache_path", "Cached songs folder", "Path to the existing audio cache directory.", "info"),
+            ("cache_mb", "Song cache limit", "Maximum saved audio cache size.", "slider"),
+            ("clear_song_cache", "Clear song cache", "Run `bitchord cache clear` to remove saved audio.", "info"),
+            ("clear_image_cache", "Clear image cache", "Image-cache management is not available in TUI yet.", "info"),
+        ],
+        "Miscellaneous": [
+            ("sleep_timer", "Sleep timer", "Set a timer with the existing t key.", "info"),
+            ("upgrade", "Quality upgrade", "Try configured add-ons after YouTube starts playback.", "cycle"),
+        ],
+    }
+
+    CHOICES: dict[str, tuple[str, ...]] = {
+        "output_precision": ("16-bit PCM", "24-bit PCM", "32-bit float"),
+        "wifi_quality": ("Lossless", "High", "Medium", "Low"),
+        "mobile_quality": ("Lossless", "High", "Medium", "Low"),
+        "download_quality": ("Lossless", "High", "Medium", "Low"),
+        "translation_language": ("Off", "English", "Hindi", "Korean"),
+        "lyrics_provider": ("auto", "ytmusic", "syncedlyrics", "lrclib"),
+        "lyrics_style": ("typewriter", "fade-in", "static"),
+        "lyrics_speed": ("auto", "faster", "slower"),
+        "accent_mode": ("dynamic", "fixed"),
+        "eq": tuple(extras.EQ_PRESETS) if hasattr(extras, "EQ_PRESETS") else ("flat", "bass", "vocal", "treble"),
+        "theme": tuple(THEME_ORDER),
+        "art_mode": ("auto", "kitty", "sixel", "blocks", "off"),
+        "upgrade": ("on", "off", "ask"),
     }
 
     def __init__(self) -> None:
         super().__init__()
-        self._cat = "Keybinds"
+        self._cat = "Playback"
         self._capturing: str | None = None
         self._input_id: str | None = None
         self._input_row: int | None = None
+        self._mini_timer = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-box"):
-            yield Static("  Settings", id="settings-title")
+            with Horizontal(id="settings-toolbar"):
+                yield Static("Settings", id="settings-title")
+                yield Static("/ search settings", id="settings-search-hint")
             with Horizontal(id="settings-main"):
                 yield OptionList(*SETTINGS_CATS, id="settings-cats")
                 with Vertical(id="settings-right"):
+                    yield Static(self._cat, id="settings-section")
                     yield _SettingsTable(id="settings-table", cursor_type="row")
                     yield Static("", id="settings-desc")
                     yield Input(placeholder="Type, then enter (esc cancels)", id="settings-input")
-            yield Static("  " + _settings_hints(store.load_keybinds()), id="settings-hint")
+            yield Static("", id="settings-player")
+            yield Static("  ↑↓ move · tab switch pane · enter/space change · ctrl+r reset keys · esc close", id="settings-hint")
 
     def on_mount(self) -> None:
         cats = self.query_one("#settings-cats", OptionList)
@@ -2425,12 +2522,19 @@ class SettingsScreen(ModalScreen):
         inp = self.query_one("#settings-input", Input)
         inp.display = False
         self._fill_table()
-        # Start on the first real row: info rows are dim and not selectable.
         try:
             self.query_one("#settings-table", DataTable).move_cursor(row=self._first_selectable_row())
         except Exception:
             pass
         self.query_one("#settings-table", DataTable).focus()
+        self._refresh_mini_player()
+        self._mini_timer = self.set_interval(0.25, self._refresh_mini_player)
+
+    def _refresh_mini_player(self) -> None:
+        try:
+            self.query_one("#settings-player", Static).update(_mini_player_text(self.app))
+        except Exception:
+            pass
 
     # -- table ------------------------------------------------------------
     def _app(self):
@@ -2445,13 +2549,18 @@ class SettingsScreen(ModalScreen):
         if row_id == "eq":
             return str(cfg.get("eq", "flat"))
         if row_id == "volume":
-            return f"{int(cfg.get('volume', 100))}"
+            return str(int(cfg.get("volume", 100)))
         if row_id == "theme":
             return str(cfg.get("theme", "bitchord-mocha"))
         if row_id == "cache_mb":
             return f"{cfg.get('cache_mb', 500)} MB"
+        if row_id == "cache_path":
+            return str(store.cache_dir())
         if row_id == "lyrics_offset":
-            return f"{cfg.get('lyrics_offset', 0):+d}s" if isinstance(cfg.get("lyrics_offset", 0), int) else str(cfg.get("lyrics_offset", 0))
+            value = cfg.get("lyrics_offset", 0)
+            return f"{value:+d}s" if isinstance(value, int) else str(value)
+        if row_id == "bitperfect_status":
+            return "Not available in TUI yet"
         return str(cfg.get(row_id, ""))
 
     def _toggle_on(self, row_id: str) -> bool:
@@ -2460,74 +2569,116 @@ class SettingsScreen(ModalScreen):
 
     def _rows_for(self, cat: str):
         if cat == "Keybinds":
-            # Instructions live in the footer (#settings-hint), so every
-            # row here is a real, selectable option.
-            rows = []
-            for action, label in REMAP_ACTIONS:
-                rows.append((f"kb:{action}", label, f"Action: {action}.", "keybind"))
-            rows.append(("reset_keys_row", "Reset keys (ctrl+r)", "Restore all default keybinds.", "action"))
-            return rows
-        return list(self.ROWS.get(cat, []))
+            groups = {
+                "toggle": "Playback", "next_track": "Navigation", "prev_track": "Navigation",
+                "seek_forward": "Navigation", "seek_back": "Navigation",
+                "volume_up": "Volume", "volume_down": "Volume", "cycle_eq": "Playback",
+                "sleep": "Playback", "toggle_upgrade": "Sources", "accept_upgrade": "Sources",
+                "show_queue": "Navigation", "show_lyrics": "Navigation", "next_theme": "Appearance",
+            }
+            return [
+                (f"kb:{action}", label, f"Action: {action}.", "keybind", groups.get(action, "General"))
+                for action, label in REMAP_ACTIONS
+            ]
+        rows = self.ROWS.get(cat)
+        if rows is None:
+            return [("unavailable", "Not available in TUI yet", "This category has no matching TUI feature yet.", "info")]
+        return list(rows)
 
     def _first_selectable_row(self) -> int:
         rows = self._rows_for(self._cat)
-        # Keybinds: start on the first real key row, not on a hint or reset.
-        for index, (_rid, _label, _desc, kind) in enumerate(rows):
-            if kind == "keybind":
-                return index
-        for index, (_rid, _label, _desc, kind) in enumerate(rows):
-            if kind != "info":
+        for index, row in enumerate(rows):
+            if row[3] != "info":
                 return index
         return 0
+
+    def _choice_label(self, row_id: str, value: str) -> str:
+        if row_id == "theme":
+            return {
+                "bitchord-mocha": "Mocha", "bitchord-ink": "Ink",
+                "bitchord-black": "Black", "bitchord-ember": "Ember",
+                "bitchord-daylight": "Light",
+            }.get(value, value)
+        if row_id == "output_precision":
+            return {"16-bit PCM": "16 PCM", "24-bit PCM": "24 PCM", "32-bit float": "32 float"}.get(value, value)
+        if row_id == "translation_language":
+            return {"English": "EN", "Hindi": "HI", "Korean": "KO"}.get(value, value)
+        return value
 
     def _fill_table(self) -> None:
         table = self.query_one("#settings-table", DataTable)
         table.clear(columns=True)
         if self._cat == "Keybinds":
-            table.add_column("ACTION", width=28)
-            table.add_column("KEY", width=18)
+            table.add_column("OPTION", width=18)
+            table.add_column("ACTION", width=30)
+            table.add_column("KEY", width=16)
         else:
-            table.add_column("OPTION", width=30)
-            table.add_column("VALUE", width=26)
+            table.add_column("OPTION", width=42)
+            table.add_column("VALUE", width=30)
+        self.query_one("#settings-section", Static).update(self._cat)
         skip: set[int] = set()
-        for index, (row_id, label, desc, kind) in enumerate(self._rows_for(self._cat)):
+        rows = self._rows_for(self._cat)
+        theme_name = getattr(self.app, "theme", "bitchord-mocha")
+        accent = theme_mod.color(theme_name, "accent")
+        bg = theme_mod.color(theme_name, "bg")
+        track_color = theme_mod.color(theme_name, "track")
+        dim = theme_mod.color(theme_name, "dim")
+        for index, row in enumerate(rows):
+            row_id, label, desc, kind = row[:4]
             if kind == "info":
                 skip.add(index)
-            if kind == "toggle":
-                shown = f"[{'x' if self._toggle_on(row_id) else ' '}]"
-            elif kind == "cycle":
-                shown = f"‹ {self._value(row_id)} ›"
-            elif kind == "keybind":
+            if kind == "keybind":
                 action = row_id.split(":", 1)[1]
-                eff = store.load_keybinds()
+                eff = dict(store.load_keybinds())
                 try:
-                    app = self._app()
-                    if hasattr(app, "keybinds"):
-                        eff = dict(app.keybinds)  # type: ignore[attr-defined]
+                    if hasattr(self.app, "keybinds"):
+                        eff = dict(self.app.keybinds)
                 except Exception:
                     pass
-                shown = _key_label(eff.get(action, ""))
-            elif kind == "text":
-                shown = "‹ set ›" if row_id == "addon" else f"‹ {self._value(row_id)} ›"
-            elif kind == "info":
-                shown = "on" if row_id == "source_youtube" else "—"
-            elif row_id == "reset_keys_row":
-                shown = "ctrl+r"
+                group = row[4] if len(row) > 4 else "General"
+                table.add_row(group, label, _key_label(eff.get(action, "")), key=row_id)
+                continue
+
+            option = Text()
+            option.append(label + "\n", style="bold" if kind != "info" else dim)
+            if row_id in ("wifi_quality", "mobile_quality"):
+                desc = "Approx data per hour · Lossless 1.2 GB · High 144 MB · Medium 72 MB · Low 36 MB"
+            option.append(desc, style=dim)
+            choices = self.CHOICES.get(row_id, ())
+            if kind == "toggle":
+                value = Text()
+                if self._toggle_on(row_id):
+                    value.append(" ON ", style=f"bold {bg} on {accent}")
+                else:
+                    value.append(" OFF ", style=f"bold {theme_mod.color(theme_name, 'text')} on {track_color}")
+            elif choices:
+                value = Text()
+                current = str(store.load_config().get(row_id, ""))
+                if row_id == "art_mode" and current == "none":
+                    current = "off"
+                for choice in choices:
+                    shown = self._choice_label(row_id, choice)
+                    value.append(f" {shown} ", style=f"bold {bg} on {accent}" if choice == current else f"{dim} on {track_color}")
+            elif kind == "slider":
+                value = Text()
+                current = int(store.load_config().get(row_id, 0) or 0)
+                maximum = 12 if row_id == "crossfade" else 1000
+                minimum = 0 if row_id == "crossfade" else 100
+                ratio = max(0.0, min(1.0, (current - minimum) / max(1, maximum - minimum)))
+                width = 9
+                thumb = min(width - 1, round(ratio * (width - 1)))
+                value.append("━" * thumb, style=accent)
+                value.append("●", style=accent)
+                value.append("━" * (width - thumb - 1), style=track_color)
+                value.append(f" {self._value(row_id)}", style=dim)
+            elif kind == "action":
+                value = Text("open ▸", style=accent)
             else:
-                shown = "›"
-            opt = Text()
-            opt.append(label)
-            if kind == "info":
-                # Info rows are dim and cannot be selected.
-                opt.stylize("dim")
-            table.add_row(opt, shown, key=row_id)
-        try:
-            table.skip_rows = skip  # type: ignore[attr-defined]
-        except Exception:
-            pass
+                value = Text(self._value(row_id) or "Not available in TUI yet", style=dim)
+            table.add_row(option, value, key=row_id)
+
         if isinstance(table, _SettingsTable):
             table.skip_rows = skip
-        # A category switch can leave the cursor on an info row.
         try:
             if table.cursor_row in skip:
                 table.move_cursor(row=self._first_selectable_row())
@@ -2536,9 +2687,9 @@ class SettingsScreen(ModalScreen):
         try:
             hint = self.query_one("#settings-hint", Static)
             if self._cat == "Keybinds":
-                hint.update("  enter on a row, then press the new key · conflicts are refused · ctrl+q / esc are fixed")
+                hint.update("  enter on an action, then press the new key · conflicts refused · ctrl+r reset · esc close")
             else:
-                hint.update("  " + _settings_hints(store.load_keybinds()))
+                hint.update("  ↑↓ move · tab categories/details · enter/space change · ctrl+r reset keys · esc close")
         except Exception:
             pass
         self._update_desc()
@@ -2571,6 +2722,14 @@ class SettingsScreen(ModalScreen):
     def action_close(self) -> None:
         self.dismiss()
 
+    def action_toggle_pane(self) -> None:
+        cats = self.query_one("#settings-cats", OptionList)
+        table = self.query_one("#settings-table", DataTable)
+        if self.focused is cats:
+            table.focus()
+        else:
+            cats.focus()
+
     def action_reset_keys(self) -> None:
         store.reset_keybinds()
         app = self._app()
@@ -2592,6 +2751,41 @@ class SettingsScreen(ModalScreen):
 
     def _cycle(self, row_id: str, delta: int) -> None:
         cfg = store.load_config()
+        choices = self.CHOICES.get(row_id)
+        if choices:
+            current = str(cfg.get(row_id, choices[0]))
+            if row_id == "art_mode" and current == "none":
+                current = "off"
+            index = choices.index(current) if current in choices else 0
+            value = choices[(index + delta) % len(choices)]
+            store.set_config(row_id, value)
+            if row_id == "theme":
+                try:
+                    self.app.theme = value
+                except Exception:
+                    pass
+            elif row_id == "eq":
+                engine = getattr(self.app, "engine", None)
+                if engine is not None:
+                    try:
+                        engine.apply_eq(value)
+                    except Exception:
+                        pass
+            elif row_id == "upgrade":
+                engine = getattr(self.app, "engine", None)
+                if engine is not None:
+                    engine.upgrade_mode = value
+                if hasattr(self.app, "upgrade_on"):
+                    self.app.upgrade_on = value != "off"
+            elif row_id == "art_mode":
+                app = self.app
+                if hasattr(app, "_apply_art_mode"):
+                    try:
+                        app._apply_art_mode()
+                    except Exception:
+                        pass
+            self._fill_table()
+            return
         if row_id == "eq":
             presets = list(extras.EQ_PRESETS) if hasattr(extras, "EQ_PRESETS") else ["flat", "bass", "vocal", "treble"]
             try:
@@ -2645,9 +2839,10 @@ class SettingsScreen(ModalScreen):
             cur = str(cfg.get("audio_quality", cfg.get("quality", "auto")))
             store.set_config("audio_quality", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
         elif row_id == "crossfade":
-            vals = ["0", "2", "5"]
+            vals = ["0", "2", "4", "6", "8", "10", "12"]
             cur = str(cfg.get("crossfade", "0"))
-            store.set_config("crossfade", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "0")
+            idx = vals.index(cur) if cur in vals else 0
+            store.set_config("crossfade", vals[(idx + delta) % len(vals)])
         elif row_id == "lyrics_provider":
             vals = ["auto", "ytmusic", "syncedlyrics", "lrclib"]
             cur = str(cfg.get("lyrics_provider", "auto")).lower()
@@ -2664,9 +2859,9 @@ class SettingsScreen(ModalScreen):
             cur = int(cfg.get("lyrics_offset", 0) or 0)
             store.set_config("lyrics_offset", str(cur + delta))
         elif row_id == "cache_mb":
-            vals = [100, 500, 1000]
+            vals = [100, 250, 500, 750, 1000]
             cur = int(cfg.get("cache_mb", 500) or 500)
-            idx = vals.index(cur) if cur in vals else 1
+            idx = vals.index(cur) if cur in vals else 2
             store.set_config("cache_mb", str(vals[(idx + delta) % len(vals)]))
         self._fill_table()
 
@@ -2685,14 +2880,14 @@ class SettingsScreen(ModalScreen):
         if self._capturing:
             return
         row = self._current_row()
-        if row and row[3] == "cycle":
+        if row and row[3] in ("cycle", "slider"):
             self._cycle(row[0], -1)
 
     def action_cycle_right(self) -> None:
         if self._capturing:
             return
         row = self._current_row()
-        if row and row[3] == "cycle":
+        if row and row[3] in ("cycle", "slider"):
             self._cycle(row[0], 1)
 
     def action_toggle_row(self) -> None:
@@ -2708,15 +2903,19 @@ class SettingsScreen(ModalScreen):
         row = self._current_row()
         if row is None:
             return
-        row_id, _label, _desc, kind = row
+        row_id, _label, _desc, kind = row[:4]
         if kind == "keybind":
             self._capturing = row_id.split(":", 1)[1]
             self._update_desc()
             return
         if kind == "toggle":
             self._toggle_row(row_id); return
-        if kind == "cycle":
+        if kind in ("cycle", "slider"):
             self._cycle(row_id, 1); return
+        if kind == "action" and row_id == "open_sources":
+            if hasattr(self.app, "set_note"):
+                self.app.set_note("Source controls are not available in this TUI build yet.")
+            return
         if kind in ("text", "info") and row_id == "addon":
             self._input_row = self.query_one("#settings-table", DataTable).cursor_row
             inp = self.query_one("#settings-input", Input)
@@ -2858,7 +3057,7 @@ class BitChordApp(App):
     #controls { height: 1; color: $secondary; overflow: hidden hidden; }
     #toast { height: 1; background: $panel; color: $primary; padding: 0 2; }
     #hints { height: 1; background: $background; color: $secondary; padding: 0 2; }
-    SettingsScreen, SourcesScreen { align: center middle; }
+    SettingsScreen { align: center middle; }
     #nowplaying-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
     #np-top { height: 1fr; }
     #np-left { width: 30; height: 100%; }
@@ -2872,18 +3071,21 @@ class BitChordApp(App):
     #np-progress { height: 1; }
     #np-viz { height: 1; color: $primary; }
     #np-hint { height: 1; color: $secondary; }
-    #settings-box, #sources-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
-    #settings-title, #sources-title { height: 2; padding: 0 1; color: $primary; text-style: bold; }
+    #settings-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
+    #settings-toolbar { height: 2; }
+    #settings-title { width: 1fr; height: 2; padding: 0 1; color: $primary; text-style: bold; }
+    #settings-search-hint { width: auto; height: 1; color: $secondary; content-align: right middle; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 30; height: 100%; background: $panel; border-right: round $accent; }
     #settings-cats > .option-list--option-highlighted { background: $primary; color: $background; text-style: bold; }
     #settings-right { width: 1fr; height: 100%; padding: 0 1; }
+    #settings-section { height: 1; color: $primary; text-style: bold; padding: 0 1; }
     #settings-table { height: 1fr; background: $background; scrollbar-gutter: stable; scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; }
     #settings-table > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
     #settings-desc { height: 1; color: $secondary; padding: 0 1; }
-    #settings-hint, #sources-hint { height: 1; color: $secondary; }
+    #settings-hint { height: 1; color: $secondary; }
     #settings-input { height: 3; margin: 0 1 1 1; border: round $surface; background: $panel; }
-    #settings-player, #sources-player { height: 1; color: $secondary; background: $panel; padding: 0 1; }
+    #settings-player { height: 1; color: $secondary; background: $panel; padding: 0 1; }
     #lyrics-box { width: 100%; height: 100%; background: $background; padding: 0 1; }
     #queue-box { width: 80%; height: 80%; background: $panel; border: round $accent; }
     #lyrics-header { height: 1; background: $panel; padding: 0 1; }

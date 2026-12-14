@@ -13,14 +13,15 @@ class SettingsStep6Tests(unittest.IsolatedAsyncioTestCase):
             app.push_screen(SettingsScreen())
             await pilot.pause()
             scr = app.screen
-            for cat in ("Playback", "Sources", "Audio", "Appearance", "Lyrics", "Advanced", "Keybinds"):
+            for cat in ("Account & integrations", "Listen together", "Sources", "Audio quality", "Downloads", "Playback", "Content preferences", "Appearance", "Performance", "Local music", "Storage", "Backup & restore", "Miscellaneous", "Keybinds", "Language"):
                 scr._cat = cat
                 scr._fill_table()
                 await pilot.pause()
                 table = scr.query_one("#settings-table")
                 rows = list(table.rows.values()) if hasattr(table, "rows") else []
                 self.assertTrue(rows or scr._rows_for(cat), cat)
-                for row_id, label, desc, kind in scr._rows_for(cat):
+                for row in scr._rows_for(cat):
+                    row_id, label, desc, kind = row[:4]
                     shown = scr._value(row_id) if kind == "cycle" else ""
                     # cycle rows must produce a non-empty value via _value or toggle logic
                     if kind == "toggle":
@@ -47,10 +48,11 @@ class SettingsStep6Tests(unittest.IsolatedAsyncioTestCase):
             except Exception:
                 texts = []
             if not any(texts):
-                for row_id, _l, _d, kind in scr._rows_for("Playback"):
-                    texts.append("[x]" if kind == "toggle" and scr._toggle_on(row_id) else "[ ]" if kind == "toggle" else f"\u2039 {scr._value(row_id)} \u203a")
+                for row in scr._rows_for("Playback"):
+                    row_id, _label, _desc, kind = row[:4]
+                    texts.append("ON" if kind == "toggle" and scr._toggle_on(row_id) else "OFF" if kind == "toggle" else f"\u25cf {scr._value(row_id)}")
             joined = " ".join(texts)
-            self.assertTrue("[" in joined or "‹" in joined, joined)
+            self.assertTrue("ON" in joined or "OFF" in joined or "●" in joined or "Lossless" in joined, joined)
 
     def test_cover_art_and_lyrics_rows_exist(self):
         scr = SettingsScreen()

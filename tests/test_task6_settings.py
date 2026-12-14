@@ -7,7 +7,7 @@ from tests.test_tui import FakeEngine
 
 
 class SettingsLayoutTests(unittest.IsolatedAsyncioTestCase):
-    async def test_box_is_90_percent_and_centered(self) -> None:
+    async def test_settings_box_uses_full_screen_area(self) -> None:
         app = BitChordApp(
             search_fn=lambda *a, **k: [],
             home_fn=lambda n=8: ("", []),
@@ -19,10 +19,8 @@ class SettingsLayoutTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             box = app.screen.query_one("#settings-box")
             term_w, term_h = app.size
-            # ModalScreen { align: center middle } centres; the box is 90%.
-            # Textual may floor/ceil by one cell; allow ±2.
-            self.assertAlmostEqual(box.size.width, int(term_w * 0.9), delta=2)
-            self.assertAlmostEqual(box.size.height, int(term_h * 0.9), delta=2)
+            self.assertGreaterEqual(box.size.width, term_w - 6)
+            self.assertGreaterEqual(box.size.height, term_h - 4)
 
     async def test_keybinds_has_key_column_and_no_info_rows(self) -> None:
         app = BitChordApp(
@@ -40,19 +38,18 @@ class SettingsLayoutTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = scr.query_one("#settings-table")
             cols = [c.label.plain if hasattr(c.label, "plain") else str(c.label) for c in table.columns.values()]
-            self.assertEqual(cols[0], "ACTION")
-            self.assertEqual(cols[1], "KEY")
+            self.assertEqual(cols, ["OPTION", "ACTION", "KEY"])
             # No info rows => no skip rows => every row selectable
             self.assertEqual(getattr(table, "skip_rows", set()), set())
 
 
 class KeybindRowOrderTests(unittest.TestCase):
-    def test_reset_keys_is_last_row(self) -> None:
+    def test_reset_keys_instruction_is_not_selectable(self) -> None:
         scr = SettingsScreen()
         scr._cat = "Keybinds"
         rows = scr._rows_for("Keybinds")
-        self.assertEqual(rows[-1][0], "reset_keys_row")
-        self.assertEqual(rows[-1][3], "action")
+        self.assertTrue(all(row[3] == "keybind" for row in rows))
+        self.assertFalse(any(row[0] == "reset_keys_row" for row in rows))
 
     def test_first_row_is_real_keybind(self) -> None:
         scr = SettingsScreen()

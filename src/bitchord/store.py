@@ -36,6 +36,24 @@ DEFAULTS = {
     "lyrics_speed": "auto",
     "show_upcoming": "on",
     "lyrics_offset": 0,
+    # Presentation preferences shown in the expanded TUI settings surface.
+    # Unsupported controls remain descriptive and are not consumed by the audio engine.
+    "output_precision": "16-bit PCM",
+    "prefer_usb_dac": "off",
+    "convert_dac": "off",
+    "skip_silence": "off",
+    "fade_before_pause": "on",
+    "spatial_audio": "off",
+    "wifi_quality": "Lossless",
+    "mobile_quality": "High",
+    "download_quality": "Lossless",
+    "wifi_only": "on",
+    "export_compatible": "on",
+    "keep_playlists_updated": "on",
+    "download_liked": "off",
+    "reduce_animation": "off",
+    "show_duration": "on",
+    "translation_language": "Off",
     "keybinds": {},
 }
 

@@ -489,6 +489,8 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             app.push_screen(tui_mod.SettingsScreen())
             await pilot.pause()
             await pilot.pause()
+            app.screen._cat = "Keybinds"
+            app.screen._fill_table()
             table = app.screen.query_one("#settings-table")
             actions = [a for a, _ in tui_mod.REMAP_ACTIONS]
             table.move_cursor(row=actions.index("next_track"))
@@ -517,6 +519,8 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             app.push_screen(tui_mod.SettingsScreen())
             await pilot.pause()
             await pilot.pause()
+            app.screen._cat = "Keybinds"
+            app.screen._fill_table()
             table = app.screen.query_one("#settings-table")
             actions = [a for a, _ in tui_mod.REMAP_ACTIONS]
             # Give Next song p first.
