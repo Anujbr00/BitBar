@@ -637,13 +637,15 @@ def _lyrics_pane_text(
     show_upcoming: bool = True,
     playing: bool = True,
     now: float | None = None,
+    centered: bool = False,
 ) -> Text:
     """Render the lyrics pane with fixed rows: no overlap, no reflow.
 
     Past lines are full and dim, the current line is bright and bold with
-    a \u25b8 marker, upcoming lines are dim or hidden per the setting. The
+    a ▸ marker, upcoming lines are dim or hidden per the setting. The
     typewriter style reveals graphemes from the playback position, with a
-    blinking \u258c cursor while typing.
+    blinking ▌ cursor while typing. With ``centered``, lines are centred
+    horizontally with clear gaps on both sides (the Lyrics screen).
     """
     out = Text()
     rows = max(1, int(rows))
@@ -653,7 +655,19 @@ def _lyrics_pane_text(
     now = time.monotonic() if now is None else float(now)
     current = lyrics_mod.current_lyric_index(lines, position)
     current = 0 if current is None else int(current)
-    text_cols = max(4, cols - 2)
+    if centered:
+        gap = max(6, cols // 6)
+        text_cols = max(8, cols - 2 * gap)
+    else:
+        text_cols = max(4, cols - 2)
+
+    def _row_text(content: str) -> str:
+        if not centered:
+            return _pad_display(content, cols)
+        content = _truncate_display(content, text_cols)
+        w = lyrics_mod.display_width(content)
+        left = max(0, (cols - w) // 2)
+        return " " * left + content + " " * max(0, cols - left - w)
     expanded: list[tuple[int, int, str]] = []
     first_row: dict[int, int] = {}
     for i, item in enumerate(lines):
@@ -677,11 +691,11 @@ def _lyrics_pane_text(
         line_start = float(item.get("start", 0) or 0)
         text = str(item.get("text", "") or "")
         if line_index < current:
-            shown = _pad_display("  " + chunk, cols)
+            shown = _row_text(chunk if centered else "  " + chunk)
             out.append(shown, style="#6c7086")
         elif line_index > current:
             if show_upcoming:
-                out.append(_pad_display("  " + chunk, cols), style="#45475a")
+                out.append(_row_text(chunk if centered else "  " + chunk), style="#45475a")
             else:
                 out.append(_pad_display("", cols))
         else:
@@ -689,9 +703,9 @@ def _lyrics_pane_text(
                 # Instrumental gap: a dim note that fades in, no typing.
                 elapsed = max(0.0, float(position or 0) - line_start)
                 shade = _lerp_colour("#45475a", "#6c7086", min(1.0, elapsed / 3.0))
-                out.append(_pad_display("  \u266a", cols), style=shade)
+                out.append(_row_text("\u266a" if centered else "  \u266a"), style=shade)
             else:
-                prefix = "\u25b8 " if chunk_index == 0 else "  "
+                prefix = ("\u25b8 " if chunk_index == 0 else "") if centered else ("\u25b8 " if chunk_index == 0 else "  ")
                 state = lyrics_mod.typewriter_state(item, position, speed)
                 chunks = _wrap_display(text, text_cols)
                 revealed_chunks = _shown_from_chunks(chunks, state["revealed"])
@@ -707,7 +721,7 @@ def _lyrics_pane_text(
                     cursor = ""
                     colour = _lerp_colour("#45475a", accent, ratio)
                     body = prefix + shown
-                    out.append(_pad_display(body, cols), style=f"bold {colour}")
+                    out.append(_row_text(body), style=f"bold {colour}")
                     if row != rows - 1:
                         out.append("\n")
                     continue
@@ -723,7 +737,7 @@ def _lyrics_pane_text(
                     colour = _lerp_colour(accent, "#6c7086", 0.65)
                 else:
                     colour = accent
-                out.append(_pad_display(body, cols), style=f"bold {colour}")
+                out.append(_row_text(body), style=f"bold {colour}")
         if row != rows - 1:
             out.append("\n")
     return out
@@ -1741,9 +1755,21 @@ class NowPlayingScreen(ModalScreen):
 
 
 class LyricsScreen(ModalScreen):
-    """Back-compatible plain lyrics panel (old two-argument form)."""
+    """Centred synced-lyrics view.
 
-    BINDINGS = [Binding("escape", "close", "Close")]
+    Lyrics sit in the middle of the screen, horizontally and vertically,
+    with clear gaps on both sides. The cover is a small picture in the
+    top corner, hidden on narrow terminals, never stuck to the lyrics.
+    Synced lines typewrite word by word; the input is the two-argument
+    plain form (`track, body`) plus optional synced `lines` and the app
+    reference for live position.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("z", "close", "Close", show=False),
+        Binding("l", "close", "Close", show=False),
+    ]
 
     def __init__(self, track: Track | None, body: str = "", app_ref=None, lines=None) -> None:
         super().__init__()
@@ -1751,23 +1777,156 @@ class LyricsScreen(ModalScreen):
         self.body = body
         self.app_ref = app_ref
         self.lines = list(lines or [])
+        self.lyrics_source = ""
+        self._timer = None
+        self._cover_vid = ""
 
     def compose(self) -> ComposeResult:
-        if self.app_ref is not None:
-            # Delegate: render nothing useful here; the app pushes NowPlayingScreen.
-            title = clean_text(self.track.label()) if self.track else "Lyrics"
-            with Vertical(id="lyrics-box"):
-                yield Static(f"  {title}", id="lyrics-title")
-                with VerticalScroll(id="lyrics-scroll"):
-                    yield Static(clean_text(self.body), id="lyrics-body")
-                yield Static("  esc  close", id="lyrics-hint")
-            return
         title = clean_text(self.track.label()) if self.track else "Lyrics"
         with Vertical(id="lyrics-box"):
-            yield Static(f"  {title}", id="lyrics-title")
-            with VerticalScroll(id="lyrics-scroll"):
-                yield Static(clean_text(self.body), id="lyrics-body")
+            with Horizontal(id="lyrics-top"):
+                yield CoverImage("", id="lyrics-cover", markup=False)
+                with Vertical(id="lyrics-head"):
+                    yield Static(f"  {title}", id="lyrics-title")
+                    yield Static("", id="lyrics-source")
+            yield Static("", id="lyrics-body")
             yield Static("  esc  close", id="lyrics-hint")
+
+    def on_mount(self) -> None:
+        self._apply_cover_width()
+        self._start_cover()
+        self._refresh()
+        self._timer = self.set_interval(0.1, self._refresh)
+
+    def on_resize(self, event) -> None:
+        self._apply_cover_width()
+
+    def _apply_cover_width(self) -> None:
+        try:
+            width = int(self.size.width or 0)
+        except Exception:
+            width = 0
+        try:
+            self.query_one("#lyrics-cover", CoverImage).display = width >= 70 if width else True
+        except Exception:
+            pass
+
+    def _start_cover(self) -> None:
+        track = self.track
+        if track is None:
+            return
+        vid = str(getattr(track, "video_id", "") or "")
+        self._cover_vid = vid
+        try:
+            seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+            cached = store.cover_bytes(vid) if vid else b""
+            self.query_one("#lyrics-cover", CoverImage).set_cover(
+                cached or b"", seed=seed, cols=14, rows=6
+            )
+            if not cached and getattr(track, "thumbnail", ""):
+                self.run_worker(self._fetch_cover, thread=True, exclusive=True, group="lyrics-cover")
+        except Exception:
+            pass
+
+    def _fetch_cover(self) -> None:
+        track = self.track
+        if track is None:
+            return
+        try:
+            data = _cover_bytes_for(track)
+        except Exception:
+            data = b""
+
+        def _put() -> None:
+            try:
+                self.query_one("#lyrics-cover", CoverImage).set_cover(
+                    data or b"", seed=f"{clean_text(track.title)} {clean_text(track.artist)}", cols=14, rows=6
+                )
+            except Exception:
+                pass
+
+        try:
+            self.call_from_thread(_put)
+        except Exception:
+            pass
+
+    def _position(self) -> tuple[float, bool]:
+        app_ref = self.app_ref
+        engine = getattr(app_ref, "engine", None) if app_ref is not None else None
+        if engine is None:
+            return 0.0, False
+        try:
+            snap = engine.snapshot()
+        except Exception:
+            return 0.0, False
+        try:
+            offset = int(store.load_config().get("lyrics_offset", 0) or 0)
+        except Exception:
+            offset = 0
+        return float(getattr(snap, "position", 0) or 0) + offset, not bool(getattr(snap, "paused", False))
+
+    def _set_timer_interval(self, interval: float) -> None:
+        timer = self._timer
+        if timer is None:
+            return
+        current = float(getattr(timer, "_interval", interval) or interval)
+        if abs(current - interval) < 0.005:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+        try:
+            self._timer = self.set_interval(interval, self._refresh)
+        except Exception:
+            self._timer = None
+
+    def _refresh(self) -> None:
+        pos, playing = self._position()
+        style, speed, show_upcoming = _lyrics_style()
+        try:
+            body_box = self.query_one("#lyrics-body", Static)
+            cols = max(20, int(body_box.size.width or self.size.width or 80))
+            rows = max(3, int(body_box.size.height or 9))
+            if self.lines:
+                acc = getattr(self.app_ref, "dynamic_accent", "#cba6f7") or "#cba6f7"
+                body_box.update(_lyrics_pane_text(
+                    self.lines, pos, rows, cols, acc,
+                    style=style, speed=speed, show_upcoming=show_upcoming,
+                    playing=playing, now=time.monotonic(), centered=True,
+                ))
+                typing_now = False
+                try:
+                    idx = lyrics_mod.current_lyric_index(self.lines, pos)
+                    if idx is not None:
+                        typing_now = bool(lyrics_mod.typewriter_state(self.lines[idx], pos, speed)["typing"])
+                except Exception:
+                    typing_now = False
+                wanted = (1 / 30) if (style == "typewriter" and typing_now and playing) else 0.1
+                self._set_timer_interval(wanted)
+            elif self.body:
+                out = Text()
+                shown = [ln for ln in clean_text(self.body).splitlines()]
+                start = max(0, (len(shown) - rows) // 2) if len(shown) > rows else 0
+                for ln in shown[start:start + rows]:
+                    w = lyrics_mod.display_width(ln)
+                    out.append(" " * max(0, (cols - w) // 2) + _truncate_display(ln, cols) + "\n", style="bold #cdd6f4")
+                body_box.update(out)
+            else:
+                body_box.update(Text("no synced lyrics", style="dim"))
+        except Exception:
+            pass
+        try:
+            src = self.lyrics_source or getattr(self.app_ref, "lyrics_source", "") or ""
+            self.query_one("#lyrics-source", Static).update(f"  {src}" if src else "")
+        except Exception:
+            pass
+
+    def on_unmount(self) -> None:
+        try:
+            self.query_one("#lyrics-cover", CoverImage).set_cover(b"", seed="", cols=14, rows=6)
+        except Exception:
+            pass
 
     def action_close(self) -> None:
         self.dismiss()
@@ -2636,7 +2795,12 @@ class BitChordApp(App):
     #settings-desc { height: 1; color: #6c7086; padding: 0 1; }
     #settings-hint { height: 1; color: #45475a; }
     #settings-input { height: 3; margin: 0 1 1 1; border: round #313244; background: #313244; }
-    #lyrics-box, #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
+    #lyrics-box { width: 94%; height: 94%; background: #1e1e2e; border: round #cba6f7; padding: 0 1; }
+    #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
+    #lyrics-top { height: 7; }
+    #lyrics-cover { width: 14; height: 6; margin: 0 1 0 0; }
+    #lyrics-head { width: 1fr; height: 100%; }
+    #lyrics-source { height: 1; color: #6c7086; }
     #palette-box { width: 70%; max-width: 80; height: 60%; max-height: 24; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
     #palette-list { height: 1fr; background: #1e1e2e; }
     #palette-input { height: 3; margin: 0 0 1 0; border: round #313244; }
@@ -2645,8 +2809,7 @@ class BitChordApp(App):
     #lyrics-title, #queue-title, #sleep-title, #settings-title { height: 2; padding: 1 1 0 1; color: #cba6f7; text-style: bold; }
     #sleep-table { height: auto; max-height: 14; background: #313244; }
     #sleep-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
-    #lyrics-scroll { height: 1fr; padding: 0 2; }
-    #lyrics-body { color: #cdd6f4; }
+    #lyrics-body { height: 1fr; width: 100%; color: #cdd6f4; padding: 0 2; }
     #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: #45475a; }
     #queue-table { height: 1fr; background: #313244; }
     #queue-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
@@ -2862,6 +3025,7 @@ class BitChordApp(App):
         """Highlight the sidebar row for the screen now shown."""
         mapping = {"home": 0, "search": 1, "queue": 2, "library": 0, "lyrics": 4, "settings": 5, "nowplaying": 4}
         index = mapping.get(str(name).lower(), 0)
+        self._sidebar_programmatic = index
         try:
             nav = self.query_one("#sidebar-nav", OptionList)
             nav.highlighted = index
@@ -4086,17 +4250,34 @@ class BitChordApp(App):
         track = self.engine.current if self.engine else None
         if track is None:
             self.set_note("nothing is playing")
+            self._restore_sidebar_after_modal()
+            return
+        if self.lyrics_track_key == track.cache_key and self._lyrics_loaded:
+            scr = LyricsScreen(track, body=getattr(self, 'lyrics_plain', '') or '', app_ref=self, lines=list(self.lyrics_lines))
+            scr.lyrics_source = getattr(self, 'lyrics_source', '') or ''
+            self.push_screen(scr, self._restore_sidebar_after_modal)
+            return
+        self.set_note("looking up lyrics…")
+        self.run_worker(self._lyrics_worker, thread=True, exclusive=True, group="lyrics")
+
+    def _restore_sidebar_after_modal(self, _result=None) -> None:
+        self._set_sidebar_current("home" if getattr(self, "home_mode", True) else "search")
+
+    def _open_now_playing(self) -> None:
+        track = self.engine.current if self.engine else None
+        if track is None:
+            self.set_note("nothing is playing")
             return
         if self.lyrics_track_key == track.cache_key and self._lyrics_loaded:
             scr = NowPlayingScreen(self, track, lines=list(self.lyrics_lines), plain_body=getattr(self, 'lyrics_plain', '') or '')
             scr.lyrics_source = getattr(self, 'lyrics_source', '') or ''
-            self.push_screen(scr)
+            self.push_screen(scr, self._restore_sidebar_after_modal)
             return
         self.set_note("looking up lyrics…")
         self.run_worker(self._lyrics_worker, thread=True, exclusive=True, group="lyrics")
 
     def action_open_player(self) -> None:
-        self.action_show_lyrics()
+        self._open_now_playing()
 
     def _lyrics_worker(self) -> None:
         track = self.engine.current if self.engine else None
@@ -4115,9 +4296,9 @@ class BitChordApp(App):
         body = lyrics_mod.render(result)
         source = str(result.get("provider") or result.get("source") or "")
         self.call_from_thread(self.set_note, "")
-        scr2 = NowPlayingScreen(self, track, lines=lines, plain_body=body)
+        scr2 = LyricsScreen(track, body=body, app_ref=self, lines=lines)
         scr2.lyrics_source = source or (getattr(self, 'lyrics_source', '') or '')
-        self.call_from_thread(self.push_screen, scr2)
+        self.call_from_thread(self.push_screen, scr2, self._restore_sidebar_after_modal)
 
     def action_show_queue(self) -> None:
         self._set_sidebar_current("queue")
@@ -4139,6 +4320,25 @@ class BitChordApp(App):
 
     def action_help(self) -> None:
         self.set_note("keys: / search  space play  n next  p prev  l lyrics  tab focus  q home  ^q quit")
+
+    def on_option_list_option_highlighted(self, event) -> None:
+        # Sidebar highlight and the shown view stay in sync: moving the
+        # highlight onto Lyrics (or Home/Search) switches the main pane
+        # at once, not only on Enter. Queue/Library/Settings are
+        # overlays and stay selection-triggered, so arrowing through
+        # them does not flash modals. Programmatic highlights (set by
+        # _set_sidebar_current) are ignored via _sidebar_programmatic.
+        if getattr(getattr(event, "option_list", None), "id", None) != "sidebar-nav":
+            return
+        index = getattr(event, "option_index", None)
+        if index is None or index == getattr(self, "_sidebar_programmatic", -1):
+            return
+        if index == 0:
+            self.action_go_home()
+        elif index == 1:
+            self.action_focus_search()
+        elif index == 4:
+            self.action_show_lyrics()
 
     def on_option_list_option_selected(self, event) -> None:
         if getattr(event.option_list, "id", None) != "sidebar-nav":
