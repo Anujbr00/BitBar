@@ -484,16 +484,51 @@ def _progress_text(position: float, total: float, width: int) -> str:
     return "━" * filled + "●" + "─" * (width - filled - 1)
 
 
+def _spectrum_levels(count: int, when: float, playing: bool, volume: int = 100) -> list[int]:
+    """Bar heights 0..5 for a small spectrum strip.
+
+    mpv exposes no audio level over IPC, so while playing the levels are
+    a plausible animation from playback state: low bars hit harder than
+    high ones, each bar has its own phase, and volume scales the lot.
+    Paused (or nothing playing) flattens every bar to the baseline.
+    """
+    count = max(1, int(count))
+    if not playing:
+        return [0] * count
+    vol = max(0.15, min(1.3, float(volume or 100) / 100.0))
+    levels: list[int] = []
+    for i in range(count):
+        falloff = 1.0 - 0.55 * (i / max(1, count - 1)) if count > 1 else 1.0
+        v = 0.5 + 0.28 * math.sin(when * 3.7 + i * 1.13) + 0.22 * math.sin(when * 7.9 + i * 0.41)
+        lvl = int(max(0, min(5, round(v * falloff * vol * 5))))
+        levels.append(lvl)
+    return levels
+
+
 def _visualizer_text(width: int, when: float, playing: bool, volume: int = 100) -> str:
-    blocks = "▁▂▃▅▇"
-    out = []
-    amp = 1.0 if playing else 0.25
-    vol = max(0.2, min(1.3, float(volume or 100) / 100.0))
-    for i in range(max(1, int(width))):
-        v = 0.5 + 0.5 * math.sin(when * 3.1 + i * 0.7) * math.cos(when * 1.7 + i * 0.23)
-        lvl = int(max(0, min(4, round(v * amp * vol * 4))))
-        out.append(blocks[lvl])
-    return "".join(out)
+    blocks = "▁▂▃▅▇█"
+    return "".join(blocks[lvl] for lvl in _spectrum_levels(max(1, int(width)), when, playing, volume))
+
+
+def _seek_target(offset_x: float, widget_width: float, total: float) -> float | None:
+    """Absolute seek position for a click on a progress bar, or None."""
+    if not total or total <= 0 or not widget_width or widget_width <= 0:
+        return None
+    frac = max(0.0, min(1.0, float(offset_x or 0) / float(widget_width)))
+    return frac * float(total)
+
+
+def _click_offset_x(event, widget) -> float:
+    offset = getattr(event, "offset", None)
+    if offset is not None:
+        try:
+            return float(offset.x)
+        except Exception:
+            pass
+    try:
+        return float(event.x) - float(widget.region.x)
+    except Exception:
+        return 0.0
 
 
 # -- lyrics pane (typewriter style) ----------------------------------------
@@ -1642,13 +1677,31 @@ class NowPlayingScreen(ModalScreen):
             pline.append(f"  {format_duration(int(total))}", style="dim")
             self.query_one("#np-progress", Static).update(pline)
             volume = int(snap.volume) if snap is not None else 100
-            viz_w = max(12, min(40, width // 3))
+            viz_w = max(8, min(16, width // 6))
             self.query_one("#np-viz", Static).update("  " + _visualizer_text(viz_w, time.time(), playing, volume))
         except Exception:
             pass
 
     def action_close(self) -> None:
         self.dismiss()
+
+    def on_click(self, event) -> None:
+        try:
+            widget = getattr(event, "widget", None)
+            if widget is None or str(getattr(widget, "id", "") or "") != "np-progress":
+                return
+            snap = self._snapshot()
+            engine = self._engine()
+            if snap is None or engine is None:
+                return
+            track = snap.current or self.track
+            total = float(snap.duration or (track.duration if track else 0) or 0)
+            target = _seek_target(_click_offset_x(event, widget), widget.size.width, total)
+            if target is None:
+                return
+            engine.seek(target - float(snap.position or 0))
+        except Exception:
+            pass
 
     def _act(self, name: str) -> None:
         fn = getattr(self.app_ref, name, None) if self.app_ref is not None else None
@@ -2536,6 +2589,7 @@ class BitChordApp(App):
     #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
     #player-main { width: 1fr; height: 100%; padding: 0 1; }
     #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
+    #viz { height: 1; color: #cba6f7; overflow: hidden hidden; }
     #progress-row { height: 1; width: 100%; }
     #elapsed, #total { width: 6; color: #6c7086; }
     #elapsed { text-align: right; padding: 0 1 0 0; }
@@ -2732,6 +2786,7 @@ class BitChordApp(App):
                         yield CoverImage("", id="cover", markup=False)
                     with Vertical(id="player-main"):
                         yield Static("Nothing playing", id="now")
+                        yield Static("", id="viz")
                         with Horizontal(id="progress-row"):
                             yield Static("0:00", id="elapsed")
                             yield Static("", id="progress-text")
@@ -3542,6 +3597,13 @@ class BitChordApp(App):
             self.total.update(format_duration(int(total)))
         if self.controls is not None:
             self.controls.update(self.controls_text(snap))
+        try:
+            viz_box = self.query_one("#viz", Static)
+            viz_box.styles.color = acc
+            playing = bool(track is not None and not snap.paused)
+            viz_box.update(_visualizer_text(12, time.time(), playing, int(snap.volume or 100)))
+        except Exception:
+            pass
 
     def _update_media(self, snap: Snapshot) -> None:
         track = snap.current
@@ -4092,9 +4154,37 @@ class BitChordApp(App):
             self.call_from_thread(self.show_tracks, list(tracks or []))
         return work
 
+    def _seek_from_bar_click(self, widget, offset_x: float) -> bool:
+        """Click-to-seek on the player progress bar. Returns True if it sought."""
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            return False
+        try:
+            snap = engine.snapshot()
+        except Exception:
+            return False
+        track = getattr(snap, "current", None)
+        total = float(getattr(snap, "duration", 0) or (track.duration if track else 0) or 0)
+        target = _seek_target(offset_x, widget.size.width, total)
+        if target is None:
+            return False
+        try:
+            engine.seek(target - float(getattr(snap, "position", 0) or 0))
+        except Exception:
+            return False
+        return True
+
     def on_click(self, event) -> None:
         try:
             wid = str(getattr(getattr(event, "widget", None), "id", "") or "")
+            if wid == "progress-text":
+                widget = getattr(event, "widget", None)
+                if widget is not None and self._seek_from_bar_click(widget, _click_offset_x(event, widget)):
+                    try:
+                        event.stop()
+                    except Exception:
+                        pass
+                return
             if wid == "mood-chips":
                 self.action_mood()
                 return
