@@ -64,7 +64,7 @@ class HomeSectionsTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = app.query_one("#recent")
             labels = [str(c.label.plain if hasattr(c.label, "plain") else c.label) for c in table.columns.values()]
-            self.assertEqual(labels, ["ART", "TITLE", "ARTIST", "TIME"])
+            self.assertEqual(labels, ["", "TITLE", "ARTIST", "TIME"])
             self.assertEqual(table.row_count, 2)
             self.assertEqual(table.get_row_at(0)[3], format_duration(SONGS[1].duration))
             self.assertEqual(table.get_row_at(1)[3], format_duration(SONGS[0].duration))

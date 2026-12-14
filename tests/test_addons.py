@@ -491,8 +491,10 @@ class UpgradeTests(AddonTestBase):
         self.engine.queue.index = 0
         self.engine.mpv.position = 123.4
         self.engine.mpv.paused = True
+        self.engine.playback_started = True
         self.engine.pending = {"url": STREAM["url"], "quality": "flac 16/44", "addon": "Test Addon"}
         self.assertTrue(self.engine.apply_pending_upgrade())
+        self.assertFalse(self.engine.playback_started)
         self.assertEqual(self.engine.mpv.calls[-1], (STREAM["url"], 123.4, True))
         self.assertEqual(self.track.quality, "flac 16/44")
         self.assertEqual(self.engine.source_label(), "YouTube + Test Addon")

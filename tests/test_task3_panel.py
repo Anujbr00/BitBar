@@ -51,6 +51,9 @@ class PanelLayoutTests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(110, 35)) as pilot:
             await pilot.pause()
             self.assertTrue(bool(app.query_one("#player")))
+            self.assertTrue(bool(app.query_one("#player-side")))
+            self.assertGreaterEqual(app.query_one("#player").size.height, 7)
+            self.assertLessEqual(app.query_one("#player").size.height, 9)
             app.engine.play(SONGS[0])
             app.draw_now(app.engine.snapshot())
             await pilot.pause()

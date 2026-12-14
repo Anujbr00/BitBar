@@ -54,6 +54,11 @@ class SettingsStep6Tests(unittest.IsolatedAsyncioTestCase):
             joined = " ".join(texts)
             self.assertTrue("ON" in joined or "OFF" in joined or "●" in joined or "Lossless" in joined, joined)
 
+    def test_pc_audio_quality_has_no_mobile_data_option(self):
+        rows = SettingsScreen()._rows_for("Audio quality")
+        self.assertEqual([row[1] for row in rows], ["Streaming quality"])
+        self.assertNotIn("mobile_quality", SettingsScreen.CHOICES)
+
     def test_cover_art_and_lyrics_rows_exist(self):
         scr = SettingsScreen()
         rows = []

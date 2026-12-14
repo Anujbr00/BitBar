@@ -31,8 +31,10 @@ class HomeRedesignTests(TuiTests):
             self.assertIn("Top Picks for You", _text(app.query_one("#picks-title")))
             self.assertIn("Recents", _text(app.query_one("#recent-title")))
             labels = [str(c.label.plain if hasattr(c.label, "plain") else c.label) for c in app.query_one("#recent").columns.values()]
-            self.assertEqual(labels, ["ART", "TITLE", "ARTIST", "TIME"])
+            self.assertEqual(labels, ["", "TITLE", "ARTIST", "TIME"])
             self.assertIn("─", _text(app.query_one("#recent-title")))
+            self.assertIn("REPLAY'26", _text(app.query_one("#replay-chip")))
+            self.assertIn("@Anujbr00", _text(app.query_one("#account-handle")))
 
     async def test_made_for_you_fills_cards_and_picks(self) -> None:
         app = self.app()

@@ -954,6 +954,10 @@ class Engine:
         self.mpv: player_mod.Mpv | None = None
         self.loaded_at = 0.0
         self.finished = False
+        # idle-active also occurs when stream resolution fails; only advance
+        # after MPV has reported actual position progress for this load.
+        self.playback_started = False
+        self.load_error_noted = False
         self.cache = cache_mod.Cache(
             store.cache_dir(),
             int(self.config.get("cache_mb", cache_mod.DEFAULT_MAX_MB)) * 1024 * 1024,
@@ -1001,6 +1005,8 @@ class Engine:
         self.upgrade_state = ""
         self.upgrade_addon = ""
         self._upgrade_lock = threading.Lock()
+        self.playback_started = False
+        self.load_error_noted = False
         track.quality = ""
         cached_file = self.cache.get(track.cache_key) if self.cache.enabled else None
         if cached_file is not None:
@@ -1091,6 +1097,9 @@ class Engine:
         state = self.mpv.state()
         position = float(state["position"] or 0.0)
         paused = bool(state["paused"])
+        self.playback_started = False
+        self.load_error_noted = False
+        self.loaded_at = time.monotonic()
         started = time.monotonic()
         try:
             self.mpv.load(str(upgrade["url"]), start=position, pause=paused)
@@ -1290,12 +1299,17 @@ class Engine:
                 upgrade_addon=self.upgrade_addon,
             )
         state = self.mpv.state()
+        position = float(state["position"] or 0.0)
+        duration = float(state["duration"] or 0.0)
+        idle = bool(state["idle"])
+        if self.current is not None and not idle and position > 0.05:
+            self.playback_started = True
         return Snapshot(
             current=self.current,
-            position=float(state["position"] or 0.0),
-            duration=float(state["duration"] or 0.0),
+            position=position,
+            duration=duration,
             paused=bool(state["paused"]),
-            idle=bool(state["idle"]),
+            idle=idle,
             volume=self.mpv.volume,
             queue_length=len(self.queue),
             queue_index=self.queue.index,
@@ -1850,7 +1864,7 @@ class LyricsScreen(ModalScreen):
             seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
             cached = store.cover_bytes(vid) if vid else b""
             self.query_one("#lyrics-cover", CoverImage).set_cover(
-                cached or b"", seed=seed, cols=14, rows=6
+                cached or b"", seed=seed, cols=12, rows=6
             )
             if not cached and getattr(track, "thumbnail", ""):
                 self.run_worker(self._fetch_cover, thread=True, exclusive=True, group="lyrics-cover")
@@ -1869,7 +1883,7 @@ class LyricsScreen(ModalScreen):
         def _put() -> None:
             try:
                 self.query_one("#lyrics-cover", CoverImage).set_cover(
-                    data or b"", seed=f"{clean_text(track.title)} {clean_text(track.artist)}", cols=14, rows=6
+                    data or b"", seed=f"{clean_text(track.title)} {clean_text(track.artist)}", cols=12, rows=6
                 )
             except Exception:
                 pass
@@ -2053,7 +2067,7 @@ class LyricsScreen(ModalScreen):
 
     def on_unmount(self) -> None:
         try:
-            self.query_one("#lyrics-cover", CoverImage).set_cover(b"", seed="", cols=14, rows=6)
+            self.query_one("#lyrics-cover", CoverImage).set_cover(b"", seed="", cols=12, rows=6)
         except Exception:
             pass
 
@@ -2423,8 +2437,7 @@ class SettingsScreen(ModalScreen):
             ("open_sources", "Manage sources", "Source order, add-ons and WebDAV.", "action"),
         ],
         "Audio quality": [
-            ("wifi_quality", "On Wi-Fi quality", "Streaming preference · approximate data use per hour.", "cycle"),
-            ("mobile_quality", "On mobile data quality", "Streaming preference · approximate data use per hour.", "cycle"),
+            ("streaming_quality", "Streaming quality", "PC preference only · playback uses the configured YouTube Music/add-on flow.", "cycle"),
         ],
         "Downloads": [
             ("download_quality", "Download quality", "Saved preference; downloads remain managed by the existing CLI command.", "cycle"),
@@ -2434,17 +2447,15 @@ class SettingsScreen(ModalScreen):
             ("download_liked", "Download liked songs", "Liked-song downloads are not available in this TUI yet.", "info"),
         ],
         "Playback": [
-            ("output_precision", "Output precision", "Output device format is controlled by mpv in this TUI.", "cycle"),
-            ("prefer_usb_dac", "Prefer USB DAC", "Saved preference only; USB DAC routing is not implemented in the TUI.", "toggle"),
-            ("bitperfect_status", "Bit-perfect output status", "Not available in TUI yet.", "info"),
-            ("convert_dac", "Convert for lower-spec DACs", "Saved preference only; output conversion is not implemented in the TUI.", "toggle"),
+            ("output_precision", "Output precision", "mpv output · 48.0 kHz · current PCM precision.", "cycle"),
+            ("prefer_usb_dac", "Prefer USB DAC", "Bit-perfect: waiting for a lossless track · USB DAC routing is not available in this PC TUI.", "toggle"),
             ("normalization", "Loudness normalization", "Levels every track to the same loudness.", "toggle"),
-            ("crossfade", "Crossfade", "Transition duration · seconds.", "slider"),
-            ("autoplay", "Automix", "Continue with similar songs when the queue runs out.", "toggle"),
+            ("crossfade", "Crossfade", "Blends one track into the next · seconds.", "slider"),
+            ("autoplay", "Automix [BETA]", "Continue with similar songs when the queue runs out.", "toggle"),
             ("skip_silence", "Skip silence", "Saved preference only; silence detection is not wired to the audio engine.", "toggle"),
             ("fade_before_pause", "Fade out before pausing", "Saved preference only; pause fade is not available in the TUI yet.", "toggle"),
             ("spatial_audio", "Spatial audio", "Saved preference only; spatial processing is not available in the TUI yet.", "toggle"),
-            ("eq", "Equalizer · 7 bands", "Choose an existing EQ preset; per-band sliders are not available in the TUI yet.", "cycle"),
+            ("eq", "Equalizer", "Tone, seven bands and balance; this TUI uses existing EQ presets.", "cycle"),
         ],
         "Content preferences": [
             ("show_upcoming", "Show upcoming lyric lines", "Show a few upcoming synced lines, dimmed.", "toggle"),
@@ -2480,8 +2491,7 @@ class SettingsScreen(ModalScreen):
 
     CHOICES: dict[str, tuple[str, ...]] = {
         "output_precision": ("16-bit PCM", "24-bit PCM", "32-bit float"),
-        "wifi_quality": ("Lossless", "High", "Medium", "Low"),
-        "mobile_quality": ("Lossless", "High", "Medium", "Low"),
+        "streaming_quality": ("Lossless", "High", "Medium", "Low"),
         "download_quality": ("Lossless", "High", "Medium", "Low"),
         "translation_language": ("Off", "English", "Hindi", "Korean"),
         "lyrics_provider": ("auto", "ytmusic", "syncedlyrics", "lrclib"),
@@ -2661,7 +2671,7 @@ class SettingsScreen(ModalScreen):
 
             option = Text()
             option.append(label + "\n", style="bold" if kind != "info" else dim)
-            if row_id in ("wifi_quality", "mobile_quality"):
+            if row_id == "streaming_quality":
                 desc = "Approx data per hour · Lossless 1.2 GB · High 144 MB · Medium 72 MB · Low 36 MB"
             option.append(desc, style=dim)
             choices = self.CHOICES.get(row_id, ())
@@ -3025,7 +3035,7 @@ class BitChordApp(App):
     TITLE = "BitChord CLI"
     SUB_TITLE = "alpha"
     CSS = """
-    Screen { background: $background; color: $foreground; }
+    Screen { background: $background; color: $foreground; border: round $accent; }
     #main { layout: horizontal; height: 100%; }
     LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen, CommandPaletteScreen { align: center middle; }
     #sidebar { width: 20; height: 100%; background: $panel; padding: 1 1; border-right: round $accent; }
@@ -3047,7 +3057,7 @@ class BitChordApp(App):
     .pick-card { width: 1fr; min-width: 12; height: 10; margin: 0 1 0 0; padding: 0 1; border: round $surface; background: $panel; }
     .pick-card-title { height: 1; color: $foreground; text-style: bold; }
     .pick-card-artist { height: 1; color: $secondary; }
-    .pick-card-art { height: 5; }
+    .pick-card-art { height: 6; }
     #recent { height: auto; max-height: 10; background: $panel; }
     #recent > .datatable--header { background: $panel; color: $secondary; text-style: bold; }
     #recent > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
@@ -3058,15 +3068,16 @@ class BitChordApp(App):
     #results > .datatable--header { background: $panel; color: $foreground; text-style: bold; }
     #results > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
     #results > .datatable--hover { background: $surface; }
-    #player { height: 12; margin: 0 1; border: round $accent; background: $panel; padding: 0 1; }
-    #cover-box { width: 20; height: 100%; padding: 0 1; }
-    #cover { height: 8; overflow: hidden hidden; }
+    #player { height: 9; margin: 0 1; border: round $accent; background: $panel; padding: 0 1; }
+    #cover-box { width: 10; height: 100%; padding: 0 1; }
+    #cover { height: 4; overflow: hidden hidden; }
     .cover-blocks { width: 100%; height: 100%; }
     #lyrics { height: 1; color: $primary; overflow: hidden hidden; }
     #player-main { width: 1fr; height: 100%; padding: 0 1; }
     #player-main > Static { width: 100%; }
+    #player-side { width: 18; height: 100%; content-align: center middle; }
     #now { height: 2; color: $foreground; overflow: hidden hidden; }
-    #viz { height: 1; color: $primary; overflow: hidden hidden; }
+    #viz { width: 100%; height: 100%; color: $primary; content-align: center middle; overflow: hidden hidden; }
     #progress-row { height: 1; width: 100%; }
     #elapsed, #total { width: 6; color: $secondary; }
     #elapsed { text-align: right; padding: 0 1 0 0; }
@@ -3122,7 +3133,7 @@ class BitChordApp(App):
     #lyrics-screen-title { width: 1fr; color: $primary; text-style: bold; }
     #lyrics-header-source { width: auto; color: $secondary; text-align: right; }
     #lyrics-top { height: 7; padding: 0 1; }
-    #lyrics-cover { width: 14; height: 6; margin: 0 1 0 0; }
+    #lyrics-cover { width: 12; height: 6; margin: 0 1 0 0; }
     #lyrics-head { width: 1fr; height: 100%; }
     #lyrics-title { height: 1; color: $foreground; text-style: bold; }
     #lyrics-artist { height: 1; color: $secondary; }
@@ -3269,7 +3280,7 @@ class BitChordApp(App):
                 with Horizontal(id="topbar"):
                     yield Input(placeholder="/  Search songs, artists, albums…", id="search")
                     yield Static("REPLAY'26", id="replay-chip")
-                    yield Static("@local", id="account-handle")
+                    yield Static("@Anujbr00", id="account-handle")
                 # Retained hidden labels for command-palette/status integrations.
                 yield Static("♫ BitChord", id="brand")
                 yield Static("", id="tagline")
@@ -3289,13 +3300,14 @@ class BitChordApp(App):
                         yield CoverImage("", id="cover", markup=False)
                     with Vertical(id="player-main"):
                         yield Static("Nothing playing", id="now")
-                        yield Static("", id="viz")
                         with Horizontal(id="progress-row"):
                             yield Static("0:00", id="elapsed")
                             yield Static("", id="progress-text")
                             yield Static("0:00", id="total")
                         yield Static("", id="lyrics")
                         yield Static("", id="controls")
+                    with Vertical(id="player-side"):
+                        yield Static("", id="viz")
                 yield Static("", id="toast")
                 yield Static(HINTS, id="hints")
 
@@ -3445,8 +3457,9 @@ class BitChordApp(App):
         except Exception:
             pass
         try:
-            # Narrow terminals: drop the cover box so the text grid fits.
+            # Narrow terminals: drop cover art and the side visualizer so text fits.
             self.query_one("#cover-box").display = width >= 70 if width else True
+            self.query_one("#player-side").display = width >= 70 if width else True
         except Exception:
             pass
         for table_id in ("#results", "#recent"):
@@ -3455,7 +3468,7 @@ class BitChordApp(App):
             except Exception:
                 continue
             title_w, artist_w, time_w = _home_table_widths(width or 100)
-            fixed = {"ART": 5, "TITLE": title_w, "ARTIST": artist_w, "TIME": time_w}
+            fixed = {"": 5, "ART": 5, "TITLE": title_w, "ARTIST": artist_w, "TIME": time_w}
             for column in table.columns.values():
                 label = str(column.label.plain) if hasattr(column.label, "plain") else str(column.label)
                 try:
@@ -3483,7 +3496,7 @@ class BitChordApp(App):
         # Card width in cells: the row is the terminal minus the sidebar,
         # margins and the per-card border/padding.
         card_w = max(10, (term_w - 8) // max(1, count))
-        art_cols = max(6, min(16, card_w - 4))
+        art_cols = max(6, min(12, card_w - 4))
         self._pick_card_widgets: dict[str, object] = {}
         self._pick_card_size: dict[str, tuple[int, int]] = {}
         seen_vids: set[str] = set()
@@ -3502,12 +3515,12 @@ class BitChordApp(App):
             except Exception:
                 cached = b""
             try:
-                art_widget.set_cover(cached or b"", seed=seed, cols=art_cols, rows=5)
+                art_widget.set_cover(cached or b"", seed=seed, cols=art_cols, rows=6)
             except Exception:
                 pass
             try:
                 self._pick_card_widgets[vid] = art_widget
-                self._pick_card_size[vid] = (art_cols, 5)
+                self._pick_card_size[vid] = (art_cols, 6)
             except Exception:
                 pass
             card = Vertical(
@@ -3523,7 +3536,7 @@ class BitChordApp(App):
             if getattr(track, "thumbnail", "") and not cached:
                 self.run_worker(lambda track=track: self._fetch_card_art(track), thread=True, exclusive=False)
             art_mod.debug_log(
-                f"home card vid={vid} cols={art_cols} rows=5 cached={len(cached)}"
+                f"home card vid={vid} cols={art_cols} rows=6 cached={len(cached)}"
                 f" thumb={bool(getattr(track, 'thumbnail', ''))}"
             )
 
@@ -3531,7 +3544,7 @@ class BitChordApp(App):
         seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
         data = _cover_bytes_for(track, seed)
         vid = str(getattr(track, "video_id", "") or track.cache_key)
-        cols, rows = (getattr(self, "_pick_card_size", {}) or {}).get(vid, (16, 5))
+        cols, rows = (getattr(self, "_pick_card_size", {}) or {}).get(vid, (12, 6))
         def _put() -> None:
             widgets = getattr(self, "_pick_card_widgets", {}) or {}
             w = widgets.get(vid)
@@ -3548,7 +3561,7 @@ class BitChordApp(App):
     def fill_home(self) -> None:
         recent = self.query_one("#recent", DataTable)
         if not recent.columns:
-            recent.add_columns("ART", "TITLE", "ARTIST", "TIME")
+            recent.add_columns("", "TITLE", "ARTIST", "TIME")
         recent.clear()
         self.home_tracks = []
         try:
@@ -3577,7 +3590,7 @@ class BitChordApp(App):
             except Exception:
                 cover = b""
             seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
-            thumb = (art_mod.render_url_bytes(cover, 5, 1, seed) if cover else art_mod.placeholder(seed, 5, 1)).rstrip()
+            thumb = (art_mod.render_url_bytes(cover, 4, 2, seed) if cover else art_mod.placeholder(seed, 4, 2)).rstrip()
             recent.add_row(
                 thumb,
                 _ellipsize_display(_t, title_w),
@@ -4025,17 +4038,30 @@ class BitChordApp(App):
         except player_mod.PlayerError as error:
             self.set_note(f"player error: {error}")
             return
-        # A finished song moves the queue on, once mpv has had time to start it.
+        # `idle-active` can also mean load failure. Advance only after playback
+        # had real position progress, and let unresolved loads surface an error.
+        idle_age = time.monotonic() - float(getattr(engine, "loaded_at", 0.0) or 0.0)
+        playback_started = bool(getattr(engine, "playback_started", False))
         if (
             snap.current is not None
             and snap.idle
+            and playback_started
             and not engine.finished
-            and time.monotonic() - engine.loaded_at > 1.5
+            and idle_age > 1.5
         ):
             if engine.next_track() is not None:
                 snap = engine.snapshot()
             else:
                 self.set_note("queue finished")
+        elif (
+            snap.current is not None
+            and snap.idle
+            and not playback_started
+            and idle_age > 10.0
+            and not bool(getattr(engine, "load_error_noted", False))
+        ):
+            engine.load_error_noted = True
+            self.set_note("Unable to start this track · check the network or mpv")
         # Swap to the addon stream here, on the main thread, when the answer is ready.
         if getattr(engine, "pending", None) is not None and getattr(engine, "upgrade_mode", "on") == "on":
             engine.apply_pending_upgrade()
@@ -4171,7 +4197,7 @@ class BitChordApp(App):
             self.cover_art_bytes = b""
             self.cover_track_key = None
             if cover_box is not None and self._art_mode() != "none" and self._cover_art_on():
-                self._show_cover_seed(track, cols=16, rows=8)
+                self._show_cover_seed(track, cols=8, rows=4)
             self.run_worker(self._fetch_media, thread=True, exclusive=True, group="media")
             self._refresh_markers_now()
         if lyrics_box is not None:
@@ -4229,7 +4255,7 @@ class BitChordApp(App):
             return
         if self._art_mode() == "none" or not self._cover_art_on():
             try:
-                box.set_cover(b"", seed=self.cover_seed or "bitchord", cols=16, rows=8)
+                box.set_cover(b"", seed=self.cover_seed or "bitchord", cols=8, rows=4)
             except Exception:
                 pass
             return
@@ -4320,7 +4346,7 @@ class BitChordApp(App):
         if self.engine is None or self.engine.current is None or self.engine.current.cache_key != key:
             return
         track = self.engine.current
-        self._show_cover_bytes(data or b"", track, cols=16, rows=8)
+        self._show_cover_bytes(data or b"", track, cols=8, rows=4)
         self.cover_track_key = key
         # Text mirror for accent tests and the ascii cache.
         try:

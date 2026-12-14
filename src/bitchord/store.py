@@ -40,12 +40,10 @@ DEFAULTS = {
     # Unsupported controls remain descriptive and are not consumed by the audio engine.
     "output_precision": "16-bit PCM",
     "prefer_usb_dac": "off",
-    "convert_dac": "off",
     "skip_silence": "off",
     "fade_before_pause": "on",
     "spatial_audio": "off",
-    "wifi_quality": "Lossless",
-    "mobile_quality": "High",
+    "streaming_quality": "Lossless",
     "download_quality": "Lossless",
     "wifi_only": "on",
     "export_compatible": "on",
