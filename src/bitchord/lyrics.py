@@ -418,3 +418,184 @@ def display_width(text: str) -> int:
     except Exception:
         return len(clean_text(text))
 
+
+# -- typewriter style -------------------------------------------------------
+# The current line is typed character by character from the playback
+# position. No timer is used: a seek or a pause shows the correct state
+# on the next frame. Text is split into grapheme clusters, never code
+# points, so Devanagari conjuncts and Matras, and Hangul, reveal whole.
+
+_GRAPHEME_RE = None
+# Viramas (the "halant" that joins two consonants). UAX #29 keeps the
+# virama with the first consonant but starts a new cluster at the next
+# one, so a conjunct like क्ष would type in two pieces. Merge those here.
+_VIRAMAS = "\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d4d\u0dca"
+
+
+def _join_viramas(clusters: list[str]) -> list[str]:
+    out: list[str] = []
+    for cluster in clusters:
+        if out and cluster and out[-1].endswith(tuple(_VIRAMAS)):
+            out[-1] += cluster
+        else:
+            out.append(cluster)
+    return out
+
+
+def graphemes(text: str) -> list[str]:
+    """Split text into user-perceived characters (grapheme clusters)."""
+    global _GRAPHEME_RE
+    text = clean_text(text or "")
+    if not text:
+        return []
+    if _GRAPHEME_RE is None:
+        try:
+            import regex as _regex  # type: ignore
+            _GRAPHEME_RE = _regex.compile(r"\X")
+        except Exception:
+            _GRAPHEME_RE = False
+    if _GRAPHEME_RE:
+        return _join_viramas(_GRAPHEME_RE.findall(text))
+    # Fallback without the regex package: keep all marks (Mn, Mc, Me) with
+    # their base so Devanagari Matras and similar vowel signs reveal whole,
+    # plus ZWJ/VS/emoji modifiers and Hangul jamo sequences.
+    import unicodedata as _uni
+
+    def _extend(ch: str) -> bool:
+        return (
+            _uni.combining(ch) != 0
+            or _uni.category(ch) in ("Mn", "Mc", "Me")
+            or ch in ("\ufe0e", "\ufe0f", "\u200d")
+            or 0x1F3FB <= ord(ch) <= 0x1F3FF
+        )
+
+    def _hangul(prev: str, ch: str) -> bool:
+        p, c = ord(prev), ord(ch)
+        if 0x1100 <= p <= 0x115F and 0x1160 <= c <= 0x11A7:
+            return True  # L + V
+        if 0x1100 <= p <= 0x11A7 and 0x11A8 <= c <= 0x11FF:
+            return True  # V + T
+        if 0xAC00 <= p <= 0xD7A3 and 0x11A8 <= c <= 0x11FF:
+            return True  # LV syllable + T
+        return False
+
+    out: list[str] = []
+    for ch in text:
+        if out and (_extend(ch) or out[-1].endswith("\u200d") or _hangul(out[-1][-1], ch)):
+            out[-1] += ch
+        else:
+            out.append(ch)
+    return _join_viramas(out)
+
+
+def total_graphemes(text: str) -> int:
+    return len(graphemes(text))
+
+
+def ease(x: float) -> float:
+    """Smoothstep from 0 to 1; zero velocity at both ends."""
+    x = max(0.0, min(1.0, float(x or 0.0)))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def speed_factor(speed: str = "auto") -> float:
+    return {"fast": 0.6, "faster": 0.6, "slow": 1.6, "slower": 1.6}.get(str(speed or "auto").lower(), 1.0)
+
+
+def typing_duration(line: dict, speed: str = "auto") -> float:
+    """Line typing time: 80% of the line, at most 4s and at least 0.3s."""
+    try:
+        start = float(line.get("start", 0) or 0)
+        end = float(line.get("end", 0) or 0)
+    except Exception:
+        start, end = 0.0, 0.0
+    span = max(0.0, end - start)
+    if span <= 0:
+        span = 3.0
+    return max(0.3, min(span * 0.8, 4.0)) * speed_factor(speed)
+
+
+def _word_windows(line: dict) -> list[tuple[float, float]]:
+    """Word time windows from enhanced LRC tags, or [] when absent."""
+    words = line.get("words") or []
+    if not words:
+        return []
+    starts = []
+    for item in words:
+        try:
+            starts.append(float(item[0]))
+        except Exception:
+            return []
+    end = float(line.get("end", 0) or 0) or (starts[-1] + 1.0)
+    windows = []
+    for i, begin in enumerate(starts):
+        stop = starts[i + 1] if i + 1 < len(starts) else max(begin + 0.2, end)
+        windows.append((begin, max(begin + 0.2, stop)))
+    return windows
+
+
+def reveal_count(line: dict, position: float, speed: str = "auto") -> tuple[int, int]:
+    """(revealed graphemes, total graphemes) for this line at ``position``.
+
+    With enhanced LRC word times each word is typed across its own
+    window; otherwise the whole line is typed across one duration.
+    """
+    text = str(line.get("text", "") or "")
+    clusters = graphemes(text)
+    total = len(clusters)
+    if total == 0:
+        return 0, 0
+    start = float(line.get("start", 0) or 0)
+    try:
+        pos = float(position or 0)
+    except Exception:
+        pos = 0.0
+    windows = _word_windows(line)
+    if windows:
+        words = [str(w) for _t, w in (line.get("words") or [])]
+        revealed = 0
+        counted = 0
+        for idx, (begin, stop) in enumerate(windows):
+            word_clusters = len(graphemes(words[idx])) if idx < len(words) else 0
+            # Spaces between typed words are revealed with the word that follows.
+            gap = 1 if idx else 0
+            if pos >= stop:
+                revealed = counted + gap + word_clusters
+                counted += gap + word_clusters
+            elif pos > begin:
+                ratio = ease((pos - begin) / max(0.2, stop - begin))
+                revealed = counted + gap + int(round(ratio * word_clusters))
+                counted += gap + word_clusters
+                break
+            else:
+                break
+        return max(0, min(total, revealed)), total
+    duration = typing_duration(line, speed)
+    if pos <= start:
+        return 0, total
+    ratio = ease((pos - start) / duration)
+    return max(0, min(total, int(round(ratio * total)))), total
+
+
+def typewriter_state(line: dict, position: float, speed: str = "auto") -> dict:
+    """One line's state: shown text, typing flag, complete flag."""
+    revealed, total = reveal_count(line, position, speed)
+    clusters = graphemes(str(line.get("text", "") or ""))
+    shown = "".join(clusters[:revealed])
+    try:
+        pos = float(position or 0)
+    except Exception:
+        pos = 0.0
+    start = float(line.get("start", 0) or 0)
+    finish = start + typing_duration(line, speed) if total else start
+    if _word_windows(line):
+        finish = _word_windows(line)[-1][1]
+    typing = pos >= start and total > 0 and pos < finish
+    return {
+        "text": shown,
+        "typing": bool(typing),
+        "complete": bool(total > 0 and pos >= finish),
+        "revealed": revealed,
+        "total": total,
+    }
+

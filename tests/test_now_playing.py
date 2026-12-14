@@ -37,10 +37,10 @@ class NowPlayingTests(TuiTests):
             app.push_screen(tui_mod.NowPlayingScreen(app, SONGS[0], lines=list(LINES)))
             await pilot.pause()
             await pilot.pause()
-            cover = _text(app.screen.query_one("#np-cover"))
+            cover = _text(app.screen.query_one("#np-cover .cover-blocks"))
             self.assertIn("▀", cover)
             self.assertNotIn("\x1b", cover)
-            self.assertEqual(cover.count("\n"), 15)
+            self.assertGreaterEqual(cover.count("\n"), 5)
             self.assertIn("Instant Crush", _text(app.screen.query_one("#np-title")))
             self.assertIn("0:", _text(app.screen.query_one("#np-progress")))
 

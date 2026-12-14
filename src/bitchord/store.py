@@ -32,6 +32,9 @@ DEFAULTS = {
     "normalization": "off",
     "lyrics_provider": "auto",
     "word_by_word": "on",
+    "lyrics_style": "typewriter",
+    "lyrics_speed": "auto",
+    "show_upcoming": "on",
     "lyrics_offset": 0,
     "keybinds": {},
 }

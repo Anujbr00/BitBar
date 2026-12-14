@@ -61,7 +61,10 @@ class SettingsStep6Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cover_art", ids)
         self.assertIn("art_mode", ids)
         self.assertIn("lyrics_provider", ids)
-        self.assertIn("word_by_word", ids)
+        self.assertIn("lyrics_style", ids)
+        self.assertIn("lyrics_speed", ids)
+        self.assertIn("show_upcoming", ids)
+        self.assertNotIn("word_by_word", ids)
         for row_id, label, desc, kind in rows:
             self.assertTrue(desc, row_id)
 

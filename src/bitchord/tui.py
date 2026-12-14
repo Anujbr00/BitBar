@@ -146,13 +146,24 @@ def _probe_terminal_images() -> tuple[str, tuple[int, int]]:
     try:
         from textual_image._terminal import probe_terminal
         caps = probe_terminal()
-        cell = (int(caps.cell_size.width) or 10, int(caps.cell_size.height) or 20)
+        # A terminal that does not answer the cell-size query gets the
+        # default 10x20 px cell. The image is then scaled to that guess.
+        try:
+            cell = (int(caps.cell_size.width) or 10, int(caps.cell_size.height) or 20)
+        except Exception:
+            cell = (10, 20)
         if caps.tgp:
             protocol = "kitty"
         elif caps.sixel and not art_mod.in_tmux():
             protocol = "sixel"
     except Exception as exc:
         art_mod.debug_log(f"image probe failed: {exc!r}; falling back to blocks")
+    if protocol == "blocks":
+        # The probe can fail while the terminal does support images. Trust
+        # the environment detection before giving up.
+        env_mode = art_mod.choose_art_mode("auto")
+        if env_mode in ("kitty", "sixel"):
+            protocol = env_mode
     _PROBED_PROTOCOL = protocol
     _PROBED_CELL = cell
     art_mod.debug_log(
@@ -163,7 +174,15 @@ def _probe_terminal_images() -> tuple[str, tuple[int, int]]:
 
 
 def effective_art_mode() -> str:
-    """The renderer for this run: setting first, then the probe result."""
+    """The renderer for this run: env override, setting, then the probe.
+
+    ``BITCHORD_ART=kitty|sixel|blocks|none`` wins over Settings > Appearance
+    > Art mode. The env override is for one run and is never saved.
+    """
+    env_art = str(os.environ.get("BITCHORD_ART", "")).strip().lower()
+    if env_art in ("kitty", "sixel", "blocks", "none"):
+        art_mod.debug_log(f"art mode from BITCHORD_ART={env_art}")
+        return env_art
     try:
         raw = str(store.load_config().get("art_mode", "auto")).lower()
     except Exception:
@@ -222,16 +241,20 @@ def _cover_bytes_for(track, seed: str = "") -> bytes:
     return b""
 
 
-class CoverImage(Static):
+class CoverImage(Vertical):
     """One cover picture. Real protocol image when the terminal allows it.
 
     Kitty graphics and sixel go through textual-image widgets, which own
     the terminal driver and clean up their images on unmount, resize and
     scroll. Half-blocks are plain styled text and need no cleanup. The
     widget never writes escape codes as text.
+
+    This is a Vertical container, not a Static: a kitty/sixel image is a
+    real child widget, and mounting a child into a Static leaves the slot
+    empty. The half-block drawing lives in an inner Static.
     """
 
-    def __init__(self, *args, seed: str = "", data: bytes = b"", **kwargs) -> None:
+    def __init__(self, *args, seed: str = "", data: bytes = b"", markup: bool = False, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._seed = str(seed or "")
         self._data = bytes(data or b"")
@@ -239,6 +262,21 @@ class CoverImage(Static):
         self._image_widget = None
         self._cols = 16
         self._rows = 4
+        self._blocks = Static("", classes="cover-blocks", markup=False)
+
+    def compose(self) -> ComposeResult:
+        yield self._blocks
+
+    def update(self, content="") -> None:
+        """Back-compatible: text goes into the inner half-block Static."""
+        self._set_text(content)
+
+    def _set_text(self, content) -> None:
+        try:
+            self._blocks.update(content)
+        except Exception:
+            # Not mounted yet: keep the text for on_mount.
+            self._pending_text = content
 
     # -- public API used by the app ---------------------------------------
     def set_cover(self, data: bytes, seed: str = "", cols: int = 16, rows: int = 4) -> None:
@@ -260,6 +298,9 @@ class CoverImage(Static):
 
     def on_mount(self) -> None:
         # Data may have been set before the widget was mounted.
+        if getattr(self, "_pending_text", None) is not None and not (self._data or self._seed):
+            self._set_text(self._pending_text)
+            self._pending_text = None
         if self._data or self._seed:
             self._render_cover()
 
@@ -277,30 +318,45 @@ class CoverImage(Static):
         mode = self._mode
         if mode == "none":
             self._dispose_image_widget()
-            try:
-                super().update("")
-            except Exception:
-                pass
+            self._set_text("")
             return
         if mode in ("kitty", "sixel") and self._data and art_mod.decode_ok(self._data):
             if self._mount_image_widget():
-                try:
-                    super().update("")
-                except Exception:
-                    pass
+                self._set_text("")
+                art_mod.debug_log(
+                    f"cover widget mode={self._mode} cols={self._cols} rows={self._rows}"
+                    f" data={len(self._data)} status=protocol-image"
+                )
                 return
+            # The protocol image could not be mounted: half-blocks are the
+            # safe fallback, so the slot is never empty.
+            art_mod.debug_log(f"cover widget mode={self._mode} status=protocol-failed -> blocks")
         self._dispose_image_widget()
         self._show_blocks()
 
     def _show_blocks(self) -> None:
+        """Half-block art. An empty slot is never allowed.
+
+        If the picture path draws nothing (bad bytes, no Pillow, zero-size
+        widget) the smooth gradient for the title hash is used instead.
+        """
+        status = "gradient"
+        text = None
         if self._data and art_mod.decode_ok(self._data):
             text = art_mod.render_url_bytes(self._data, self._cols, self._rows, self._seed)
-        else:
+            status = "image"
+        if text is None or not text.plain.strip(" \n\u2580"):
             text = art_mod.placeholder(self._seed, self._cols, self._rows)
+            status = "gradient-fallback" if status == "image" else "gradient"
         try:
-            super().update(text)
-        except Exception:
-            pass
+            self._set_text(text)
+        except Exception as exc:
+            art_mod.debug_log(f"cover blocks update failed: {exc!r}")
+        art_mod.debug_log(
+            f"cover widget mode={self._mode} cols={self._cols} rows={self._rows}"
+            f" data={len(self._data)} status={status}"
+            f" plain_len={len(getattr(text, 'plain', ''))}"
+        )
 
     def _mount_image_widget(self) -> bool:
         try:
@@ -332,6 +388,10 @@ class CoverImage(Static):
         self._image_widget = widget
         try:
             self.mount(widget)
+            try:
+                self._blocks.display = False
+            except Exception:
+                pass
             return True
         except Exception:
             self._image_widget = None
@@ -344,6 +404,10 @@ class CoverImage(Static):
             return
         try:
             widget.remove()
+        except Exception:
+            pass
+        try:
+            self._blocks.display = True
         except Exception:
             pass
 
@@ -395,6 +459,226 @@ def _visualizer_text(width: int, when: float, playing: bool, volume: int = 100) 
         lvl = int(max(0, min(4, round(v * amp * vol * 4))))
         out.append(blocks[lvl])
     return "".join(out)
+
+
+# -- lyrics pane (typewriter style) ----------------------------------------
+
+def _truncate_display(text: str, cols: int) -> str:
+    """Cut to a display width without splitting a grapheme cluster."""
+    cols = max(0, int(cols))
+    out: list[str] = []
+    used = 0
+    for cluster in lyrics_mod.graphemes(text):
+        width = lyrics_mod.display_width(cluster)
+        if used + width > cols:
+            break
+        out.append(cluster)
+        used += width
+    return "".join(out)
+
+
+def _wrap_display(text: str, cols: int) -> list[str]:
+    """Wrap a lyric line by display width, grapheme-safe, before typing."""
+    cols = max(1, int(cols))
+    text = clean_text(text or "")
+    if not text:
+        return [""]
+    if lyrics_mod.display_width(text) <= cols:
+        return [text]
+    out: list[str] = []
+    line = ""
+    for word in text.split():
+        candidate = word if not line else f"{line} {word}"
+        if lyrics_mod.display_width(candidate) <= cols:
+            line = candidate
+            continue
+        if line:
+            out.append(line)
+            line = ""
+        while lyrics_mod.display_width(word) > cols:
+            chunk = _truncate_display(word, cols)
+            out.append(chunk)
+            word = word[len(chunk):]
+        line = word
+    if line:
+        out.append(line)
+    return out or [""]
+
+
+def _pad_display(text: str, cols: int) -> str:
+    """Pad to the full width so the pane never reflows or wraps."""
+    text = _truncate_display(text, cols)
+    return text + " " * max(0, int(cols) - lyrics_mod.display_width(text))
+
+
+def _lerp_colour(a: str, b: str, t: float) -> str:
+    try:
+        ar, ag, ab = int(a[1:3], 16), int(a[3:5], 16), int(a[5:7], 16)
+        br, bg, bb = int(b[1:3], 16), int(b[3:5], 16), int(b[5:7], 16)
+    except Exception:
+        return b
+    t = max(0.0, min(1.0, float(t)))
+    return "#%02x%02x%02x" % (
+        int(ar + (br - ar) * t), int(ag + (bg - ag) * t), int(ab + (bb - ab) * t)
+    )
+
+
+def _shown_from_chunks(chunks: list[str], revealed: int) -> list[str]:
+    """Distribute a revealed grapheme count across wrapped chunks."""
+    out: list[str] = []
+    left = max(0, int(revealed))
+    for chunk in chunks:
+        clusters = lyrics_mod.graphemes(chunk)
+        take = min(left, len(clusters))
+        out.append("".join(clusters[:take]))
+        left -= take
+    return out
+
+
+def _lyrics_style() -> tuple[str, str, bool]:
+    cfg = store.load_config()
+    style = str(cfg.get("lyrics_style", "typewriter") or "typewriter").lower()
+    if style not in ("typewriter", "fade-in", "static"):
+        style = "typewriter"
+    speed = str(cfg.get("lyrics_speed", "auto") or "auto").lower()
+    show_upcoming = str(cfg.get("show_upcoming", "on")).lower() not in ("off", "false", "0", "no")
+    return style, speed, show_upcoming
+
+
+def _lyrics_pane_text(
+    lines: list[dict],
+    position: float,
+    rows: int,
+    cols: int,
+    accent: str = "#cba6f7",
+    style: str = "typewriter",
+    speed: str = "auto",
+    show_upcoming: bool = True,
+    playing: bool = True,
+    now: float | None = None,
+) -> Text:
+    """Render the lyrics pane with fixed rows: no overlap, no reflow.
+
+    Past lines are full and dim, the current line is bright and bold with
+    a \u25b8 marker, upcoming lines are dim or hidden per the setting. The
+    typewriter style reveals graphemes from the playback position, with a
+    blinking \u258c cursor while typing.
+    """
+    out = Text()
+    rows = max(1, int(rows))
+    cols = max(8, int(cols))
+    if not lines:
+        return out
+    now = time.monotonic() if now is None else float(now)
+    current = lyrics_mod.current_lyric_index(lines, position)
+    current = 0 if current is None else int(current)
+    text_cols = max(4, cols - 2)
+    expanded: list[tuple[int, int, str]] = []
+    first_row: dict[int, int] = {}
+    for i, item in enumerate(lines):
+        chunks = _wrap_display(str(item.get("text", "") or ""), text_cols)
+        first_row[i] = len(expanded)
+        for j, chunk in enumerate(chunks):
+            expanded.append((i, j, chunk))
+    # The current line stays centred; a new line scrolls the pane one row.
+    centre = first_row.get(current, 0) - max(0, (rows - 1) // 2)
+    top = max(0, min(centre, max(0, len(expanded) - rows)))
+    blink_on = (now * 2.0) % 2.0 < 1.0
+    for row in range(rows):
+        idx = top + row
+        if idx >= len(expanded):
+            out.append(_pad_display("", cols))
+            if row != rows - 1:
+                out.append("\n")
+            continue
+        line_index, chunk_index, chunk = expanded[idx]
+        item = lines[line_index]
+        line_start = float(item.get("start", 0) or 0)
+        text = str(item.get("text", "") or "")
+        if line_index < current:
+            shown = _pad_display("  " + chunk, cols)
+            out.append(shown, style="#6c7086")
+        elif line_index > current:
+            if show_upcoming:
+                out.append(_pad_display("  " + chunk, cols), style="#45475a")
+            else:
+                out.append(_pad_display("", cols))
+        else:
+            if not text.strip():
+                # Instrumental gap: a dim note that fades in, no typing.
+                elapsed = max(0.0, float(position or 0) - line_start)
+                shade = _lerp_colour("#45475a", "#6c7086", min(1.0, elapsed / 3.0))
+                out.append(_pad_display("  \u266a", cols), style=shade)
+            else:
+                prefix = "\u25b8 " if chunk_index == 0 else "  "
+                state = lyrics_mod.typewriter_state(item, position, speed)
+                chunks = _wrap_display(text, text_cols)
+                revealed_chunks = _shown_from_chunks(chunks, state["revealed"])
+                shown = revealed_chunks[chunk_index] if chunk_index < len(revealed_chunks) else ""
+                is_last_chunk = chunk_index >= len(chunks) - 1
+                if style == "static":
+                    shown = chunk
+                    cursor = ""
+                elif style == "fade-in":
+                    duration = max(0.3, lyrics_mod.typing_duration(item, speed))
+                    ratio = max(0.0, min(1.0, (float(position or 0) - line_start) / duration))
+                    shown = chunk
+                    cursor = ""
+                    colour = _lerp_colour("#45475a", accent, ratio)
+                    body = prefix + shown
+                    out.append(_pad_display(body, cols), style=f"bold {colour}")
+                    if row != rows - 1:
+                        out.append("\n")
+                    continue
+                else:
+                    cursor = ""
+                    if state["typing"] and is_last_chunk:
+                        cursor = "\u258c" if blink_on else " "
+                    elif state["complete"] and is_last_chunk and playing:
+                        # Soft 2 Hz blink on the finished line.
+                        cursor = ""
+                body = prefix + shown + cursor
+                if state["complete"] and is_last_chunk and playing and not blink_on:
+                    colour = _lerp_colour(accent, "#6c7086", 0.65)
+                else:
+                    colour = accent
+                out.append(_pad_display(body, cols), style=f"bold {colour}")
+        if row != rows - 1:
+            out.append("\n")
+    return out
+
+
+def _player_lyric_text(
+    line: dict | None,
+    position: float,
+    accent: str = "#cba6f7",
+    style: str = "typewriter",
+    speed: str = "auto",
+    playing: bool = True,
+    now: float | None = None,
+) -> Text:
+    """One lyric line for the player bar, in the selected style."""
+    out = Text()
+    if not line:
+        return out
+    now = time.monotonic() if now is None else float(now)
+    text = str(line.get("text", "") or "")
+    if not text.strip():
+        return out.append("\u266a", style="#45475a") or out
+    if style == "static":
+        out.append(text, style=f"bold {accent}")
+        return out
+    state = lyrics_mod.typewriter_state(line, position, speed)
+    shown = text if style == "fade-in" else state["text"]
+    if style == "fade-in":
+        start = float(line.get("start", 0) or 0)
+        duration = max(0.3, lyrics_mod.typing_duration(line, speed))
+        ratio = max(0.0, min(1.0, (float(position or 0) - start) / duration))
+        accent = _lerp_colour("#45475a", accent, ratio)
+    out.append(shown, style=f"bold {accent}")
+    if state["typing"] and (now * 2.0) % 2.0 < 1.0:
+        out.append("\u258c", style=accent)
+    return out
 
 
 def _gradient_card_pixels(track) -> Text:
@@ -948,6 +1232,7 @@ class CommandPaletteScreen(ModalScreen):
             ("Shuffle queue", "S", "palette_shuffle"),
             ("Repeat", "r", "repeat"),
             ("Toggle autoplay", "", "toggle_autoplay"),
+            ("Cycle lyrics style", "", "cycle_lyrics_style"),
             ("Volume up", "+", "volume_up"),
             ("Volume down", "-", "volume_down"),
             ("Settings", "", "show_settings"),
@@ -1051,61 +1336,139 @@ class NowPlayingScreen(ModalScreen):
         self.plain_body = plain_body or ""
         self._timer = None
 
+    # Fixed rows: title, artist, progress with knob, transport, small
+    # visualiser, hint. The cover sits exactly in its left box; the lyrics
+    # pane keeps the same height, so nothing overlaps.
     def compose(self) -> ComposeResult:
-        title = clean_text(self.track.label()) if self.track else "Lyrics"
         with Vertical(id="nowplaying-box"):
             with Horizontal(id="np-top"):
-                yield CoverImage("", id="np-cover", markup=False)
-                yield Static("", id="np-lyrics")
-            yield Static(f"  {title}", id="np-title")
-            yield Static("", id="np-artist")
+                with Vertical(id="np-left"):
+                    yield CoverImage("", id="np-cover", markup=False)
+                    yield Static("", id="np-title")
+                    yield Static("", id="np-artist")
+                with Vertical(id="np-right"):
+                    yield Static("", id="np-lyrics")
+                    yield Static("", id="np-source")
             yield Static("", id="np-progress")
-            yield Static("  |<  [ play ]  >|", id="np-transport")
+            yield Static("", id="np-transport")
             yield Static("", id="np-viz")
-            yield Static("  space play · ←/→ seek 5s · +/- vol · s shuffle · r repeat · esc back", id="np-hint")
+            yield Static("  space play · \u2190/\u2192 seek 5s · +/- vol · s shuffle · r repeat · esc back", id="np-hint")
 
     def on_mount(self) -> None:
+        self._now_rows = 9
+        self._cover_fetch_vid = ""
         if self.track is not None:
             seed = f"{clean_text(self.track.title)} {clean_text(self.track.artist)}"
             cached = store.cover_bytes(self.track.video_id) if self.track.video_id else b""
-            try:
-                self.query_one("#np-cover", CoverImage).set_cover(cached or b"", seed=seed, cols=30, rows=15)
-            except Exception:
-                try:
-                    self.query_one("#np-cover", CoverImage).update(
-                        art_mod.render_url_bytes(cached, 30, 15, seed) if cached else art_mod.placeholder(seed, 30, 15))
-                except Exception:
-                    pass
             self._cover_vid = str(getattr(self.track, "video_id", "") or "")
             self._cover_seed = seed
+            self._cover_data = cached or b""
             self._apply_tint(cached or b"")
-            if not cached:
-                # Real cover may still be loading in the app worker.
-                try:
-                    self.run_worker(self._fetch_np_cover, thread=True, exclusive=True)
-                except Exception:
-                    pass
+        self.call_after_refresh(self._layout_cover)
         self._refresh()
         self._timer = self.set_interval(0.1, self._refresh)
+
+    def on_resize(self, event) -> None:
+        try:
+            self.call_after_refresh(self._layout_cover)
+        except Exception:
+            pass
+        try:
+            self._refresh()
+        except Exception:
+            pass
+
+    def _layout_cover(self) -> None:
+        """Size the cover to its box exactly and fetch missing art once."""
+        try:
+            cover = self.query_one("#np-cover", CoverImage)
+            cols = max(8, int(cover.size.width or 30))
+            rows = max(3, int(cover.size.height or 15))
+        except Exception:
+            cols, rows = 30, 15
+        self._cover_cols, self._cover_rows = cols, rows
+        if self.track is not None:
+            try:
+                cover.set_cover(getattr(self, "_cover_data", b"") or b"",
+                                seed=getattr(self, "_cover_seed", ""), cols=cols, rows=rows)
+            except Exception:
+                pass
+        try:
+            pane = self.query_one("#np-lyrics", Static)
+            self._now_rows = max(1, int(pane.size.height or max(1, rows - 2)))
+        except Exception:
+            self._now_rows = max(1, rows - 2)
+        art_mod.debug_log(
+            f"now-playing cover cols={cols} rows={rows} lyrics_rows={self._now_rows}"
+            f" data={len(getattr(self, '_cover_data', b'') or b'')}"
+            f" mode={effective_art_mode()}"
+        )
+        if self.track is not None and not getattr(self, "_cover_data", b""):
+            self._start_cover_fetch()
+
+    def _start_cover_fetch(self) -> None:
+        """Fetch missing art once per track, not once per screen."""
+        vid = str(getattr(self.track, "video_id", "") or "")
+        if not vid or getattr(self, "_cover_fetch_vid", "") == vid:
+            return
+        self._cover_fetch_vid = vid
+        try:
+            self.run_worker(self._fetch_np_cover, thread=True, exclusive=True)
+        except Exception:
+            self._cover_fetch_vid = ""
+
+    def on_unmount(self) -> None:
+        # Clear the picture when the screen goes away so no ghost art is left.
+        try:
+            cover = self.query_one("#np-cover", CoverImage)
+            cover.set_cover(b"")
+        except Exception:
+            pass
+        self._timer = None
+
+    def _set_timer_interval(self, interval: float) -> None:
+        """Run the redraw at 30 fps only while a line is typing."""
+        timer = self._timer
+        if timer is None:
+            return
+        current = float(getattr(timer, "_interval", interval) or interval)
+        if abs(current - interval) < 0.005:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+        try:
+            self._timer = self.set_interval(interval, self._refresh)
+        except Exception:
+            self._timer = None
 
     def _fetch_np_cover(self) -> None:
         track = self.track
         if track is None:
             return
+        vid = str(getattr(track, "video_id", "") or "")
         seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
         data = _cover_bytes_for(track, seed)
         def _put() -> None:
+            if getattr(self, "_cover_fetch_vid", "") == vid:
+                self._cover_fetch_vid = ""
             if self.track is not track:
                 return
+            self._cover_data = data or b""
             try:
-                self.query_one("#np-cover", CoverImage).set_cover(data or b"", seed=seed, cols=30, rows=15)
+                self.query_one("#np-cover", CoverImage).set_cover(
+                    data or b"", seed=seed,
+                    cols=getattr(self, "_cover_cols", 30), rows=getattr(self, "_cover_rows", 15),
+                )
             except Exception:
                 pass
             self._apply_tint(data or b"")
         try:
             self.call_from_thread(_put)
         except Exception:
-            pass
+            if getattr(self, "_cover_fetch_vid", "") == vid:
+                self._cover_fetch_vid = ""
 
     def _apply_tint(self, data: bytes) -> None:
         """Tint the box from the cover's dominant colour (real bytes only)."""
@@ -1150,13 +1513,15 @@ class NowPlayingScreen(ModalScreen):
             try:
                 seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
                 cached = store.cover_bytes(track.video_id) if getattr(track, "video_id", "") else b""
-                self.query_one("#np-cover", CoverImage).set_cover(cached or b"", seed=seed, cols=30, rows=15)
+                self._cover_seed = seed
+                self._cover_data = cached or b""
+                self.query_one("#np-cover", CoverImage).set_cover(
+                    cached or b"", seed=seed,
+                    cols=getattr(self, "_cover_cols", 30), rows=getattr(self, "_cover_rows", 15),
+                )
                 self._apply_tint(cached or b"")
                 if not cached:
-                    try:
-                        self.run_worker(self._fetch_np_cover, thread=True, exclusive=True)
-                    except Exception:
-                        pass
+                    self._start_cover_fetch()
             except Exception:
                 pass
         position = float(snap.position) if snap is not None else 0.0
@@ -1171,62 +1536,52 @@ class NowPlayingScreen(ModalScreen):
         else:
             pos = position
         acc = getattr(self.app_ref, "dynamic_accent", "#cba6f7") or "#cba6f7"
+        playing = bool(snap is not None and not snap.paused)
+        style, speed, show_upcoming = _lyrics_style()
         try:
             lyrics_box = self.query_one("#np-lyrics", Static)
+            pane_rows = max(1, int(getattr(self, "_now_rows", 9) or 9))
+            pane_cols = max(8, int(lyrics_box.size.width or 40))
             if self.lyrics_lines:
-                current = lyrics_mod.current_lyric_index(self.lyrics_lines, pos)
-                cur = current if current is not None else 0
-                # Smooth scroll: the window follows the current line one
-                # row at a time (no 9-line block jumps) and the active
-                # line gets its own two-row block so it reads bigger.
-                shown = 9
-                prev_top = getattr(self, "_np_top", None)
-                if prev_top is None:
-                    top = max(0, cur - 3)
-                else:
-                    top = int(prev_top)
-                    if cur < top:
-                        top = cur
-                    elif cur >= top + shown:
-                        top = cur - shown + 1
-                top = max(0, min(top, max(0, len(self.lyrics_lines) - shown)))
-                self._np_top = top
-                start, end = top, min(len(self.lyrics_lines), top + shown)
-                lines_out: list[str] = []
-                if getattr(self, "lyrics_source", ""):
-                    lines_out.append(f"[dim]Lyrics \u00b7 {escape_markup(self.lyrics_source)}[/dim]")
-                for i in range(start, end):
-                    item = self.lyrics_lines[i]
-                    text = escape_markup(item.get("text", ""))
-                    if current is not None and i == current:
-                        words = item.get("words") or []
-                        if words:
-                            shown_line = " ".join(escape_markup(w) if float(t) <= pos else f"[dim]{escape_markup(w)}[/dim]" for t, w in words)
-                        else:
-                            shown_line = text
-                        lines_out.append(f"[b {acc}]▸ {shown_line}[/b {acc}]")
-                        lines_out.append(f"[b {acc}]▸ {shown_line}[/b {acc}]")
-                    elif current is not None and i < current:
-                        lines_out.append(f"[dim]{text}[/dim]")
-                    elif current is not None and i == current + 1:
-                        lines_out.append(f"[dim]{text}[/dim]")
-                    else:
-                        lines_out.append(f"[#45475a]{text}[/#45475a]")
-                above = (cur - start) if current is not None else 0
-                pad = max(0, 3 - above)
-                lyrics_box.update("\n" * pad + "\n".join(lines_out))
+                lyrics_box.update(_lyrics_pane_text(
+                    self.lyrics_lines, pos, pane_rows, pane_cols, acc,
+                    style=style, speed=speed, show_upcoming=show_upcoming,
+                    playing=playing, now=time.monotonic(),
+                ))
+                # While the line is typing, redraw about 30 fps.
+                typing_now = False
+                try:
+                    idx = lyrics_mod.current_lyric_index(self.lyrics_lines, pos)
+                    if idx is not None:
+                        typing_now = bool(lyrics_mod.typewriter_state(self.lyrics_lines[idx], pos, speed)["typing"])
+                except Exception:
+                    typing_now = False
+                wanted = (1 / 30) if (style == "typewriter" and typing_now and playing) else 0.1
+                self._set_timer_interval(wanted)
             elif self.plain_body:
-                src = escape_markup(self.lyrics_source) if getattr(self, "lyrics_source", "") else ""
-                head = f"[dim]Lyrics (unsynced) \u00b7 {src}[/dim]\n" if src else "[dim]Lyrics (unsynced)[/dim]\n"
-                lyrics_box.update(head + escape_markup(self.plain_body))
+                body = Text()
+                body.append(_pad_display("Lyrics (unsynced)", pane_cols), style="dim")
+                body.append("\n" + _pad_display("", pane_cols))
+                for row in self.plain_body.splitlines()[: max(0, pane_rows - 2)]:
+                    body.append("\n" + _pad_display("  " + row, pane_cols))
+                lyrics_box.update(body)
             else:
-                lyrics_box.update("[dim]no synced lyrics[/dim]")
+                lyrics_box.update(Text(_pad_display("no synced lyrics", pane_cols), style="dim"))
+            # Source label at the bottom right of the lyrics pane.
+            try:
+                source = Text()
+                if getattr(self, "lyrics_source", ""):
+                    label = f"Lyrics \u00b7 {self.lyrics_source}"
+                    source.append(label.rjust(max(1, pane_cols)), style="dim")
+                self.query_one("#np-source", Static).update(source)
+            except Exception:
+                pass
         except Exception:
             pass
         try:
             title_line = Text()
             if track is not None:
-                title_line.append(clean_text(track.label()), style="bold")
+                title_line.append(clean_text(track.title or "unknown"), style="bold")
                 codec = codec_label(getattr(snap, "codec_name", "") if snap else "", getattr(snap, "samplerate", None) if snap else None, getattr(snap, "quality", "") if snap else "")
                 if codec:
                     title_line.append(f"  [ {clean_text(codec)} ]", style="dim")
@@ -1242,7 +1597,7 @@ class NowPlayingScreen(ModalScreen):
                 self.query_one("#np-transport", Static).update(f"  |<  {play_label}  >|   space play/pause  n next  p prev")
             except Exception:
                 pass
-            width = max(12, int(self.size.width or 80) - 10)
+            width = max(12, int(self.size.width or 80) - 12)
             bar = _progress_text(position, total, width)
             pline = Text()
             pline.append(f"{format_duration(int(position))} ", style="dim")
@@ -1253,7 +1608,6 @@ class NowPlayingScreen(ModalScreen):
                 pline.append(bar, style=acc)
             pline.append(f"  {format_duration(int(total))}", style="dim")
             self.query_one("#np-progress", Static).update(pline)
-            playing = bool(snap is not None and not snap.paused)
             volume = int(snap.volume) if snap is not None else 100
             viz_w = max(12, min(40, width // 3))
             self.query_one("#np-viz", Static).update("  " + _visualizer_text(viz_w, time.time(), playing, volume))
@@ -1353,46 +1707,143 @@ class SleepScreen(ModalScreen):
         self.dismiss(None)
 
 
-class QueueScreen(ModalScreen):
-    """The play queue; Enter jumps to a song."""
+class QueueRow(Horizontal):
+    """One queue entry: cover thumbnail plus number, title, artist, time.
 
-    BINDINGS = [("escape", "close", "Close")]
+    The thumbnail uses the same CoverImage widget and the same fallbacks
+    as the rest of the app: real cover, half-blocks, or the gradient for
+    the title hash while the picture loads.
+    """
+
+    can_focus = True
+
+    def __init__(self, number: int, track: Track, current: bool, autoplay: bool) -> None:
+        super().__init__(classes="queue-row")
+        self.number = int(number)
+        self.track = track
+        self.current = bool(current)
+        self.autoplay = bool(autoplay)
+        self._seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
+        self._data = b""
+
+    def compose(self) -> ComposeResult:
+        yield CoverImage("", classes="queue-thumb", markup=False)
+        yield Static(("\u25b6" if self.current else " ") + str(self.number), classes="queue-num", markup=False)
+        title = _ellipsize(getattr(self.track, "title", "") or "unknown", 48)
+        if self.autoplay:
+            title = f"{title}  \u00b7 autoplay"
+        yield Static(title, classes="queue-name", markup=False)
+        yield Static(_ellipsize(clean_text(getattr(self.track, "artist", "") or ""), 24), classes="queue-artist", markup=False)
+        yield Static(format_duration(self.track.duration) if getattr(self.track, "duration", None) else "", classes="queue-time", markup=False)
+
+    def on_mount(self) -> None:
+        vid = str(getattr(self.track, "video_id", "") or "")
+        try:
+            cached = store.cover_bytes(vid) if vid else b""
+        except Exception:
+            cached = b""
+        self._data = cached or b""
+        try:
+            self.query_one(CoverImage).set_cover(self._data, seed=self._seed, cols=6, rows=2)
+        except Exception:
+            pass
+        if not self._data and (getattr(self.track, "thumbnail", "") or vid):
+            try:
+                self.run_worker(self._fetch, thread=True, exclusive=False)
+            except Exception:
+                pass
+
+    def _fetch(self) -> None:
+        data = _cover_bytes_for(self.track, self._seed)
+        def _put() -> None:
+            self._data = data or b""
+            try:
+                self.query_one(CoverImage).set_cover(self._data, seed=self._seed, cols=6, rows=2)
+            except Exception:
+                pass
+        try:
+            self.app.call_from_thread(_put)
+        except Exception:
+            pass
+
+    def on_click(self) -> None:
+        try:
+            self.focus()
+        except Exception:
+            pass
+
+
+class QueueScreen(ModalScreen):
+    """The play queue with real cover thumbnails; Enter jumps to a song."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("enter", "choose", "Play", show=False),
+        Binding("up", "row_up", "Up", show=False),
+        Binding("down", "row_down", "Down", show=False),
+    ]
 
     def __init__(self, queue: Queue) -> None:
         super().__init__()
         self.queue_data = queue
+        self._rows: list[QueueRow] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="queue-box"):
-            yield Static(f"  Queue · {len(self.queue_data)} songs", id="queue-title")
-            yield DataTable(id="queue-table", cursor_type="row")
+            yield Static(f"  Queue \u00b7 {len(self.queue_data)} songs", id="queue-title")
+            with VerticalScroll(id="queue-list"):
+                pass
             yield Static("  enter  play    esc  close", id="queue-hint")
 
     def on_mount(self) -> None:
-        table = self.query_one("#queue-table", DataTable)
-        table.add_columns("#", "TITLE", "ARTIST", "TIME")
+        holder = self.query_one("#queue-list", VerticalScroll)
         tagged: set[int] = set()
         try:
             tagged = set(getattr(self.queue_data, "_autoplay_positions", set()) or set())
         except Exception:
             pass
         separator_shown = False
+        focus_row: QueueRow | None = None
         for number, track in enumerate(self.queue_data.tracks, start=1):
-            marker = "▶" if number - 1 == self.queue_data.index else " "
             is_auto = bool(getattr(track, "autoplay", False)) or (number - 1) in tagged
             if is_auto and not separator_shown:
-                table.add_row("", "— Autoplay —", "", "", key=f"sep-{number}")
+                holder.mount(Static("\u2014 Autoplay \u2014", classes="queue-sep", markup=False))
                 separator_shown = True
-            elif is_auto and separator_shown and False:
-                pass
-            suffix = "  [dim]autoplay[/dim]" if is_auto else ""
-            # Real durations only: no TIME value means the duration is unknown.
-            table.add_row(marker + str(number), f"{track.title}{suffix}", clean_text(track.artist), format_duration(track.duration) if track.duration else "")
-        if self.queue_data.tracks:
-            table.move_cursor(row=max(0, self.queue_data.index))
+            row = QueueRow(number, track, number - 1 == self.queue_data.index, is_auto)
+            self._rows.append(row)
+            holder.mount(row)
+            if number - 1 == self.queue_data.index:
+                focus_row = row
+        try:
+            target = focus_row or (self._rows[0] if self._rows else None)
+            if target is not None:
+                self.call_after_refresh(target.focus)
+        except Exception:
+            pass
 
-    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        self.dismiss(int(event.row_key.value) if event.row_key.value is not None else None)
+    def _focus_index(self) -> int:
+        focused = self.focused
+        for index, row in enumerate(self._rows):
+            if row is focused:
+                return index
+        return 0
+
+    def action_row_down(self) -> None:
+        if not self._rows:
+            return
+        self._rows[min(len(self._rows) - 1, self._focus_index() + 1)].focus()
+
+    def action_row_up(self) -> None:
+        if not self._rows:
+            return
+        self._rows[max(0, self._focus_index() - 1)].focus()
+
+    def action_choose(self) -> None:
+        if not self._rows:
+            self.dismiss(None)
+            return
+        row = self._rows[self._focus_index()]
+        self.dismiss(int(row.number) - 1)
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -1508,6 +1959,59 @@ def _apply_keybinds(app: "BitChordApp", effective: dict[str, str]) -> None:
 
 
 
+class _SettingsTable(DataTable):
+    """DataTable whose info rows are dim and cannot be selected.
+
+    The cursor steps over rows in ``skip_rows`` on up/down and page keys,
+    so it never starts on or lands on an information row.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.skip_rows: set[int] = set()
+
+    def _step_to_selectable(self, direction: int) -> bool:
+        row = self.cursor_row + direction
+        total = int(getattr(self, "row_count", 0) or 0)
+        while 0 <= row < total and row in self.skip_rows:
+            row += direction
+        if 0 <= row < total:
+            self.move_cursor(row=row)
+            return True
+        return True  # already at an edge: do not fall through to a raw move
+
+    def _selectable_from(self, row: int, direction: int) -> int | None:
+        total = int(getattr(self, "row_count", 0) or 0)
+        while 0 <= row < total and row in self.skip_rows:
+            row += direction
+        return row if 0 <= row < total else None
+
+    def move_cursor(self, *, row=None, column=None, animate: bool = False, scroll: bool = True) -> None:  # type: ignore[override]
+        """Mouse clicks and direct moves cannot land on an info row either."""
+        if row is not None and row in self.skip_rows:
+            direction = 1 if row >= self.cursor_row else -1
+            target = self._selectable_from(row, direction)
+            if target is None:
+                target = self._selectable_from(row, -direction)
+            if target is not None:
+                row = target
+        super().move_cursor(row=row, column=column, animate=animate, scroll=scroll)
+
+    def action_cursor_down(self) -> None:  # type: ignore[override]
+        self._step_to_selectable(1)
+
+    def action_cursor_up(self) -> None:  # type: ignore[override]
+        self._step_to_selectable(-1)
+
+    def action_page_down(self) -> None:  # type: ignore[override]
+        for _ in range(max(1, self.size.height - 1)):
+            self._step_to_selectable(1)
+
+    def action_page_up(self) -> None:  # type: ignore[override]
+        for _ in range(max(1, self.size.height - 1)):
+            self._step_to_selectable(-1)
+
+
 class SettingsScreen(ModalScreen):
     """Two-pane settings. The Keybinds pane is a flat list (rows 0-4 are the
     five quick rows the older tests drive); other panes show their options."""
@@ -1548,7 +2052,9 @@ class SettingsScreen(ModalScreen):
         ],
         "Lyrics": [
             ("lyrics_provider", "Lyrics provider", "Auto tries YouTube, syncedlyrics, then LRCLIB.", "cycle"),
-            ("word_by_word", "Word by word", "Light words one by one in synced lyrics.", "toggle"),
+            ("lyrics_style", "Lyrics style", "Typewriter types the line; fade-in and static do not.", "cycle"),
+            ("lyrics_speed", "Typing speed", "Typewriter speed: auto, faster or slower.", "cycle"),
+            ("show_upcoming", "Show upcoming lines", "Show the next lines, dimmed.", "toggle"),
             ("lyrics_offset", "Lyrics offset", "Shift synced lyrics by seconds.", "cycle"),
         ],
         "Advanced": [
@@ -1570,7 +2076,7 @@ class SettingsScreen(ModalScreen):
             with Horizontal(id="settings-main"):
                 yield OptionList(*SETTINGS_CATS, id="settings-cats")
                 with Vertical(id="settings-right"):
-                    yield DataTable(id="settings-table", cursor_type="row")
+                    yield _SettingsTable(id="settings-table", cursor_type="row")
                     yield Static("", id="settings-desc")
                     yield Input(placeholder="Type, then enter (esc cancels)", id="settings-input")
             yield Static("  " + _settings_hints(store.load_keybinds()), id="settings-hint")
@@ -1582,8 +2088,9 @@ class SettingsScreen(ModalScreen):
         inp = self.query_one("#settings-input", Input)
         inp.display = False
         self._fill_table()
+        # Start on the first real row: info rows are dim and not selectable.
         try:
-            self.query_one("#settings-table", DataTable).move_cursor(row=0)
+            self.query_one("#settings-table", DataTable).move_cursor(row=self._first_selectable_row())
         except Exception:
             pass
         self.query_one("#settings-table", DataTable).focus()
@@ -1628,11 +2135,25 @@ class SettingsScreen(ModalScreen):
             return rows
         return list(self.ROWS.get(cat, []))
 
+    def _first_selectable_row(self) -> int:
+        rows = self._rows_for(self._cat)
+        # Keybinds: start on the first real key row, not on a hint or reset.
+        for index, (_rid, _label, _desc, kind) in enumerate(rows):
+            if kind == "keybind":
+                return index
+        for index, (_rid, _label, _desc, kind) in enumerate(rows):
+            if kind != "info":
+                return index
+        return 0
+
     def _fill_table(self) -> None:
         table = self.query_one("#settings-table", DataTable)
         table.clear(columns=True)
         table.add_columns("OPTION", "VALUE")
-        for row_id, label, desc, kind in self._rows_for(self._cat):
+        skip: set[int] = set()
+        for index, (row_id, label, desc, kind) in enumerate(self._rows_for(self._cat)):
+            if kind == "info":
+                skip.add(index)
             if kind == "toggle":
                 shown = f"[{'x' if self._toggle_on(row_id) else ' '}]"
             elif kind == "cycle":
@@ -1655,7 +2176,22 @@ class SettingsScreen(ModalScreen):
                 shown = "›"
             opt = Text()
             opt.append(label)
+            if kind == "info":
+                # Info rows are dim and cannot be selected.
+                opt.stylize("dim")
             table.add_row(opt, shown, key=row_id)
+        try:
+            table.skip_rows = skip  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        if isinstance(table, _SettingsTable):
+            table.skip_rows = skip
+        # A category switch can leave the cursor on an info row.
+        try:
+            if table.cursor_row in skip:
+                table.move_cursor(row=self._first_selectable_row())
+        except Exception:
+            pass
         self._update_desc()
 
     def _update_desc(self) -> None:
@@ -1699,7 +2235,11 @@ class SettingsScreen(ModalScreen):
         table = self.query_one("#settings-table", DataTable)
         row = table.cursor_row
         rows = self._rows_for(self._cat)
-        return rows[row] if 0 <= row < len(rows) else None
+        if not (0 <= row < len(rows)):
+            return None
+        if rows[row][3] == "info":
+            return None
+        return rows[row]
 
     def _cycle(self, row_id: str, delta: int) -> None:
         cfg = store.load_config()
@@ -1761,6 +2301,14 @@ class SettingsScreen(ModalScreen):
             vals = ["auto", "ytmusic", "syncedlyrics", "lrclib"]
             cur = str(cfg.get("lyrics_provider", "auto")).lower()
             store.set_config("lyrics_provider", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else "auto")
+        elif row_id == "lyrics_style":
+            vals = ["typewriter", "fade-in", "static"]
+            cur = str(cfg.get("lyrics_style", "typewriter")).lower()
+            store.set_config("lyrics_style", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
+        elif row_id == "lyrics_speed":
+            vals = ["auto", "faster", "slower"]
+            cur = str(cfg.get("lyrics_speed", "auto")).lower()
+            store.set_config("lyrics_speed", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
         elif row_id == "lyrics_offset":
             cur = int(cfg.get("lyrics_offset", 0) or 0)
             store.set_config("lyrics_offset", str(cur + delta))
@@ -1948,7 +2496,8 @@ class BitChordApp(App):
     #results > .datatable--hover { background: #45475a; }
     #player { height: 9; margin: 0 2; border: round #313244; background: #181825; padding: 0 1; }
     #cover-box { width: 22; height: 100%; padding: 0 1; }
-    #cover { height: auto; overflow: hidden hidden; }
+    #cover { height: 4; overflow: hidden hidden; }
+    .cover-blocks { width: 100%; height: 100%; }
     #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
     #player-main { width: 1fr; height: 100%; padding: 0 1; }
     #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
@@ -1962,16 +2511,19 @@ class BitChordApp(App):
     #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
     #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
     SettingsScreen { align: center middle; }
-    #nowplaying-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
-    #np-top { height: 17; }
-    #np-cover { width: 30; height: 100%; min-height: 15; }
-    #np-lyrics { width: 1fr; height: 100%; padding: 0 0 0 2; }
-    #np-title { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
-    #np-artist { height: 1; color: #6c7086; }
+    #nowplaying-box { width: 92%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 0 1; }
+    #np-top { height: 1fr; }
+    #np-left { width: 30; height: 100%; }
+    #np-right { width: 1fr; height: 100%; padding: 0 0 0 2; }
+    #np-cover { width: 100%; height: 1fr; min-height: 4; }
+    #np-lyrics { width: 100%; height: 1fr; }
+    #np-source { width: 100%; height: 1; color: #6c7086; text-align: right; }
+    #np-title { height: 1; color: #cdd6f4; text-style: bold; overflow: hidden hidden; }
+    #np-artist { height: 1; color: #6c7086; overflow: hidden hidden; }
     #np-transport { height: 1; color: #cdd6f4; padding: 0 0 0 1; }
     #np-progress { height: 1; }
     #np-viz { height: 1; color: #cba6f7; }
-    #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
+    #np-hint { height: 1; color: #6c7086; }
     #settings-box { width: 80%; height: 80%; background: #1e1e2e; border: round #cba6f7; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
@@ -1996,6 +2548,15 @@ class BitChordApp(App):
     #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: #45475a; }
     #queue-table { height: 1fr; background: #313244; }
     #queue-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
+    #queue-list { height: 1fr; }
+    .queue-row { height: 3; padding: 0 1; }
+    .queue-row:focus { background: #45475a; }
+    .queue-thumb { width: 8; height: 3; }
+    .queue-num { width: 4; color: #6c7086; content-align: left middle; }
+    .queue-name { width: 1fr; color: #cdd6f4; text-style: bold; content-align: left middle; }
+    .queue-artist { width: 24; color: #6c7086; content-align: left middle; }
+    .queue-time { width: 6; color: #6c7086; content-align: right middle; }
+    .queue-sep { height: 1; color: #6c7086; padding: 0 1; }
     """
 
     BINDINGS = [
@@ -2321,46 +2882,63 @@ class BitChordApp(App):
         except Exception:
             term_w = 120
         count = _card_count_for_width(term_w)
+        # Card width in cells: the row is the terminal minus the sidebar,
+        # margins and the per-card border/padding.
+        card_w = max(10, (term_w - 8) // max(1, count))
+        art_cols = max(6, min(16, card_w - 4))
         self._pick_card_widgets: dict[str, object] = {}
+        self._pick_card_size: dict[str, tuple[int, int]] = {}
         for track in list(tracks)[:count]:
             art_widget = CoverImage("", classes="pick-card-art", markup=False)
             seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
-            # Gradient only while loading; worker replaces it with real art.
+            vid = str(getattr(track, "video_id", "") or track.cache_key)
+            # Show cached real art at once; the gradient is only for the
+            # time before the picture arrives. The slot is never empty.
+            cached = b""
             try:
-                art_widget.set_seed(seed, cols=16, rows=3)
+                cached = store.cover_bytes(str(getattr(track, "video_id", "") or "")) if getattr(track, "video_id", "") else b""
+            except Exception:
+                cached = b""
+            try:
+                art_widget.set_cover(cached or b"", seed=seed, cols=art_cols, rows=3)
             except Exception:
                 pass
-            vid = str(getattr(track, "video_id", "") or track.cache_key)
             try:
                 self._pick_card_widgets[vid] = art_widget
+                self._pick_card_size[vid] = (art_cols, 3)
             except Exception:
                 pass
             card = Vertical(
                 art_widget,
-                Static(_ellipsize(track.title, 16), classes="pick-card-title", markup=False),
-                Static(_ellipsize(track.artist, 16), classes="pick-card-artist", markup=False),
+                Static(_ellipsize(track.title, max(8, art_cols + 2)), classes="pick-card-title", markup=False),
+                Static(_ellipsize(track.artist, max(8, art_cols + 2)), classes="pick-card-artist", markup=False),
                 classes="pick-card",
             )
             try:
                 holder.mount(card)
             except Exception:
                 pass
-            if getattr(track, "thumbnail", "") or (getattr(track, "video_id", "") and store.cover_bytes(str(track.video_id))):
+            if getattr(track, "thumbnail", "") or cached:
                 self.run_worker(lambda track=track: self._fetch_card_art(track), thread=True, exclusive=False)
+            art_mod.debug_log(
+                f"home card vid={vid} cols={art_cols} rows=3 cached={len(cached)}"
+                f" thumb={bool(getattr(track, 'thumbnail', ''))}"
+            )
 
     def _fetch_card_art(self, track) -> None:
         seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
         data = _cover_bytes_for(track, seed)
         vid = str(getattr(track, "video_id", "") or track.cache_key)
+        cols, rows = (getattr(self, "_pick_card_size", {}) or {}).get(vid, (16, 3))
         def _put() -> None:
             widgets = getattr(self, "_pick_card_widgets", {}) or {}
             w = widgets.get(vid)
             if w is not None:
                 try:
-                    w.set_cover(data or b"", seed=seed, cols=16, rows=3)
+                    w.set_cover(data or b"", seed=seed, cols=cols, rows=rows)
                 except Exception:
                     try:
-                        w.update(art_mod.render_url_bytes(data, 16, 3, seed) if data else _gradient_card_pixels(track))
+                        w.update(art_mod.render_url_bytes(data, cols, rows, seed) if data else _gradient_card_pixels(track))
                     except Exception:
                         pass
         self.call_from_thread(_put)
@@ -2970,12 +3548,19 @@ class BitChordApp(App):
                 src = getattr(self, "lyrics_source", "") or ""
                 pos = snap.position + offset
                 idx = lyrics_mod.current_lyric_index(self.lyrics_lines, pos) if hasattr(lyrics_mod, "current_lyric_index") else None
+                line = None
                 line_text = ""
                 if idx is not None and 0 <= int(idx) < len(self.lyrics_lines):
-                    line_text = str(self.lyrics_lines[int(idx)].get("text") or "")
+                    line = self.lyrics_lines[int(idx)]
+                    line_text = str(line.get("text") or "")
                 self._player_lyric_line = line_text
-                # One synced lyric line under the progress bar (step 2).
-                lyrics_box.update(escape_markup(line_text))
+                # One synced lyric line under the progress bar, typed in the
+                # selected lyrics style.
+                style, speed, _upcoming = _lyrics_style()
+                lyrics_box.update(_player_lyric_text(
+                    line, pos, self.dynamic_accent or "#cba6f7", style, speed,
+                    playing=not snap.paused, now=time.monotonic(),
+                ))
             elif getattr(self, "lyrics_plain", ""):
                 src = getattr(self, "lyrics_source", "") or ""
                 head = f"[dim]Lyrics (unsynced) \u00b7 {escape_markup(src)}[/dim]\n" if src else "[dim]Lyrics (unsynced)[/dim]\n"
@@ -3048,12 +3633,8 @@ class BitChordApp(App):
                 pass
             elif lines and not result.get("syncedLyrics"):
                 lines = []
-        try:
-            wbw = str(store.load_config().get("word_by_word", "on")).lower() != "off"
-        except Exception:
-            wbw = True
-        if lines and wbw:
-            lines = lyrics_mod.fake_word_times(lines)
+        # The typewriter style replaces word highlighting, so no fake word
+        # times are needed. Real enhanced-LRC word times are kept as parsed.
         self.lyrics_source_pending = source
         self.lyrics_plain_pending = plain_body if not lines else ""
         self.call_from_thread(self._apply_lyrics, key, lines)
@@ -3278,6 +3859,13 @@ class BitChordApp(App):
         else:
             self.set_note("the upgrade did not load. YouTube keeps playing.")
 
+    def action_cycle_lyrics_style(self) -> None:
+        vals = ["typewriter", "fade-in", "static"]
+        cur = str(store.load_config().get("lyrics_style", "typewriter")).lower()
+        nxt = vals[(vals.index(cur) + 1) % len(vals)] if cur in vals else vals[0]
+        store.set_config("lyrics_style", nxt)
+        self.set_note(f"lyrics style: {nxt}")
+
     def action_cycle_eq(self) -> None:
         current = str(self.engine.config.get("eq", "flat")) if self.engine else str(store.load_config().get("eq", "flat"))
         preset = extras.next_preset(current)
@@ -3402,9 +3990,10 @@ class BitChordApp(App):
         synced = result.get("syncedLyrics")
         lines = lyrics_mod.parse_synced(synced) if synced else []
         body = lyrics_mod.render(result)
+        source = str(result.get("provider") or result.get("source") or "")
         self.call_from_thread(self.set_note, "")
         scr2 = NowPlayingScreen(self, track, lines=lines, plain_body=body)
-        scr2.lyrics_source = getattr(self, 'lyrics_source', '') or ''
+        scr2.lyrics_source = source or (getattr(self, 'lyrics_source', '') or '')
         self.call_from_thread(self.push_screen, scr2)
 
     def action_show_queue(self) -> None:
