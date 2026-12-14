@@ -21,6 +21,10 @@ class Iterm2DetectionTests(unittest.TestCase):
         env = {"TERM": "xterm-kitty", "TERM_PROGRAM": "iTerm.app"}
         self.assertEqual(art.choose_art_mode("auto", env), "kitty")
 
+    def test_sixel_precedes_iterm2_when_both_are_available(self) -> None:
+        env = {"TERM": "xterm-sixel", "TERM_PROGRAM": "iTerm.app", "ITERM_SESSION_ID": "session"}
+        self.assertEqual(art.choose_art_mode("auto", env), "sixel")
+
     def test_tmux_blocks_iterm2_and_sixel(self) -> None:
         env = {"TERM_PROGRAM": "iTerm.app", "TMUX": "/tmp/sock,1,1"}
         self.assertEqual(art.choose_art_mode("auto", env), "blocks")

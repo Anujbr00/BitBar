@@ -23,6 +23,8 @@ import urllib.request
 
 from rich.text import Text
 
+from .theme import color as theme_color
+
 HEADERS = {"User-Agent": "bitchord-cli"}
 _THUMB_SIZE_RE = re.compile(r"=w\d+-h\d+([-\w]*)$")
 
@@ -306,7 +308,7 @@ def dominant_colour(pixels) -> str:
     """The most common strong colour, for the dynamic accent."""
     flat = [px for row in (pixels or []) for px in row]
     if not flat:
-        return "#cba6f7"
+        return theme_color("bitchord-mocha", "accent")
     rgb = [_as_rgb(px) for px in flat]
     counts: dict[tuple[int, int, int], int] = {}
     for px in rgb:
@@ -473,11 +475,11 @@ def terminal_supports_iterm2(env=None) -> bool:
 
 
 def choose_art_mode(mode: str, env=None) -> str:
-    """Pick the real renderer. auto -> kitty -> iterm2 -> sixel -> blocks.
+    """Pick the LastWave-style renderer: kitty, sixel, iTerm2, then blocks.
 
-    In tmux, sixel/iTerm2 images vanish when text touches them, so auto
-    falls to blocks unless kitty is present (kitty cells survive tmux).
-    Explicit modes are kept as the user asked. "off" means "none".
+    Kitty graphics survive tmux. Sixel and iTerm2 do not reliably survive
+    text redraws there, so auto skips those protocols inside tmux. Explicit
+    modes remain available as requested. "off" means "none".
     """
     want = str(mode or "auto").lower()
     if want in ("none", "off"):
@@ -486,12 +488,10 @@ def choose_art_mode(mode: str, env=None) -> str:
         return want
     if terminal_supports_kitty(env):
         return "kitty"
-    if in_tmux(env):
-        return "blocks"
-    if terminal_supports_iterm2(env):
-        return "iterm2"
-    if terminal_supports_sixel(env):
+    if terminal_supports_sixel(env) and not in_tmux(env):
         return "sixel"
+    if terminal_supports_iterm2(env) and not in_tmux(env):
+        return "iterm2"
     return "blocks"
 
 

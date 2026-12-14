@@ -158,7 +158,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(table.columns), 6)
             self.assertIn("BitChord", str(app.query_one("#brand").render()))
             self.assertIn("quit", str(app.query_one("#hints").render()))
-            self.assertEqual(app.theme, "bitchord-ink")
+            self.assertEqual(app.theme, "bitchord-mocha")
 
     async def test_search_fills_the_table(self) -> None:
         app = self.app()
@@ -266,8 +266,8 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = app.query_one("#recent")
             self.assertEqual(table.row_count, 2)
-            self.assertEqual(table.get_row_at(0)[0], "Instant Crush")
-            self.assertEqual(table.get_row_at(1)[0], "Get Lucky")
+            self.assertEqual(table.get_row_at(0)[1], "Instant Crush")
+            self.assertEqual(table.get_row_at(1)[1], "Get Lucky")
             self.assertEqual(app.home_tracks[0].video_id, "aaa")
 
     async def test_an_empty_home_shows_one_line_and_does_not_crash(self) -> None:
@@ -292,7 +292,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                 app.query_one("#picks")
             self.assertEqual(len(app.query("#picks-cards .pick-card")), 2)
             self.assertIn("Listen again", str(app.query_one("#picks-note").render()))
-            self.assertIn("RECOMMENDED FOR YOU", str(app.query_one("#picks-title").render()))
+            self.assertIn("Top Picks for You", str(app.query_one("#picks-title").render()))
 
     async def test_tabs_default_to_songs_and_switch_with_keys(self) -> None:
         calls: list[str] = []
@@ -491,7 +491,7 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = app.screen.query_one("#settings-table")
             actions = [a for a, _ in tui_mod.REMAP_ACTIONS]
-            table.move_cursor(row=5 + actions.index("next_track"))
+            table.move_cursor(row=actions.index("next_track"))
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
@@ -520,13 +520,13 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             table = app.screen.query_one("#settings-table")
             actions = [a for a, _ in tui_mod.REMAP_ACTIONS]
             # Give Next song p first.
-            table.move_cursor(row=5 + actions.index("next_track"))
+            table.move_cursor(row=actions.index("next_track"))
             await pilot.pause()
             await pilot.press("enter")
             await pilot.press("p")
             await pilot.pause()
             # Now try to give Previous song the same key.
-            table.move_cursor(row=5 + actions.index("prev_track"))
+            table.move_cursor(row=actions.index("prev_track"))
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()

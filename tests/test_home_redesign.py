@@ -24,15 +24,14 @@ class HomeRedesignTests(TuiTests):
             self.assertTrue(bool(app.query_one("#tabs").display))
             self.assertIn("Songs", _text(app.query_one("#tabs")))
 
-    async def test_home_has_greeting_cards_and_recent(self) -> None:
+    async def test_home_has_reference_sections_and_recent(self) -> None:
         app = self.app()
         async with app.run_test(size=(110, 40)) as pilot:
             await pilot.pause()
-            greeting = _text(app.query_one("#greeting"))
-            self.assertTrue(greeting.startswith("Good "))
-            self.assertIn("Recommended for you", _text(app.query_one("#picks-title")))
-            self.assertIn("RECENTLY PLAYED", _text(app.query_one("#recent-title")))
-            # Section headers carry a trailing rule line.
+            self.assertIn("Top Picks for You", _text(app.query_one("#picks-title")))
+            self.assertIn("Recents", _text(app.query_one("#recent-title")))
+            labels = [str(c.label.plain if hasattr(c.label, "plain") else c.label) for c in app.query_one("#recent").columns.values()]
+            self.assertEqual(labels, ["ART", "TITLE", "ARTIST", "TIME"])
             self.assertIn("─", _text(app.query_one("#recent-title")))
 
     async def test_made_for_you_fills_cards_and_picks(self) -> None:
@@ -45,7 +44,7 @@ class HomeRedesignTests(TuiTests):
             # Task 5: recommendations are the card grid only, no list table.
             with self.assertRaises(Exception):
                 app.query_one("#picks")
-            self.assertIn("RECOMMENDED FOR YOU", _text(app.query_one("#picks-title")))
+            self.assertIn("Top Picks for You", _text(app.query_one("#picks-title")))
             self.assertIn("Listen again", _text(app.query_one("#picks-note")))
             self.assertEqual(len(app.query("#picks-cards .pick-card")), 1)
             self.assertIn("Paisa", _text(app.query_one(".pick-card-title")))

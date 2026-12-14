@@ -30,6 +30,7 @@ from . import player as player_mod
 from . import store, ytm
 from .queue import Queue, Track
 from . import art as art_mod
+from . import theme as theme_mod
 from .ui import clean_text, codec_label, escape_markup, format_duration
 
 # -- terminal image support (Step 1) ----------------------------------------
@@ -425,20 +426,14 @@ class CoverImage(Vertical):
         self._image_widget = None
         if widget is None:
             return
+        # Hide synchronously before scheduling removal: protocol images can
+        # otherwise leave visible cells behind for one redraw on screen swaps.
         try:
-            # Hide first: removal is scheduled, and a protocol image left
-            # visible for a frame leaves stray tick marks behind. This
-            # mirrors lastwave clearing inline images on screen change.
             widget.styles.display = "none"
         except Exception:
-            return
-        for _old in list(getattr(self, "_pick_card_widgets", {}).values()):
-            try:
-                _old._dispose_image_widget()  # type: ignore[attr-defined]
-            except Exception:
-                pass
+            pass
         try:
-            holder.remove_children()
+            widget.remove()
         except Exception:
             pass
         try:
@@ -462,13 +457,18 @@ from rich.text import Text
 
 
 def _rule(title: str, width: int = 60) -> str:
-    head = f" {title.upper()} "
-    return head + "─" * max(0, width - len(head))
+    head = f" {title} "
+    gap = max(0, int(width) - lyrics_mod.display_width(head))
+    left = gap // 2
+    return "─" * left + head + "─" * (gap - left)
 
 
 def _ellipsize(text: str, width: int) -> str:
-    text = clean_text(text)
-    return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+    text = clean_text(text).replace("\n", " ")
+    width = max(0, int(width))
+    if lyrics_mod.display_width(text) <= width:
+        return text
+    return _truncate_display(text, max(0, width - 1)) + ("…" if width else "")
 
 
 def _ellipsize_display(text: str, cols: int) -> str:
@@ -527,13 +527,13 @@ def _spectrum_levels(count: int, when: float, playing: bool, volume: int = 100) 
     for i in range(count):
         falloff = 1.0 - 0.55 * (i / max(1, count - 1)) if count > 1 else 1.0
         v = 0.5 + 0.28 * math.sin(when * 3.7 + i * 1.13) + 0.22 * math.sin(when * 7.9 + i * 0.41)
-        lvl = int(max(0, min(5, round(v * falloff * vol * 5))))
+        lvl = int(max(0, min(7, round(v * falloff * vol * 7))))
         levels.append(lvl)
     return levels
 
 
 def _visualizer_text(width: int, when: float, playing: bool, volume: int = 100) -> str:
-    blocks = "▁▂▃▅▇█"
+    blocks = "▁▂▃▄▅▆▇█"
     return "".join(blocks[lvl] for lvl in _spectrum_levels(max(1, int(width)), when, playing, volume))
 
 
@@ -658,13 +658,15 @@ def _lyrics_pane_text(
     position: float,
     rows: int,
     cols: int,
-    accent: str = "#cba6f7",
+    accent: str = theme_mod.color("bitchord-mocha", "accent"),
     style: str = "typewriter",
     speed: str = "auto",
     show_upcoming: bool = True,
     playing: bool = True,
     now: float | None = None,
     centered: bool = False,
+    dim: str = theme_mod.color("bitchord-mocha", "dim"),
+    track: str = theme_mod.color("bitchord-mocha", "track"),
 ) -> Text:
     """Render the lyrics pane with fixed rows: no overlap, no reflow.
 
@@ -719,17 +721,17 @@ def _lyrics_pane_text(
         text = str(item.get("text", "") or "")
         if line_index < current:
             shown = _row_text(chunk if centered else "  " + chunk)
-            out.append(shown, style="#6c7086")
+            out.append(shown, style=dim)
         elif line_index > current:
             if show_upcoming:
-                out.append(_row_text(chunk if centered else "  " + chunk), style="#45475a")
+                out.append(_row_text(chunk if centered else "  " + chunk), style=track)
             else:
                 out.append(_pad_display("", cols))
         else:
             if not text.strip():
                 # Instrumental gap: a dim note that fades in, no typing.
                 elapsed = max(0.0, float(position or 0) - line_start)
-                shade = _lerp_colour("#45475a", "#6c7086", min(1.0, elapsed / 3.0))
+                shade = _lerp_colour(track, dim, min(1.0, elapsed / 3.0))
                 out.append(_row_text("\u266a" if centered else "  \u266a"), style=shade)
             else:
                 prefix = ("\u25b8 " if chunk_index == 0 else "") if centered else ("\u25b8 " if chunk_index == 0 else "  ")
@@ -746,7 +748,7 @@ def _lyrics_pane_text(
                     ratio = max(0.0, min(1.0, (float(position or 0) - line_start) / duration))
                     shown = chunk
                     cursor = ""
-                    colour = _lerp_colour("#45475a", accent, ratio)
+                    colour = _lerp_colour(track, accent, ratio)
                     body = prefix + shown
                     out.append(_row_text(body), style=f"bold {colour}")
                     if row != rows - 1:
@@ -761,7 +763,7 @@ def _lyrics_pane_text(
                         cursor = ""
                 body = prefix + shown + cursor
                 if style == "typewriter" and state["complete"] and is_last_chunk and playing and not blink_on:
-                    colour = _lerp_colour(accent, "#6c7086", 0.65)
+                    colour = _lerp_colour(accent, dim, 0.65)
                 else:
                     colour = accent
                 out.append(_row_text(body), style=f"bold {colour}")
@@ -773,11 +775,13 @@ def _lyrics_pane_text(
 def _player_lyric_text(
     line: dict | None,
     position: float,
-    accent: str = "#cba6f7",
+    accent: str = theme_mod.color("bitchord-mocha", "accent"),
     style: str = "typewriter",
     speed: str = "auto",
     playing: bool = True,
     now: float | None = None,
+    dim: str = theme_mod.color("bitchord-mocha", "dim"),
+    track: str = theme_mod.color("bitchord-mocha", "track"),
 ) -> Text:
     """One lyric line for the player bar, in the selected style."""
     out = Text()
@@ -786,7 +790,7 @@ def _player_lyric_text(
     now = time.monotonic() if now is None else float(now)
     text = str(line.get("text", "") or "")
     if not text.strip():
-        return out.append("\u266a", style="#45475a") or out
+        return out.append("\u266a", style=track) or out
     if style == "static":
         out.append(text, style=f"bold {accent}")
         return out
@@ -796,7 +800,7 @@ def _player_lyric_text(
         start = float(line.get("start", 0) or 0)
         duration = max(0.3, lyrics_mod.typing_duration(line, speed))
         ratio = max(0.0, min(1.0, (float(position or 0) - start) / duration))
-        accent = _lerp_colour("#45475a", accent, ratio)
+        accent = _lerp_colour(track, accent, ratio)
     out.append(shown, style=f"bold {accent}")
     if state["typing"] and (now * 2.0) % 2.0 < 1.0:
         out.append("\u258c", style=accent)
@@ -849,74 +853,14 @@ def _card_art(track, width: int = 16, half_rows: int = 3):
 
 
 THEMES: dict[str, dict[str, str]] = {
-    "bitchord-mocha": {
-        "primary": "#cba6f7",
-        "secondary": "#89b4fa",
-        "accent": "#cba6f7",
-        "foreground": "#cdd6f4",
-        "background": "#1e1e2e",
-        "surface": "#313244",
-        "panel": "#181825",
-        "player": "#181825",
-        "muted": "#6c7086",
-        "faint": "#45475a",
-    },
-    "bitchord-ink": {
-        "primary": "#7c8cff",
-        "secondary": "#56c8d8",
-        "accent": "#9d8cff",
-        "foreground": "#e8ecf8",
-        "background": "#0b0d12",
-        "surface": "#12151d",
-        "panel": "#171b25",
-        "player": "#101420",
-        "muted": "#8892a8",
-        "faint": "#5b647a",
-    },
-    "bitchord-black": {
-        "primary": "#8fa1ff",
-        "secondary": "#5fd0e0",
-        "accent": "#b0a0ff",
-        "foreground": "#f2f4fa",
-        "background": "#000000",
-        "surface": "#08090c",
-        "panel": "#0d0f13",
-        "player": "#050608",
-        "muted": "#9098aa",
-        "faint": "#5d6474",
-    },
-    "bitchord-ember": {
-        "primary": "#f0a45e",
-        "secondary": "#e2705f",
-        "accent": "#ffb877",
-        "foreground": "#f6ece2",
-        "background": "#14100d",
-        "surface": "#1c1713",
-        "panel": "#241d17",
-        "player": "#191310",
-        "muted": "#b09a88",
-        "faint": "#7a6a5d",
-    },
-    "bitchord-daylight": {
-        "primary": "#3f4bd8",
-        "secondary": "#0f8f9c",
-        "accent": "#6b4bd8",
-        "foreground": "#1a1d24",
-        "background": "#f4f5fa",
-        "surface": "#ffffff",
-        "panel": "#e7e9f4",
-        "player": "#eceef8",
-        "muted": "#5c6376",
-        "faint": "#8a91a2",
-    },
+    name: theme_mod.textual_theme_colors(name) for name in theme_mod.THEME_TOKENS
 }
 THEME_ORDER = [k for k in THEMES if k != "bitchord-mocha"] + (["bitchord-mocha"] if "bitchord-mocha" in THEMES else [])
 
 
 def register_themes(app: App) -> None:
-    """Add the BitChord palettes to this app's theme list."""
+    """Add each palette through the shared seven-token color system."""
     for name, colours in THEMES.items():
-        dark = name != "bitchord-daylight"
         app.register_theme(
             Theme(
                 name=name,
@@ -927,7 +871,7 @@ def register_themes(app: App) -> None:
                 background=colours["background"],
                 surface=colours["surface"],
                 panel=colours["panel"],
-                dark=dark,
+                dark=name != "bitchord-daylight",
             )
         )
 
@@ -1592,7 +1536,7 @@ class NowPlayingScreen(ModalScreen):
 
     def _apply_tint(self, data: bytes) -> None:
         """Tint the box from the cover's dominant colour (real bytes only)."""
-        tint = "#1e1e2e"
+        tint = theme_mod.color(getattr(self.app_ref, "theme", "bitchord-mocha"), "bg")
         if data:
             try:
                 pixels = art_mod._pil_pixels(data)  # type: ignore[attr-defined]
@@ -1604,7 +1548,7 @@ class NowPlayingScreen(ModalScreen):
                     r, g, b = int(dom[1:3], 16), int(dom[3:5], 16), int(dom[5:7], 16)
                     tint = "#%02x%02x%02x" % (r // 5 + 10, g // 5 + 10, b // 5 + 8)
             except Exception:
-                tint = "#1e1e2e"
+                tint = theme_mod.color(getattr(self.app_ref, "theme", "bitchord-mocha"), "bg")
         try:
             self.query_one("#nowplaying-box", Vertical).styles.background = tint
         except Exception:
@@ -1655,7 +1599,7 @@ class NowPlayingScreen(ModalScreen):
             pos = position + offset
         else:
             pos = position
-        acc = getattr(self.app_ref, "dynamic_accent", "#cba6f7") or "#cba6f7"
+        acc = getattr(self.app_ref, "dynamic_accent", theme_mod.color("bitchord-mocha", "accent")) or theme_mod.color("bitchord-mocha", "accent")
         playing = bool(snap is not None and not snap.paused)
         style, speed, show_upcoming = _lyrics_style()
         try:
@@ -1916,7 +1860,7 @@ class LyricsScreen(ModalScreen):
             cols = max(20, int(body_box.size.width or self.size.width or 80))
             rows = max(3, int(body_box.size.height or 9))
             if self.lines:
-                acc = getattr(self.app_ref, "dynamic_accent", "#cba6f7") or "#cba6f7"
+                acc = getattr(self.app_ref, "dynamic_accent", theme_mod.color("bitchord-mocha", "accent")) or theme_mod.color("bitchord-mocha", "accent")
                 body_box.update(_lyrics_pane_text(
                     self.lines, pos, rows, cols, acc,
                     style=style, speed=speed, show_upcoming=show_upcoming,
@@ -1937,7 +1881,7 @@ class LyricsScreen(ModalScreen):
                 start = max(0, (len(shown) - rows) // 2) if len(shown) > rows else 0
                 for ln in shown[start:start + rows]:
                     w = lyrics_mod.display_width(ln)
-                    out.append(" " * max(0, (cols - w) // 2) + _truncate_display(ln, cols) + "\n", style="bold #cdd6f4")
+                    out.append(" " * max(0, (cols - w) // 2) + _truncate_display(ln, cols) + "\n", style=f"bold {theme_mod.color(getattr(self.app_ref, 'theme', 'bitchord-mocha'), 'text')}")
                 body_box.update(out)
             else:
                 body_box.update(Text("no synced lyrics", style="dim"))
@@ -2735,7 +2679,7 @@ class SettingsScreen(ModalScreen):
 
 
 # -- app -------------------------------------------------------------------
-HINTS = " / search   space play   n next   p prev   l lyrics   tab focus   ? help   q quit"
+HINTS = "↑↓ navigate   enter play   space pause   n/p track   z lyrics   shift+q queue   , theme   ctrl+q quit"
 
 # Search tabs, in display order. Songs is the default.
 TABS = list(ytm.KINDS)
@@ -2754,114 +2698,114 @@ class BitChordApp(App):
     TITLE = "BitChord CLI"
     SUB_TITLE = "alpha"
     CSS = """
-    Screen { background: #1e1e2e; color: #cdd6f4; }
+    Screen { background: $background; color: $foreground; }
     #main { layout: horizontal; height: 100%; }
     LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen, CommandPaletteScreen { align: center middle; }
-    #mood-chips { height: 3; }
-    #sidebar { width: 22; height: 100%; background: #181825; padding: 1 1; border-right: round #313244; }
-    #sidebar-brand { height: 2; color: #cba6f7; text-style: bold; padding: 0 1; }
-    #sidebar-nav { height: auto; background: #181825; }
-    #sidebar-nav > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
-    #sidebar-sources { height: auto; color: #6c7086; padding: 1 1 0 1; }
+    #sidebar { width: 20; height: 100%; background: $panel; padding: 1 1; border-right: round $accent; }
+    #sidebar-brand { height: 2; color: $primary; text-style: bold; padding: 0 1; }
+    #sidebar-nav { height: 1fr; background: $panel; }
+    #sidebar-nav > .option-list--option-highlighted { background: $primary; color: $background; text-style: bold; }
+    #sidebar-sources { height: auto; color: $secondary; padding: 1 1 0 1; }
     #content { width: 1fr; height: 100%; }
-    #topbar { height: 1; background: #181825; padding: 0 2; }
-    #brand { width: auto; color: #cba6f7; text-style: bold; }
-    #tagline { width: 1fr; color: #6c7086; padding: 0 0 0 2; }
-    #top-date { width: auto; color: #6c7086; padding: 0 2 0 0; }
-    #version { width: auto; color: #45475a; }
-    #search { height: 3; margin: 1 2 0 2; border: round #313244; background: #313244; color: #cdd6f4; }
-    #search:focus { border: round #cba6f7; }
-    #home-scroll { height: 1fr; margin: 0 2 0 2; }
+    #brand, #tagline, #version { display: none; }
+    #topbar { height: 3; background: $background; padding: 0 1; align: center middle; }
+    #search { width: 1fr; height: 3; margin: 0; border: round $surface; background: $panel; color: $foreground; }
+    #search:focus { border: round $primary; }
+    #replay-chip { width: 12; height: 1; margin: 0 1; background: $primary; color: $background; text-style: bold; content-align: center middle; }
+    #account-handle { width: 12; color: $primary; content-align: right middle; }
+    #home-scroll { height: 1fr; margin: 0 1; }
     #home { height: auto; padding: 0 1 1 1; }
-    #mood-chips { height: 3; color: #cba6f7; padding: 0 0 1 0; }
-    .mood-chip { width: auto; margin: 0 1 0 0; padding: 0 1; border: round #cba6f7; height: 3; }
-    .mood-chip:hover { background: #313244; }
-    #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
-    #picks-title, #recent-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
-    #picks-cards { height: 7; width: 100%; }
-    .pick-card { width: 1fr; min-width: 14; height: 7; margin: 0 1 0 0; padding: 0 1; border: round #313244; background: #313244; }
-    .pick-card-title { height: 1; color: #cdd6f4; text-style: bold; }
-    .pick-card-artist { height: 1; color: #6c7086; }
-    .pick-card-art { height: 3; }
-    #recent { height: auto; max-height: 8; background: #313244; }
-    #recent > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
-    #home-empty { height: 2; color: #6c7086; padding: 1 0 0 0; }
-    #picks-note { height: 1; color: #6c7086; padding: 1 0 0 0; }
-    #tabs { height: 1; margin: 1 2 0 2; color: #6c7086; }
-    #results { height: 1fr; margin: 0 2 0 2; background: #313244; }
-    #results > .datatable--header { background: #181825; color: #cdd6f4; text-style: bold; }
-    #results > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
-    #results > .datatable--hover { background: #45475a; }
-    #player { height: 9; margin: 0 2; border: round #313244; background: #181825; padding: 0 1; }
-    #cover-box { width: 22; height: 100%; padding: 0 1; }
-    #cover { height: 4; overflow: hidden hidden; }
+    #picks-title, #recent-title { height: 1; color: $primary; text-style: bold; padding: 1 0 0 0; }
+    #picks-cards { height: 10; width: 100%; }
+    .pick-card { width: 1fr; min-width: 12; height: 10; margin: 0 1 0 0; padding: 0 1; border: round $surface; background: $panel; }
+    .pick-card-title { height: 1; color: $foreground; text-style: bold; }
+    .pick-card-artist { height: 1; color: $secondary; }
+    .pick-card-art { height: 5; }
+    #recent { height: auto; max-height: 10; background: $panel; }
+    #recent > .datatable--header { background: $panel; color: $secondary; text-style: bold; }
+    #recent > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
+    #home-empty { height: 2; color: $secondary; padding: 1 0 0 0; }
+    #picks-note { height: 1; color: $secondary; padding: 1 0 0 0; }
+    #tabs { height: 1; margin: 1 2 0 2; color: $secondary; }
+    #results { height: 1fr; margin: 0 2 0 2; background: $panel; }
+    #results > .datatable--header { background: $panel; color: $foreground; text-style: bold; }
+    #results > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
+    #results > .datatable--hover { background: $surface; }
+    #player { height: 12; margin: 0 1; border: round $accent; background: $panel; padding: 0 1; }
+    #cover-box { width: 20; height: 100%; padding: 0 1; }
+    #cover { height: 8; overflow: hidden hidden; }
     .cover-blocks { width: 100%; height: 100%; }
-    #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
+    #lyrics { height: 1; color: $primary; overflow: hidden hidden; }
     #player-main { width: 1fr; height: 100%; padding: 0 1; }
     #player-main > Static { width: 100%; }
-    #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
-    #viz { height: 1; color: #cba6f7; overflow: hidden hidden; }
+    #now { height: 2; color: $foreground; overflow: hidden hidden; }
+    #viz { height: 1; color: $primary; overflow: hidden hidden; }
     #progress-row { height: 1; width: 100%; }
-    #elapsed, #total { width: 6; color: #6c7086; }
+    #elapsed, #total { width: 6; color: $secondary; }
     #elapsed { text-align: right; padding: 0 1 0 0; }
     #total { padding: 0 0 0 1; }
     #progress { width: 1fr; display: none; }
-    #progress-text { height: 1; color: #6c7086; overflow: hidden hidden; }
-    #controls { height: 1; color: #6c7086; overflow: hidden hidden; }
-    #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
-    #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
-    SettingsScreen { align: center middle; }
-    #nowplaying-box { width: 92%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 0 1; }
+    #progress-text { width: 1fr; height: 1; color: $secondary; overflow: hidden hidden; }
+    #controls { height: 1; color: $secondary; overflow: hidden hidden; }
+    #toast { height: 1; background: $panel; color: $primary; padding: 0 2; }
+    #hints { height: 1; background: $background; color: $secondary; padding: 0 2; }
+    SettingsScreen, SourcesScreen { align: center middle; }
+    #nowplaying-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
     #np-top { height: 1fr; }
     #np-left { width: 30; height: 100%; }
     #np-right { width: 1fr; height: 100%; padding: 0 0 0 2; }
     #np-cover { width: 100%; height: 1fr; min-height: 4; }
     #np-lyrics { width: 100%; height: 1fr; }
-    #np-source { width: 100%; height: 1; color: #6c7086; text-align: right; }
-    #np-title { height: 1; color: #cdd6f4; text-style: bold; overflow: hidden hidden; }
-    #np-artist { height: 1; color: #6c7086; overflow: hidden hidden; }
-    #np-transport { height: 1; color: #cdd6f4; padding: 0 0 0 1; }
+    #np-source { width: 100%; height: 1; color: $secondary; text-align: right; }
+    #np-title { height: 1; color: $foreground; text-style: bold; overflow: hidden hidden; }
+    #np-artist { height: 1; color: $secondary; overflow: hidden hidden; }
+    #np-transport { height: 1; color: $foreground; padding: 0 0 0 1; }
     #np-progress { height: 1; }
-    #np-viz { height: 1; color: #cba6f7; }
-    #np-hint { height: 1; color: #6c7086; }
-    SettingsScreen { align: center middle; }
-    #settings-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; }
+    #np-viz { height: 1; color: $primary; }
+    #np-hint { height: 1; color: $secondary; }
+    #settings-box, #sources-box { width: 100%; height: 100%; background: $background; padding: 1 2; }
+    #settings-title, #sources-title { height: 2; padding: 0 1; color: $primary; text-style: bold; }
     #settings-main { height: 1fr; }
-    #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
-    #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
-    #settings-right { width: 1fr; height: 100%; }
-    #settings-table { height: 1fr; background: #1e1e2e; scrollbar-gutter: stable; scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; } #settings-table > .datatable--cursor { height: 1; }
-    #settings-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
-    #settings-desc { height: 1; color: #6c7086; padding: 0 1; }
-    #settings-hint { height: 1; color: #45475a; }
-    #settings-input { height: 3; margin: 0 1 1 1; border: round #313244; background: #313244; }
-    #lyrics-box { width: 94%; height: 94%; background: #1e1e2e; border: round #cba6f7; padding: 0 1; }
-    #queue-box { width: 80%; height: 80%; background: #313244; border: round #cba6f7; }
+    #settings-cats { width: 30; height: 100%; background: $panel; border-right: round $accent; }
+    #settings-cats > .option-list--option-highlighted { background: $primary; color: $background; text-style: bold; }
+    #settings-right { width: 1fr; height: 100%; padding: 0 1; }
+    #settings-table { height: 1fr; background: $background; scrollbar-gutter: stable; scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; }
+    #settings-table > .datatable--cursor { background: $primary; color: $background; text-style: bold; }
+    #settings-desc { height: 1; color: $secondary; padding: 0 1; }
+    #settings-hint, #sources-hint { height: 1; color: $secondary; }
+    #settings-input { height: 3; margin: 0 1 1 1; border: round $surface; background: $panel; }
+    #settings-player, #sources-player { height: 1; color: $secondary; background: $panel; padding: 0 1; }
+    #lyrics-box { width: 100%; height: 100%; background: $background; padding: 0 1; }
+    #queue-box { width: 80%; height: 80%; background: $panel; border: round $accent; }
     #lyrics-top { height: 7; }
     #lyrics-cover { width: 14; height: 6; margin: 0 1 0 0; }
     #lyrics-head { width: 1fr; height: 100%; }
-    #lyrics-source { height: 1; color: #6c7086; }
-    #palette-box { width: 70%; max-width: 80; height: 60%; max-height: 24; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
-    #palette-list { height: 1fr; background: #1e1e2e; }
-    #palette-input { height: 3; margin: 0 0 1 0; border: round #313244; }
-    #palette-hint { height: 1; color: #45475a; }
-    #sleep-box { width: 40; height: auto; max-height: 60%; background: #313244; border: round #cba6f7; padding-bottom: 1; }
-    #lyrics-title, #queue-title, #sleep-title, #settings-title { height: 2; padding: 1 1 0 1; color: #cba6f7; text-style: bold; }
-    #sleep-table { height: auto; max-height: 14; background: #313244; }
-    #sleep-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
-    #lyrics-body { height: 1fr; width: 100%; color: #cdd6f4; padding: 0 2; }
-    #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: #45475a; }
-    #queue-table { height: 1fr; background: #313244; }
-    #queue-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; }
+    #lyrics-source { height: 1; color: $secondary; }
+    #lyrics-body { height: 1fr; width: 100%; color: $foreground; padding: 0 2; }
+    #lyrics-viz { height: 1; color: $primary; content-align: center middle; }
+    #lyrics-player { height: 3; background: $panel; padding: 0 1; }
+    #lyrics-progress { height: 1; width: 100%; }
+    #lyrics-controls { height: 1; width: 100%; content-align: center middle; color: $foreground; }
+    #palette-box { width: 70%; max-width: 80; height: 60%; max-height: 24; background: $background; border: round $accent; padding: 1 2; }
+    #palette-list { height: 1fr; background: $background; }
+    #palette-input { height: 3; margin: 0 0 1 0; border: round $surface; }
+    #palette-hint { height: 1; color: $secondary; }
+    #sleep-box { width: 40; height: auto; max-height: 60%; background: $panel; border: round $accent; padding-bottom: 1; }
+    #lyrics-title, #queue-title, #sleep-title { height: 2; padding: 1 1 0 1; color: $primary; text-style: bold; }
+    #sleep-table { height: auto; max-height: 14; background: $panel; }
+    #sleep-table > .datatable--cursor { background: $primary; color: $background; }
+    #lyrics-hint, #queue-hint, #sleep-hint { height: 1; color: $secondary; }
+    #queue-table { height: 1fr; background: $panel; }
+    #queue-table > .datatable--cursor { background: $primary; color: $background; }
     #queue-list { height: 1fr; }
     .queue-row { height: 3; padding: 0 1; }
-    .queue-row:focus { background: #45475a; }
+    .queue-row:focus { background: $surface; }
     .queue-thumb { width: 8; height: 3; }
-    .queue-num { width: 4; color: #6c7086; content-align: left middle; }
-    .queue-name { width: 1fr; color: #cdd6f4; text-style: bold; content-align: left middle; }
-    .queue-artist { width: 24; color: #6c7086; content-align: left middle; }
-    .queue-time { width: 6; color: #6c7086; content-align: right middle; }
-    .queue-sep { height: 1; color: #6c7086; padding: 0 1; }
+    .queue-num { width: 4; color: $secondary; content-align: left middle; }
+    .queue-name { width: 1fr; color: $foreground; text-style: bold; content-align: left middle; }
+    .queue-artist { width: 24; color: $secondary; content-align: left middle; }
+    .queue-time { width: 6; color: $secondary; content-align: right middle; }
+    .queue-sep { height: 1; color: $secondary; padding: 0 1; }
     """
 
     BINDINGS = [
@@ -2935,7 +2879,7 @@ class BitChordApp(App):
         self.cover_art_text = None
         self.cover_art_bytes: bytes = b""
         self.cover_seed: str = ""
-        self.dynamic_accent = "#cba6f7"
+        self.dynamic_accent = theme_mod.color("bitchord-mocha", "accent")
         self.cover_track_key: str | None = None
         self._recent_video_ids: list[str] = []
         self._autoplay_inflight: bool = False
@@ -2972,23 +2916,23 @@ class BitChordApp(App):
         with Horizontal(id="main"):
             with Vertical(id="sidebar"):
                 yield Static("♫ BitChord", id="sidebar-brand")
-                yield OptionList("Home", "Search", "Queue", "Library", "Lyrics", "Settings", id="sidebar-nav")
+                yield OptionList("Home", "Explore", "Radio", "Library", "Search", "Lyrics", "Settings", id="sidebar-nav")
                 yield Static("", id="sidebar-sources")
             with Vertical(id="content"):
                 with Horizontal(id="topbar"):
-                    yield Static("♫ BitChord", id="brand")
-                    yield Static("YouTube Music in your terminal", id="tagline")
-                    yield Static("", id="top-date")
-                    yield Static("alpha", id="version")
-                yield Input(placeholder="/  Search songs, artists, albums…", id="search")
+                    yield Input(placeholder="/  Search songs, artists, albums…", id="search")
+                    yield Static("REPLAY'26", id="replay-chip")
+                    yield Static("@local", id="account-handle")
+                # Retained hidden labels for command-palette/status integrations.
+                yield Static("♫ BitChord", id="brand")
+                yield Static("", id="tagline")
+                yield Static("alpha", id="version")
                 with VerticalScroll(id="home-scroll"):
                     with Vertical(id="home"):
-                        yield Horizontal(id="mood-chips")
-                        yield Static("Good evening", id="greeting")
-                        yield Static("Recommended for you", id="picks-title")
+                        yield Static("── Top Picks for You ──", id="picks-title")
                         yield Horizontal(id="picks-cards")
                         yield Static("", id="picks-note")
-                        yield Static("Recently played", id="recent-title")
+                        yield Static("── Recents ──", id="recent-title")
                         yield DataTable(id="recent", cursor_type="row")
                         yield Static("", id="home-empty")
                 yield Static("", id="tabs")
@@ -3011,12 +2955,7 @@ class BitChordApp(App):
     def on_mount(self) -> None:
         register_themes(self)
         saved = str(store.load_config().get("theme", "bitchord-mocha"))
-        # Tests and the old default expect ink on a fresh config; a saved mocha
-        # choice is honoured only when it is not the factory default value.
-        _stored = store._read_json(store._config_path(), {}) if hasattr(store, "_read_json") else {}
-        if isinstance(_stored, dict) and "theme" not in _stored:
-            saved = "bitchord-ink"
-        self.theme = saved if saved in THEMES else "bitchord-ink"
+        self.theme = saved if saved in THEMES else "bitchord-mocha"
         self.results = self.query_one("#results", DataTable)
         self.search_box = self.query_one("#search", Input)
         self.now_box = self.query_one("#now", Static)
@@ -3027,8 +2966,8 @@ class BitChordApp(App):
         self.hints = self.query_one("#hints", Static)
         self.toast_box = self.query_one("#toast", Static)
         self.progress_text_box = self.query_one("#progress-text", Static)
-        self.top_date_box = self.query_one("#top-date", Static)
-        self.greeting_box = self.query_one("#greeting", Static)
+        self.top_date_box = None
+        self.greeting_box = None
         self.sidebar_sources_box = self.query_one("#sidebar-sources", Static)
         self.lyrics_box_main = self.query_one("#lyrics", Static)  # own row, never in art box
         self.cover_box_main = self.query_one("#cover", CoverImage)
@@ -3058,7 +2997,7 @@ class BitChordApp(App):
 
     def _set_sidebar_current(self, name: str) -> None:
         """Highlight the sidebar row for the screen now shown."""
-        mapping = {"home": 0, "search": 1, "queue": 2, "library": 0, "lyrics": 4, "settings": 5, "nowplaying": 4}
+        mapping = {"home": 0, "explore": 1, "radio": 2, "library": 3, "search": 4, "lyrics": 5, "settings": 6, "queue": 3, "nowplaying": 5}
         index = mapping.get(str(name).lower(), 0)
         self._sidebar_programmatic = index
         try:
@@ -3138,9 +3077,10 @@ class BitChordApp(App):
             addon = str(store.load_config().get("addon", "") or "")
         except Exception:
             addon = ""
-        lines = ["SOURCES", "YouTube Music"]
+        lines = ["SOURCES"]
         if addon:
-            lines.append(f"Add-on: {addon}")
+            lines.append(clean_text(addon))
+        lines.append("YouTube Music")
         self.sidebar_sources_box.update("\n".join(lines))
 
     def _playing_key(self) -> str:
@@ -3159,7 +3099,7 @@ class BitChordApp(App):
             pass
         try:
             # Narrow terminals: drop the cover box so the text grid fits.
-            self.query_one("#cover-box").display = width >= 64 if width else True
+            self.query_one("#cover-box").display = width >= 70 if width else True
         except Exception:
             pass
         for table_id in ("#results", "#recent"):
@@ -3168,7 +3108,7 @@ class BitChordApp(App):
             except Exception:
                 continue
             title_w, artist_w, time_w = _home_table_widths(width or 100)
-            fixed = {"TITLE": title_w, "ARTIST": artist_w, "TIME": time_w}
+            fixed = {"ART": 5, "TITLE": title_w, "ARTIST": artist_w, "TIME": time_w}
             for column in table.columns.values():
                 label = str(column.label.plain) if hasattr(column.label, "plain") else str(column.label)
                 try:
@@ -3215,12 +3155,12 @@ class BitChordApp(App):
             except Exception:
                 cached = b""
             try:
-                art_widget.set_cover(cached or b"", seed=seed, cols=art_cols, rows=3)
+                art_widget.set_cover(cached or b"", seed=seed, cols=art_cols, rows=5)
             except Exception:
                 pass
             try:
                 self._pick_card_widgets[vid] = art_widget
-                self._pick_card_size[vid] = (art_cols, 3)
+                self._pick_card_size[vid] = (art_cols, 5)
             except Exception:
                 pass
             card = Vertical(
@@ -3236,7 +3176,7 @@ class BitChordApp(App):
             if getattr(track, "thumbnail", "") and not cached:
                 self.run_worker(lambda track=track: self._fetch_card_art(track), thread=True, exclusive=False)
             art_mod.debug_log(
-                f"home card vid={vid} cols={art_cols} rows=3 cached={len(cached)}"
+                f"home card vid={vid} cols={art_cols} rows=5 cached={len(cached)}"
                 f" thumb={bool(getattr(track, 'thumbnail', ''))}"
             )
 
@@ -3244,7 +3184,7 @@ class BitChordApp(App):
         seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
         data = _cover_bytes_for(track, seed)
         vid = str(getattr(track, "video_id", "") or track.cache_key)
-        cols, rows = (getattr(self, "_pick_card_size", {}) or {}).get(vid, (16, 3))
+        cols, rows = (getattr(self, "_pick_card_size", {}) or {}).get(vid, (16, 5))
         def _put() -> None:
             widgets = getattr(self, "_pick_card_widgets", {}) or {}
             w = widgets.get(vid)
@@ -3261,7 +3201,7 @@ class BitChordApp(App):
     def fill_home(self) -> None:
         recent = self.query_one("#recent", DataTable)
         if not recent.columns:
-            recent.add_columns("TITLE", "ARTIST", "TIME")
+            recent.add_columns("ART", "TITLE", "ARTIST", "TIME")
         recent.clear()
         self.home_tracks = []
         try:
@@ -3284,8 +3224,15 @@ class BitChordApp(App):
             _t = clean_text(track.title)
             if self._playing_key() == track.cache_key:
                 _t = "▶ " + _t
-            duration_text = format_duration(track.duration) if getattr(track, "duration", None) else ""
+            duration_text = format_duration(track.duration) if getattr(track, "duration", None) else "–:––"
+            try:
+                cover = store.cover_bytes(video)
+            except Exception:
+                cover = b""
+            seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+            thumb = (art_mod.render_url_bytes(cover, 5, 1, seed) if cover else art_mod.placeholder(seed, 5, 1)).rstrip()
             recent.add_row(
+                thumb,
                 _ellipsize_display(_t, title_w),
                 _ellipsize_display(clean_text(track.artist), artist_w),
                 duration_text,
@@ -3297,7 +3244,7 @@ class BitChordApp(App):
         recent.display = True
         try:
             width = max(30, int(self.size.width or 100) - 28)
-            self.query_one("#recent-title", Static).update(_rule("RECENTLY PLAYED", width))
+            self.query_one("#recent-title", Static).update(_rule("Recents", width))
         except Exception:
             pass
         self.query_one("#recent-title").display = True
@@ -3345,7 +3292,7 @@ class BitChordApp(App):
         self.quick_tracks = fresh
         try:
             width = max(30, int(self.size.width or 100) - 28)
-            self.query_one("#picks-title", Static).update(_rule("Recommended for you", width))
+            self.query_one("#picks-title", Static).update(_rule("Top Picks for You", width))
             self.query_one("#picks-title").display = True
             if title:
                 self.query_one("#picks-note", Static).update(f"  Made for you · {clean_text(title)}")
@@ -3792,26 +3739,30 @@ class BitChordApp(App):
             now.update(t)
         else:
             state = _player_status(snap) or "playing"
+            theme_name = getattr(self, "theme", "bitchord-mocha")
+            dim = theme_mod.color(theme_name, "dim")
+            accent = theme_mod.color(theme_name, "accent")
+            bg = theme_mod.color(theme_name, "bg")
             t = Text()
             t.append(clean_text(track.title or "unknown"), style="bold")
-            codec = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), getattr(snap, "quality", ""))
-            if codec:
-                t.append(f"  [ {clean_text(codec)} ]", style="dim")
-            bits = [clean_text(track.artist or "unknown artist"), state]
+            t.append("\n" + clean_text(track.artist or "unknown artist"), style=dim)
+            t.append("  ")
+            t.append(f" {state.upper()} ", style=f"bold {bg} on {accent}")
             if snap.cached:
-                bits.append("[cached]")
-            if snap.quality:
-                bits.append(clean_text(snap.quality))
+                t.append("  [cached]", style=dim)
+            codec = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), getattr(snap, "quality", ""))
+            quality = clean_text(snap.quality or codec or "")
+            if quality:
+                t.append(f"  {quality}", style=accent)
             if self.engine is not None:
                 label = getattr(self.engine, "source_label", None)
-                bits.append(clean_text(label() if callable(label) else "YouTube"))
+                t.append(f"  {clean_text(label() if callable(label) else 'YouTube')}", style=dim)
             if snap.upgrade_state == "asking":
-                bits.append("upgrading…")
+                t.append("  upgrading…", style=dim)
             elif snap.upgrade_state == "ready" and self.engine is not None and self.engine.upgrade_mode == "ask":
-                bits.append("upgrade ready · u")
-            t.append("\n" + " · ".join(bits), style="dim")
+                t.append("  upgrade ready · u", style=dim)
             now.update(t)
-        acc = self.dynamic_accent or "#cba6f7"
+        acc = self.dynamic_accent or theme_mod.color("bitchord-mocha", "accent")
         # ONE progress row only: elapsed | full-width bar | total.
         if getattr(self, "progress_text_box", None) is not None:
             try:
@@ -3873,7 +3824,7 @@ class BitChordApp(App):
             self.cover_art_bytes = b""
             self.cover_track_key = None
             if cover_box is not None and self._art_mode() != "none" and self._cover_art_on():
-                self._show_cover_seed(track, cols=16, rows=4)
+                self._show_cover_seed(track, cols=16, rows=8)
             self.run_worker(self._fetch_media, thread=True, exclusive=True, group="media")
             self._refresh_markers_now()
         if lyrics_box is not None:
@@ -3898,7 +3849,7 @@ class BitChordApp(App):
                 # selected lyrics style.
                 style, speed, _upcoming = _lyrics_style()
                 lyrics_box.update(_player_lyric_text(
-                    line, pos, self.dynamic_accent or "#cba6f7", style, speed,
+                    line, pos, self.dynamic_accent or theme_mod.color("bitchord-mocha", "accent"), style, speed,
                     playing=not snap.paused, now=time.monotonic(),
                 ))
             elif getattr(self, "lyrics_plain", ""):
@@ -3931,7 +3882,7 @@ class BitChordApp(App):
             return
         if self._art_mode() == "none" or not self._cover_art_on():
             try:
-                box.set_cover(b"", seed=self.cover_seed or "bitchord", cols=16, rows=4)
+                box.set_cover(b"", seed=self.cover_seed or "bitchord", cols=16, rows=8)
             except Exception:
                 pass
             return
@@ -4022,7 +3973,7 @@ class BitChordApp(App):
         if self.engine is None or self.engine.current is None or self.engine.current.cache_key != key:
             return
         track = self.engine.current
-        self._show_cover_bytes(data or b"", track, cols=16, rows=4)
+        self._show_cover_bytes(data or b"", track, cols=16, rows=8)
         self.cover_track_key = key
         # Text mirror for accent tests and the ascii cache.
         try:
@@ -4049,7 +4000,7 @@ class BitChordApp(App):
 
     def _apply_accent(self) -> None:
         """Push the dynamic accent into the live widgets."""
-        acc = self.dynamic_accent or "#cba6f7"
+        acc = self.dynamic_accent or theme_mod.color("bitchord-mocha", "accent")
         for selector in ("#player", "#nowplaying-box"):
             try:
                 widget = self.query_one(selector)
@@ -4389,9 +4340,9 @@ class BitChordApp(App):
             return
         if index == 0:
             self.action_go_home()
-        elif index == 1:
-            self.action_focus_search()
         elif index == 4:
+            self.action_focus_search()
+        elif index == 5:
             self.action_show_lyrics()
 
     def on_option_list_option_selected(self, event) -> None:
@@ -4400,13 +4351,15 @@ class BitChordApp(App):
         index = event.option_index
         if index == 0:
             self.action_go_home()
-        elif index == 1:
+        elif index == 4:
             self.action_focus_search()
-        elif index == 2:
-            self.action_show_queue()
+        elif index == 5:
+            self.action_show_lyrics()
+        elif index == 6:
+            self.action_show_settings()
         elif index == 3:
             self.action_go_home()
-            self.set_note("library: your history is on Home under Recently Played")
+            self.set_note("library: your history is on Home under Recents")
         elif index == 4:
             self.action_show_lyrics()
         elif index == 5:

@@ -64,10 +64,10 @@ class HomeSectionsTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = app.query_one("#recent")
             labels = [str(c.label.plain if hasattr(c.label, "plain") else c.label) for c in table.columns.values()]
-            self.assertEqual(labels, ["TITLE", "ARTIST", "TIME"])
+            self.assertEqual(labels, ["ART", "TITLE", "ARTIST", "TIME"])
             self.assertEqual(table.row_count, 2)
-            self.assertEqual(table.get_row_at(0)[2], format_duration(SONGS[1].duration))
-            self.assertEqual(table.get_row_at(1)[2], format_duration(SONGS[0].duration))
+            self.assertEqual(table.get_row_at(0)[3], format_duration(SONGS[1].duration))
+            self.assertEqual(table.get_row_at(1)[3], format_duration(SONGS[0].duration))
 
     async def test_recommendations_exclude_recent_songs(self) -> None:
         store.add_history(SONGS[0])
@@ -93,9 +93,9 @@ class HomeSectionsTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = app.query_one("#recent")
             title_w, artist_w, _ = _home_table_widths(80)
-            self.assertTrue(table.get_row_at(0)[0].endswith("…"))
-            self.assertLessEqual(lyrics_mod.display_width(table.get_row_at(0)[0]), title_w)
-            self.assertLessEqual(lyrics_mod.display_width(table.get_row_at(0)[1]), artist_w)
+            self.assertTrue(table.get_row_at(0)[1].endswith("…"))
+            self.assertLessEqual(lyrics_mod.display_width(table.get_row_at(0)[1]), title_w)
+            self.assertLessEqual(lyrics_mod.display_width(table.get_row_at(0)[2]), artist_w)
 
 
 if __name__ == "__main__":
