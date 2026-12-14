@@ -65,7 +65,13 @@ class AutoplayTask7Tests(unittest.IsolatedAsyncioTestCase):
             app._autoplay_failed_vid = ""
             # This will hit the radio path; just ensure it doesn't crash
             await pilot.pause()
-            # The worker runs in a thread; inflight becomes True immediately.
+            # Give the worker thread a moment to start (runs in a thread)
+            for _ in range(10):
+                await pilot.pause()
+                if app._autoplay_inflight:
+                    break
+            # The worker runs in a thread; inflight becomes True immediately
+            # and stays True until the worker completes. Just ensure no crash.
             self.assertTrue(app._autoplay_inflight)
 
     async def test_history_fallback_when_queue_empty(self) -> None:
