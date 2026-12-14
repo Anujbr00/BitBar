@@ -2407,15 +2407,12 @@ class SettingsScreen(ModalScreen):
 
     def _rows_for(self, cat: str):
         if cat == "Keybinds":
-            rows = [
-                ("kb_capture_hint", "Press enter on a key row, then press the new key", "Remap any action; conflicts are refused.", "info"),
-                ("kb_hint2", "Fixed keys: ctrl+q quit · esc back", "These keys cannot be remapped.", "info"),
-                ("kb_hint3", "Conflicting keys are refused", "A key can only do one action.", "info"),
-                ("kb_hint4", "Arrow keys move · enter captures", "Press enter, then press the new key.", "info"),
-                ("reset_keys_row", "Reset keys (ctrl+r)", "Restore all default keybinds.", "action"),
-            ]
+            # Instructions live in the footer (#settings-hint), so every
+            # row here is a real, selectable option.
+            rows = []
             for action, label in REMAP_ACTIONS:
                 rows.append((f"kb:{action}", label, f"Action: {action}.", "keybind"))
+            rows.append(("reset_keys_row", "Reset keys (ctrl+r)", "Restore all default keybinds.", "action"))
             return rows
         return list(self.ROWS.get(cat, []))
 
@@ -2433,7 +2430,12 @@ class SettingsScreen(ModalScreen):
     def _fill_table(self) -> None:
         table = self.query_one("#settings-table", DataTable)
         table.clear(columns=True)
-        table.add_columns("OPTION", "VALUE")
+        if self._cat == "Keybinds":
+            table.add_column("ACTION", width=28)
+            table.add_column("KEY", width=18)
+        else:
+            table.add_column("OPTION", width=30)
+            table.add_column("VALUE", width=26)
         skip: set[int] = set()
         for index, (row_id, label, desc, kind) in enumerate(self._rows_for(self._cat)):
             if kind == "info":
@@ -2451,11 +2453,13 @@ class SettingsScreen(ModalScreen):
                         eff = dict(app.keybinds)  # type: ignore[attr-defined]
                 except Exception:
                     pass
-                shown = f"‹ {_key_label(eff.get(action, ''))} ›"
+                shown = _key_label(eff.get(action, ""))
             elif kind == "text":
                 shown = "‹ set ›" if row_id == "addon" else f"‹ {self._value(row_id)} ›"
             elif kind == "info":
                 shown = "on" if row_id == "source_youtube" else "—"
+            elif row_id == "reset_keys_row":
+                shown = "ctrl+r"
             else:
                 shown = "›"
             opt = Text()
@@ -2474,6 +2478,14 @@ class SettingsScreen(ModalScreen):
         try:
             if table.cursor_row in skip:
                 table.move_cursor(row=self._first_selectable_row())
+        except Exception:
+            pass
+        try:
+            hint = self.query_one("#settings-hint", Static)
+            if self._cat == "Keybinds":
+                hint.update("  enter on a row, then press the new key · conflicts are refused · ctrl+q / esc are fixed")
+            else:
+                hint.update("  " + _settings_hints(store.load_keybinds()))
         except Exception:
             pass
         self._update_desc()
@@ -2812,12 +2824,13 @@ class BitChordApp(App):
     #np-progress { height: 1; }
     #np-viz { height: 1; color: #cba6f7; }
     #np-hint { height: 1; color: #6c7086; }
-    #settings-box { width: 80%; height: 80%; background: #1e1e2e; border: round #cba6f7; }
+    SettingsScreen { align: center middle; }
+    #settings-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
     #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
     #settings-right { width: 1fr; height: 100%; }
-    #settings-table { height: 1fr; background: #1e1e2e; } #settings-table > .datatable--cursor { height: 1; }
+    #settings-table { height: 1fr; background: #1e1e2e; scrollbar-gutter: stable; scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; } #settings-table > .datatable--cursor { height: 1; }
     #settings-table > .datatable--cursor { background: #cba6f7; color: #1e1e2e; text-style: bold; }
     #settings-desc { height: 1; color: #6c7086; padding: 0 1; }
     #settings-hint { height: 1; color: #45475a; }
