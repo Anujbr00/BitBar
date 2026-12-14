@@ -61,6 +61,21 @@ class LyricsScreenTests(unittest.IsolatedAsyncioTestCase):
             body = str(scr.query_one("#lyrics-body").render())
             self.assertTrue(body.strip(), "empty lyrics body")
 
+    async def test_reference_header_player_and_controls_are_present(self) -> None:
+        app = await self._app_with_double()
+        async with app.run_test(size=(110, 35)) as pilot:
+            await pilot.pause()
+            app.engine.play(SONGS[0])
+            scr = LyricsScreen(SONGS[0], app_ref=app, lines=list(LINES))
+            app.push_screen(scr)
+            await pilot.pause()
+            self.assertIn("BitChord · Lyrics", str(scr.query_one("#lyrics-screen-title").render()))
+            self.assertIn("YouTube", str(scr.query_one("#lyrics-header-source").render()))
+            self.assertIn("Daft Punk", str(scr.query_one("#lyrics-artist").render()))
+            self.assertIn("PLAYING", str(scr.query_one("#lyrics-meta").render()))
+            self.assertTrue(str(scr.query_one("#lyrics-progress").render()).strip())
+            self.assertIn("repeat", str(scr.query_one("#lyrics-controls").render()))
+
     async def test_cover_hidden_on_narrow(self) -> None:
         app = await self._app_with_double()
         async with app.run_test(size=(60, 30)) as pilot:
@@ -89,7 +104,7 @@ class SidebarSyncTests(unittest.IsolatedAsyncioTestCase):
             app._lyrics_loaded = True
             nav = app.query_one("#sidebar-nav")
             app._sidebar_programmatic = 0
-            event = SimpleNamespace(option_list=nav, option_index=4)
+            event = SimpleNamespace(option_list=nav, option_index=5)
             app.on_option_list_option_highlighted(event)
             await pilot.pause()
             await pilot.pause()
@@ -105,9 +120,9 @@ class SidebarSyncTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             nav = app.query_one("#sidebar-nav")
             app._set_sidebar_current("lyrics")
-            self.assertEqual(app._sidebar_programmatic, 4)
+            self.assertEqual(app._sidebar_programmatic, 5)
             before = app.screen
-            event = SimpleNamespace(option_list=nav, option_index=4)
+            event = SimpleNamespace(option_list=nav, option_index=5)
             app.on_option_list_option_highlighted(event)
             await pilot.pause()
             self.assertIs(app.screen, before)

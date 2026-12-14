@@ -1753,15 +1753,23 @@ class LyricsScreen(ModalScreen):
         self._cover_vid = ""
 
     def compose(self) -> ComposeResult:
-        title = clean_text(self.track.label()) if self.track else "Lyrics"
         with Vertical(id="lyrics-box"):
+            with Horizontal(id="lyrics-header"):
+                yield Static("♫ BitChord · Lyrics", id="lyrics-screen-title")
+                yield Static("", id="lyrics-header-source")
             with Horizontal(id="lyrics-top"):
                 yield CoverImage("", id="lyrics-cover", markup=False)
                 with Vertical(id="lyrics-head"):
-                    yield Static(f"  {title}", id="lyrics-title")
+                    yield Static(clean_text(self.track.title) if self.track else "Lyrics", id="lyrics-title")
+                    yield Static(clean_text(self.track.artist) if self.track else "", id="lyrics-artist")
+                    yield Static("", id="lyrics-meta")
                     yield Static("", id="lyrics-source")
             yield Static("", id="lyrics-body")
-            yield Static("  esc  close", id="lyrics-hint")
+            yield Static("", id="lyrics-viz")
+            with Vertical(id="lyrics-player"):
+                yield Static("", id="lyrics-progress")
+                yield Static("", id="lyrics-controls")
+            yield Static("↑↓ lyric context · space play/pause · n/p track · shift+←/→ seek · e EQ · esc back", id="lyrics-hint")
 
     def on_mount(self) -> None:
         self._apply_cover_width()
@@ -1771,6 +1779,7 @@ class LyricsScreen(ModalScreen):
 
     def on_resize(self, event) -> None:
         self._apply_cover_width()
+        self._refresh()
 
     def _apply_cover_width(self) -> None:
         try:
@@ -1821,14 +1830,18 @@ class LyricsScreen(ModalScreen):
         except Exception:
             pass
 
-    def _position(self) -> tuple[float, bool]:
-        app_ref = self.app_ref
-        engine = getattr(app_ref, "engine", None) if app_ref is not None else None
+    def _snapshot(self):
+        engine = getattr(self.app_ref, "engine", None) if self.app_ref is not None else None
         if engine is None:
-            return 0.0, False
+            return None
         try:
-            snap = engine.snapshot()
+            return engine.snapshot()
         except Exception:
+            return None
+
+    def _position(self) -> tuple[float, bool]:
+        snap = self._snapshot()
+        if snap is None:
             return 0.0, False
         try:
             offset = int(store.load_config().get("lyrics_offset", 0) or 0)
@@ -1853,18 +1866,34 @@ class LyricsScreen(ModalScreen):
             self._timer = None
 
     def _refresh(self) -> None:
+        snap = self._snapshot()
         pos, playing = self._position()
+        current = getattr(snap, "current", None) if snap is not None else None
+        if current is not None and str(getattr(current, "video_id", "") or "") != self._cover_vid:
+            self.track = current
+            self.lines = list(getattr(self.app_ref, "lyrics_lines", []) or [])
+            self.body = str(getattr(self.app_ref, "lyrics_plain", "") or "")
+            self.lyrics_source = str(getattr(self.app_ref, "lyrics_source", "") or "")
+            try:
+                self.query_one("#lyrics-title", Static).update(clean_text(current.title))
+                self.query_one("#lyrics-artist", Static).update(clean_text(current.artist))
+            except Exception:
+                pass
+            self._start_cover()
         style, speed, show_upcoming = _lyrics_style()
+        theme_name = getattr(self.app_ref, "theme", "bitchord-mocha")
         try:
             body_box = self.query_one("#lyrics-body", Static)
             cols = max(20, int(body_box.size.width or self.size.width or 80))
             rows = max(3, int(body_box.size.height or 9))
             if self.lines:
-                acc = getattr(self.app_ref, "dynamic_accent", theme_mod.color("bitchord-mocha", "accent")) or theme_mod.color("bitchord-mocha", "accent")
+                acc = getattr(self.app_ref, "dynamic_accent", theme_mod.color(theme_name, "accent")) or theme_mod.color(theme_name, "accent")
                 body_box.update(_lyrics_pane_text(
-                    self.lines, pos, rows, cols, acc,
+                    self.lines, pos, rows, cols, accent=acc,
                     style=style, speed=speed, show_upcoming=show_upcoming,
                     playing=playing, now=time.monotonic(), centered=True,
+                    dim=theme_mod.color(theme_name, "dim"),
+                    track=theme_mod.color(theme_name, "track"),
                 ))
                 typing_now = False
                 try:
@@ -1881,15 +1910,95 @@ class LyricsScreen(ModalScreen):
                 start = max(0, (len(shown) - rows) // 2) if len(shown) > rows else 0
                 for ln in shown[start:start + rows]:
                     w = lyrics_mod.display_width(ln)
-                    out.append(" " * max(0, (cols - w) // 2) + _truncate_display(ln, cols) + "\n", style=f"bold {theme_mod.color(getattr(self.app_ref, 'theme', 'bitchord-mocha'), 'text')}")
+                    left = max(0, (cols - w) // 2)
+                    out.append(" " * left + _truncate_display(ln, cols) + "\n", style=f"bold {theme_mod.color(theme_name, 'text')}")
                 body_box.update(out)
             else:
-                body_box.update(Text("no synced lyrics", style="dim"))
+                body_box.update(Text("No synced lyrics available", style=theme_mod.color(theme_name, "dim")))
         except Exception:
             pass
         try:
             src = self.lyrics_source or getattr(self.app_ref, "lyrics_source", "") or ""
-            self.query_one("#lyrics-source", Static).update(f"  {src}" if src else "")
+            self.query_one("#lyrics-source", Static).update(f"Lyrics · {src}" if src else "")
+        except Exception:
+            pass
+        self._refresh_transport(snap, pos, playing)
+
+    def _refresh_transport(self, snap, position: float, playing: bool) -> None:
+        theme_name = getattr(self.app_ref, "theme", "bitchord-mocha")
+        accent = theme_mod.color(theme_name, "accent")
+        bg = theme_mod.color(theme_name, "bg")
+        dim = theme_mod.color(theme_name, "dim")
+        track_color = theme_mod.color(theme_name, "track")
+        engine = getattr(self.app_ref, "engine", None) if self.app_ref is not None else None
+        track = getattr(snap, "current", None) if snap is not None else self.track
+        track = track or self.track
+        total = float(getattr(snap, "duration", 0) or (getattr(track, "duration", 0) if track else 0) or 0)
+        source_label = getattr(engine, "source_label", None) if engine is not None else None
+        source = clean_text(source_label() if callable(source_label) else "YouTube Music")
+        upgrade = str(getattr(engine, "upgrade_mode", "on") or "on").lower() if engine is not None else "on"
+        try:
+            self.query_one("#lyrics-header-source", Static).update(f"{source} · upgrade {upgrade}")
+        except Exception:
+            pass
+        try:
+            meta = Text()
+            state = _player_status(snap) if snap is not None else ""
+            if state:
+                meta.append(f" {state.upper()} ", style=f"bold {bg} on {accent}")
+            if snap is not None and getattr(snap, "cached", False):
+                meta.append("  cached", style=dim)
+            quality = clean_text(getattr(snap, "quality", "") or "") if snap is not None else ""
+            if not quality and snap is not None:
+                quality = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), "")
+            if quality:
+                meta.append(f"  {quality}", style=accent)
+            self.query_one("#lyrics-meta", Static).update(meta)
+        except Exception:
+            pass
+        try:
+            progress_widget = self.query_one("#lyrics-progress", Static)
+            width = max(8, int(progress_widget.size.width or self.size.width or 80))
+            time_w = 7
+            bar_w = max(4, width - time_w * 2 - 2)
+            bar = _progress_text(position, total, bar_w)
+            handle = bar.find("●")
+            line = Text()
+            line.append(format_duration(int(position)), style=dim)
+            line.append(" ")
+            if handle >= 0:
+                line.append(bar[:handle], style=accent)
+                line.append("●", style=accent)
+                line.append(bar[handle + 1:], style=track_color)
+            else:
+                line.append(bar, style=track_color)
+            line.append(" ")
+            line.append(format_duration(int(total)), style=dim)
+            progress_widget.update(line)
+        except Exception:
+            pass
+        try:
+            bars = max(8, min(24, int(self.size.width or 80) - 8))
+            self.query_one("#lyrics-viz", Static).update(
+                Text(_visualizer_text(bars, time.time(), playing, int(getattr(snap, "volume", 100) or 100)), style=accent)
+            )
+        except Exception:
+            pass
+        try:
+            volume = int(getattr(snap, "volume", 100) or 100) if snap is not None else 100
+            fill = max(0, min(10, round(volume / 130 * 10)))
+            preset = str(getattr(engine, "config", {}).get("eq", "flat")) if engine is not None else "flat"
+            repeat_on = bool(getattr(getattr(engine, "queue", None), "repeat", False))
+            controls = Text()
+            controls.append("shuffle   ◂◂   ", style=dim)
+            controls.append(" ▮▮ PAUSE " if playing else " ▶ PLAY ", style=f"bold {bg} on {accent}")
+            controls.append("   ▸▸   ", style=dim)
+            controls.append(f"repeat {'on' if repeat_on else 'off'}   ", style=dim)
+            controls.append("vol ", style=dim)
+            controls.append("━" * fill, style=accent)
+            controls.append("─" * (10 - fill) + f" {volume}   ", style=track_color)
+            controls.append(f"eq {extras.EQ_LABELS.get(preset, preset)}", style=dim)
+            self.query_one("#lyrics-controls", Static).update(controls)
         except Exception:
             pass
 
@@ -2777,11 +2886,17 @@ class BitChordApp(App):
     #settings-player, #sources-player { height: 1; color: $secondary; background: $panel; padding: 0 1; }
     #lyrics-box { width: 100%; height: 100%; background: $background; padding: 0 1; }
     #queue-box { width: 80%; height: 80%; background: $panel; border: round $accent; }
-    #lyrics-top { height: 7; }
+    #lyrics-header { height: 1; background: $panel; padding: 0 1; }
+    #lyrics-screen-title { width: 1fr; color: $primary; text-style: bold; }
+    #lyrics-header-source { width: auto; color: $secondary; text-align: right; }
+    #lyrics-top { height: 7; padding: 0 1; }
     #lyrics-cover { width: 14; height: 6; margin: 0 1 0 0; }
     #lyrics-head { width: 1fr; height: 100%; }
+    #lyrics-title { height: 1; color: $foreground; text-style: bold; }
+    #lyrics-artist { height: 1; color: $secondary; }
+    #lyrics-meta { height: 1; color: $primary; }
     #lyrics-source { height: 1; color: $secondary; }
-    #lyrics-body { height: 1fr; width: 100%; color: $foreground; padding: 0 2; }
+    #lyrics-body { height: 1fr; width: 100%; color: $foreground; padding: 0; }
     #lyrics-viz { height: 1; color: $primary; content-align: center middle; }
     #lyrics-player { height: 3; background: $panel; padding: 0 1; }
     #lyrics-progress { height: 1; width: 100%; }
