@@ -510,6 +510,17 @@ def _visualizer_text(width: int, when: float, playing: bool, volume: int = 100) 
     return "".join(blocks[lvl] for lvl in _spectrum_levels(max(1, int(width)), when, playing, volume))
 
 
+def _player_status(snap) -> str:
+    """playing / paused / buffering for the player panel."""
+    if snap is None or getattr(snap, "current", None) is None:
+        return ""
+    if getattr(snap, "paused", False):
+        return "paused"
+    if getattr(snap, "idle", False) and float(getattr(snap, "position", 0) or 0) <= 0.05:
+        return "buffering"
+    return "playing"
+
+
 def _seek_target(offset_x: float, widget_width: float, total: float) -> float | None:
     """Absolute seek position for a click on a progress bar, or None."""
     if not total or total <= 0 or not widget_width or widget_width <= 0:
@@ -1658,8 +1669,9 @@ class NowPlayingScreen(ModalScreen):
                 artist_line = Text()
                 if track is not None:
                     artist_line.append(clean_text(track.artist or ""), style="dim")
-                    if snap is not None and not snap.paused:
-                        artist_line.append("  playing", style="dim")
+                    status = _player_status(snap)
+                    if status:
+                        artist_line.append(f"  {status}", style="dim")
                 self.query_one("#np-artist", Static).update(artist_line)
                 play_label = "[ pause ]" if (snap is not None and not snap.paused) else "[ play ]"
                 self.query_one("#np-transport", Static).update(f"  |<  {play_label}  >|   space play/pause  n next  p prev")
@@ -2588,6 +2600,7 @@ class BitChordApp(App):
     .cover-blocks { width: 100%; height: 100%; }
     #lyrics { height: 1; color: #89b4fa; overflow: hidden hidden; }
     #player-main { width: 1fr; height: 100%; padding: 0 1; }
+    #player-main > Static { width: 100%; }
     #now { height: 2; color: #cdd6f4; overflow: hidden hidden; }
     #viz { height: 1; color: #cba6f7; overflow: hidden hidden; }
     #progress-row { height: 1; width: 100%; }
@@ -2943,6 +2956,11 @@ class BitChordApp(App):
             width = 0
         try:
             self.query_one("#sidebar").display = width >= 100 if width else True
+        except Exception:
+            pass
+        try:
+            # Narrow terminals: drop the cover box so the text grid fits.
+            self.query_one("#cover-box").display = width >= 64 if width else True
         except Exception:
             pass
         for table_id in ("#results", "#recent", "#picks", "#made"):
@@ -3552,7 +3570,7 @@ class BitChordApp(App):
             t.append("\nPress / to search, then enter on a song", style="dim")
             now.update(t)
         else:
-            state = "paused" if snap.paused else "playing"
+            state = _player_status(snap) or "playing"
             t = Text()
             t.append(clean_text(track.title or "unknown"), style="bold")
             codec = codec_label(getattr(snap, "codec_name", ""), getattr(snap, "samplerate", None), getattr(snap, "quality", ""))
@@ -3847,10 +3865,14 @@ class BitChordApp(App):
         volume = "▮" * filled + "▯" * (10 - filled)
         repeat = "on" if self.engine and self.engine.queue.repeat else "off"
         preset = str(self.engine.config.get("eq", "flat")) if self.engine else "flat"
+        if snap.queue_length:
+            queue_text = f"queue {max(1, snap.queue_index + 1)}/{snap.queue_length}"
+        else:
+            queue_text = "queue 0/0"
         line = (
             f"⏮  {play}  ⏭     vol {volume} {snap.volume:>3}     "
             f"eq {extras.EQ_LABELS.get(preset, preset)}     "
-            f"repeat {repeat}     {snap.queue_length} queued"
+            f"repeat {repeat}     {queue_text}"
         )
         if self.sleep_deadline is not None:
             left = extras.sleep_left(self.sleep_deadline, time.monotonic())
