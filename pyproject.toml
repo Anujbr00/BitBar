@@ -16,7 +16,7 @@ bitchord = "bitchord.cli:main"
 
 [project.optional-dependencies]
 # The full-screen interface (`bitchord tui`). The rest works without these.
-tui = ["textual>=8", "rich>=13", "pillow>=10", "wcwidth>=0.2", "ytmusicapi>=1.7", "syncedlyrics>=1.0"]
+tui = ["textual>=8", "rich>=13", "pillow>=10", "wcwidth>=0.2", "ytmusicapi>=1.7", "syncedlyrics>=1.0", "textual-image"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bitchord"]

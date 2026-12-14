@@ -27,6 +27,7 @@ DEFAULTS = {
     "compact_mode": "off",
     "gapless": "on",
     "cache_ahead": "on",
+    "autoplay": "on",
     "crossfade": "0",
     "normalization": "off",
     "lyrics_provider": "auto",
@@ -130,6 +131,8 @@ def set_config(key: str, value: str) -> None:
         raise ValueError("art_mode must be auto, blocks, kitty, sixel or none")
     if key == "lyrics_provider" and str(value).strip().lower() not in ("auto", "ytmusic", "syncedlyrics", "lrclib"):
         raise ValueError("lyrics_provider must be auto, ytmusic, syncedlyrics or lrclib")
+    if key == "autoplay" and str(value).strip().lower() not in ("on", "off", "true", "false", "1", "0", "yes", "no"):
+        raise ValueError("autoplay must be on or off")
     if key == "word_by_word" and str(value).strip().lower() not in ("on", "off"):
         raise ValueError("word_by_word must be on or off")
     if key == "keybinds":

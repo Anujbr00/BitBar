@@ -25,6 +25,8 @@ class Track:
     thumbnail: str = ""
     # False for rows from the Albums, Artists and Playlists tabs.
     playable: bool = True
+    # True for tracks added by autoplay similar-music radio.
+    autoplay: bool = False
 
     @property
     def url(self) -> str:
@@ -52,12 +54,13 @@ class Track:
     def from_dict(cls, data: dict) -> "Track":
         known = {
             f: data.get(f)
-            for f in ("video_id", "title", "artist", "album", "duration", "source", "quality", "thumbnail", "playable")
+            for f in ("video_id", "title", "artist", "album", "duration", "source", "quality", "thumbnail", "playable", "autoplay")
         }
         known["source"] = known["source"] or "ytmusic"
         known["quality"] = known["quality"] or ""
         known["thumbnail"] = known["thumbnail"] or ""
         known["playable"] = True if known["playable"] is None else bool(known["playable"])
+        known["autoplay"] = bool(known.get("autoplay") or False)
         if not known["video_id"] or not known["title"]:
             raise ValueError("track needs video_id and title")
         return cls(**known)
@@ -70,6 +73,7 @@ class Queue:
     tracks: list[Track] = field(default_factory=list)
     index: int = -1
     repeat: bool = False
+    repeat_one: bool = False
 
     def __len__(self) -> int:
         return len(self.tracks)
@@ -103,6 +107,8 @@ class Queue:
             return None
         if self.index + 1 < len(self.tracks):
             self.index += 1
+        elif self.repeat_one and 0 <= self.index < len(self.tracks):
+            pass
         elif self.repeat:
             self.index = 0
         else:
@@ -114,6 +120,8 @@ class Queue:
             return None
         if self.index > 0:
             self.index -= 1
+        elif self.repeat_one and 0 <= self.index < len(self.tracks):
+            pass
         elif self.repeat:
             self.index = len(self.tracks) - 1
         else:
@@ -142,6 +150,7 @@ class Queue:
             "tracks": [t.to_dict() for t in self.tracks],
             "index": self.index,
             "repeat": self.repeat,
+            "repeat_one": self.repeat_one,
         }
 
     @classmethod
@@ -152,7 +161,7 @@ class Queue:
                 tracks.append(Track.from_dict(item))
             except (ValueError, TypeError):
                 continue
-        queue = cls(tracks=tracks, index=int(data.get("index", -1)), repeat=bool(data.get("repeat", False)))
+        queue = cls(tracks=tracks, index=int(data.get("index", -1)), repeat=bool(data.get("repeat", False)), repeat_one=bool(data.get("repeat_one", False)))
         if queue.index >= len(tracks):
             queue.index = len(tracks) - 1
         return queue
