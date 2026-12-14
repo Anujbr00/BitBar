@@ -307,7 +307,17 @@ class CoverImage(Vertical):
     def on_resize(self) -> None:
         # Real protocol images must be re-sent at the new size. The
         # textual-image widget cleans up the old placement itself when
-        # it is removed and re-rendered.
+        # it is removed and re-rendered. Sync cols/rows from the real
+        # widget size first, so the image is never drawn at stale size.
+        try:
+            width = int(self.size.width or 0)
+            height = int(self.size.height or 0)
+        except Exception:
+            width = height = 0
+        if width > 0:
+            self._cols = width
+        if height > 0:
+            self._rows = height
         try:
             self._render_cover()
         except Exception:
@@ -638,7 +648,7 @@ def _lyrics_pane_text(
                         # Soft 2 Hz blink on the finished line.
                         cursor = ""
                 body = prefix + shown + cursor
-                if state["complete"] and is_last_chunk and playing and not blink_on:
+                if style == "typewriter" and state["complete"] and is_last_chunk and playing and not blink_on:
                     colour = _lerp_colour(accent, "#6c7086", 0.65)
                 else:
                     colour = accent
@@ -1451,8 +1461,6 @@ class NowPlayingScreen(ModalScreen):
         seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
         data = _cover_bytes_for(track, seed)
         def _put() -> None:
-            if getattr(self, "_cover_fetch_vid", "") == vid:
-                self._cover_fetch_vid = ""
             if self.track is not track:
                 return
             self._cover_data = data or b""
@@ -1645,7 +1653,7 @@ class NowPlayingScreen(ModalScreen):
 class LyricsScreen(ModalScreen):
     """Back-compatible plain lyrics panel (old two-argument form)."""
 
-    BINDINGS = [("escape", "close", "Close")]
+    BINDINGS = [Binding("escape", "close", "Close")]
 
     def __init__(self, track: Track | None, body: str = "", app_ref=None, lines=None) -> None:
         super().__init__()
@@ -1678,7 +1686,7 @@ class LyricsScreen(ModalScreen):
 class SleepScreen(ModalScreen):
     """Pick how long to keep playing; returns minutes, `"stop"` or None."""
 
-    BINDINGS = [("escape", "close", "Close")]
+    BINDINGS = [Binding("escape", "close", "Close")]
 
     def __init__(self, running: bool) -> None:
         super().__init__()
@@ -1744,10 +1752,10 @@ class QueueRow(Horizontal):
             cached = b""
         self._data = cached or b""
         try:
-            self.query_one(CoverImage).set_cover(self._data, seed=self._seed, cols=6, rows=2)
+            self.query_one(CoverImage).set_cover(self._data, seed=self._seed, cols=8, rows=3)
         except Exception:
             pass
-        if not self._data and (getattr(self.track, "thumbnail", "") or vid):
+        if not self._data and getattr(self.track, "thumbnail", ""):
             try:
                 self.run_worker(self._fetch, thread=True, exclusive=False)
             except Exception:
@@ -1758,7 +1766,7 @@ class QueueRow(Horizontal):
         def _put() -> None:
             self._data = data or b""
             try:
-                self.query_one(CoverImage).set_cover(self._data, seed=self._seed, cols=6, rows=2)
+                self.query_one(CoverImage).set_cover(self._data, seed=self._seed, cols=8, rows=3)
             except Exception:
                 pass
         try:
@@ -2888,10 +2896,14 @@ class BitChordApp(App):
         art_cols = max(6, min(16, card_w - 4))
         self._pick_card_widgets: dict[str, object] = {}
         self._pick_card_size: dict[str, tuple[int, int]] = {}
+        seen_vids: set[str] = set()
         for track in list(tracks)[:count]:
             art_widget = CoverImage("", classes="pick-card-art", markup=False)
             seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
             vid = str(getattr(track, "video_id", "") or track.cache_key)
+            if vid in seen_vids:
+                continue
+            seen_vids.add(vid)
             # Show cached real art at once; the gradient is only for the
             # time before the picture arrives. The slot is never empty.
             cached = b""
@@ -2918,7 +2930,7 @@ class BitChordApp(App):
                 holder.mount(card)
             except Exception:
                 pass
-            if getattr(track, "thumbnail", "") or cached:
+            if getattr(track, "thumbnail", "") and not cached:
                 self.run_worker(lambda track=track: self._fetch_card_art(track), thread=True, exclusive=False)
             art_mod.debug_log(
                 f"home card vid={vid} cols={art_cols} rows=3 cached={len(cached)}"

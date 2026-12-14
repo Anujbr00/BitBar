@@ -429,13 +429,19 @@ _GRAPHEME_RE = None
 # Viramas (the "halant" that joins two consonants). UAX #29 keeps the
 # virama with the first consonant but starts a new cluster at the next
 # one, so a conjunct like क्ष would type in two pieces. Merge those here.
-_VIRAMAS = "\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d4d\u0dca"
+_VIRAMAS = "\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d4d\u0dca\u1039\u17d2"
+_VIRAMA_SET = frozenset(_VIRAMAS)
+
+
+def _ends_with_linker(cluster: str) -> bool:
+    core = cluster.rstrip("\u200d")
+    return bool(core) and core[-1] in _VIRAMA_SET
 
 
 def _join_viramas(clusters: list[str]) -> list[str]:
     out: list[str] = []
     for cluster in clusters:
-        if out and cluster and out[-1].endswith(tuple(_VIRAMAS)):
+        if out and cluster and not cluster[0].isspace() and _ends_with_linker(out[-1]):
             out[-1] += cluster
         else:
             out.append(cluster)

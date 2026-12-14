@@ -237,3 +237,134 @@ forcing truecolor for known truecolor terminals (see above).
    and keep playing. Toggle it off in Settings; repeat-on must stop it.
 7. Resize the terminal and open Settings/palette over covers: images
    must redraw cleanly, no leftovers.
+
+## Round 3 — NEXT_TASK.md fixes (2026-12-14)
+
+This round supersedes the old Step 3 Now Playing notes above. Per the
+user's instruction no tests, screenshots or live playback were run in
+this session; everything below was verified by reading the code and by
+static import/compile checks only.
+
+### Item 1 — covers are never empty
+- Root cause of the gray Home boxes: `CoverImage` was a `Static`, and the
+  kitty/sixel image widget was mounted as its child. A `Static` is not a
+  container, so the child was never laid out and the slot stayed empty.
+- Fix: `CoverImage` is now a `Vertical` with an inner `Static` for the
+  half-blocks ("cover-blocks"). A real image is mounted as a sibling of
+  the blocks; the blocks are hidden while the image is up.
+- Fallback rules: real image (kitty/sixel) -> half-blocks from the bytes
+  -> smooth title-hash gradient. An empty slot, or a picture that renders
+  nothing, falls through to the gradient. While a Home card loads it
+  shows the gradient immediately, then swaps to the picture.
+- `BITCHORD_ART=kitty|sixel|blocks|none` now wins over Settings >
+  Appearance > Art mode for one run, and is never saved. Settings still
+  has `art_mode` (auto/kitty/sixel/blocks/none) and `cover_art` on/off.
+- Cell size: the terminal probe result is kept, and an unanswered query
+  uses 10x20 px instead of a zero/unknown size.
+- `BITCHORD_DEBUG=1` logs the probe (protocol, cell, tmux, colours), every
+  cover (mode, widget cell size, byte count, decode result, status
+  image/blocks/gradient) and Now Playing's cover/lyrics box sizes.
+
+### Item 2 — Now Playing rebuilt with fixed rows
+- Layout is one fixed stack: top area (cover + title + artist on the
+  left, lyrics + source on the right), then progress-with-knob, transport,
+  small visualiser, hint. Nothing is absolutely positioned and no row
+  shares space with another.
+- The cover fills exactly its 30-cell left column; the lyrics pane gets
+  the rest. Both are sized from their real widget boxes after layout and
+  on resize.
+- The cover is cleared/disposed on screen change so no image is left on
+  the terminal. The old full-screen "hazy" background is gone; only the
+  box gets the dark tint from the cover's dominant colour.
+- Lyrics: current line bright, bold, `▸` marker; past lines full and dim;
+  future lines very dim or hidden. Each row is padded to the pane width so
+  text cannot reflow. Source label is right-aligned at the bottom of the
+  lyrics column.
+- The old `Text.append(..., no_wrap=..., overflow=...)` call was a Rich
+  API error (swallowed by the surrounding try, which froze the title,
+  artist, progress and visualiser). Removed; those rows now update.
+
+### Item 3 — Settings > Keybinds cursor
+- Info rows are dim and excluded from keyboard navigation, page up/down
+  and mouse clicks (`_SettingsTable.skip_rows` + a `move_cursor` guard).
+- The screen opens on the first real keybind row, not the hint/reset rows.
+
+### Item 4 — Queue cover thumbnails
+- Replaced the `DataTable` queue with `QueueRow` widgets in a
+  `VerticalScroll`: each row has the same `CoverImage` widget and the same
+  fallback rules as the rest of the app. The current row shows `▶`, real
+  durations only, and autoplay rows keep the "— Autoplay —" separator and
+  tag. Enter plays the focused row; up/down move the cursor.
+
+### Item 5 — autoplay re-check
+- Verified the existing end-of-queue hook (fires at <=1 remaining):
+  radio -> related -> artist search, dedupe against the queue and the last
+  50 played, `autoplay=True` tagging, the Settings toggle, palette entry,
+  and repeat/repeat-one disabling it. No change was needed here.
+
+### Lyrics — typewriter style
+- `lyrics.py`: `graphemes()` splits with `regex` `\X` when available and a
+  Unicode-category fallback otherwise; virama conjuncts and Matras are
+  merged so Devanagari types whole (e.g. `क्षत्रिय` -> `क्ष · त्रि · य`),
+  Hangul jamo sequences and ZWJ/VS emoji stay whole. `typing_duration`,
+  `ease`, `reveal_count` and `typewriter_state` compute the shown length
+  from the playback position every frame: no typing timer, so seeking and
+  pausing show the correct state. Enhanced LRC word times type each word
+  in its own window. No word highlighting.
+- `tui.py`: fixed-row lyrics pane with wrap-before-typing, padding by
+  wcwidth, `▌` cursor at 2 Hz while typing, soft blink on the finished
+  line, `♪` for instrumental gaps. Styles: typewriter / fade-in / static.
+  The Now Playing timer runs at 30 fps only while a line is typing and
+  while playing, otherwise 10 fps.
+- Settings > Lyrics: "Lyrics style", "Typing speed" (auto/faster/slower),
+  "Show upcoming lines". Palette: "Cycle lyrics style".
+- The player-bar lyric line uses the same style helpers.
+
+### Tests and report
+- Added `tests/test_round3.py` (graphemes, typing bounds, word windows,
+  env art override, settings rows/start row).
+- Updated `tests/test_now_playing.py` to read the inner half-block widget
+  and the flexible cover height, and `tests/test_settings_step6.py` for the
+  new Lyrics rows (word_by_word is gone).
+- Per instruction the suite was not run. Run `pytest` yourself.
+
+### What to check on your real terminal
+1. Home cards and Queue (Shift+Q): every card/row shows art (or the title
+   gradient), never a gray box. Try `BITCHORD_ART=blocks`, `=kitty`,
+   `=sixel`, and Settings > Appearance > Art mode.
+2. Now Playing at 120x35 and 80x24: cover in its left box, title/artist/
+   progress/transport/visualiser/hint on separate rows, no overlap, no
+   glitch fragments at the right edge, no haze behind the screen.
+3. Play a song with synced lyrics: typewriter reveals from the playback
+   position; seeking/pausing is correct; `▌` while typing; `▸` on the
+   current line; source label bottom-right. Check a Devanagari song and a
+   wrapped long line at 80 columns.
+4. Settings > Keybinds opens on the first keybind; arrows/page keys never
+   stop on the dim info rows.
+5. Settings > Lyrics: cycle style/speed and toggle upcoming lines; palette
+   Ctrl+K -> "Cycle lyrics style".
+6. Autoplay still appends tagged songs when one is left, and stops with
+   the toggle/repeat.
+
+### Round 3 follow-up fixes (same day, after the commit above)
+
+Found by re-reading the Round 3 code; still no tests run, per instruction.
+
+- `LyricsScreen` and `SleepScreen` still used tuple-form `BINDINGS`;
+  converted to `Binding(...)` like every other screen.
+- Cover sizing: `CoverImage.on_resize` re-rendered at the cols/rows from
+  the last `set_cover` call, so a resized widget drew its image at the
+  old size. It now syncs cols/rows from the real widget size first.
+  Queue thumbnails were drawn at 6x2 inside an 8x3 box; now 8x3.
+- Per-track cover fetching: Now Playing reset its fetched-video guard on
+  completion, so a failed/empty fetch restarted on every resize; the
+  guard now sticks per video. Home pick cards no longer spawn a fetch
+  worker when the art is already cached, duplicate videos get one card,
+  and queue rows only fetch when the track has a thumbnail.
+- Graphemes: Devanagari conjuncts written with ZWJ after the virama
+  (e.g. क्‍ष) split in two, because the join check looked for a virama at
+  the very end of the previous cluster. The check now ignores a trailing
+  ZWJ, never merges across whitespace, and also covers the Myanmar and
+  Khmer linkers.
+- The finished-line dimming in the lyrics pane is now typewriter-only
+  (it also fired in static style).
