@@ -20,7 +20,7 @@ DEFAULTS = {
     "addon": "",
     # on: upgrade every song in the background. off: YouTube only. ask: wait for a key.
     "upgrade": "on",
-    "cover_art": "auto",
+    "cover_art": "on",
     "theme": "bitchord-mocha",
     "art_mode": "auto",
     "accent_mode": "dynamic",
@@ -130,8 +130,10 @@ def set_config(key: str, value: str) -> None:
         raise ValueError("upgrade must be on, off or ask")
     if key == "cover_art" and str(value).strip().lower() not in ("on", "off", "auto"):
         raise ValueError("cover_art must be on, off or auto")
-    if key == "art_mode" and str(value).strip().lower() not in ("on", "off", "blocks", "none", "auto", "kitty", "sixel"):
-        raise ValueError("art_mode must be auto, blocks, kitty, sixel or none")
+    if key == "art_mode" and str(value).strip().lower() not in ("on", "off", "auto", "kitty", "sixel", "iterm2", "blocks", "none"):
+        raise ValueError("art_mode must be auto, kitty, sixel, iterm2, blocks or off")
+    if key == "art_mode" and str(value).strip().lower() in ("off", "none"):
+        parsed = "none"
     if key == "lyrics_provider" and str(value).strip().lower() not in ("auto", "ytmusic", "syncedlyrics", "lrclib"):
         raise ValueError("lyrics_provider must be auto, ytmusic, syncedlyrics or lrclib")
     if key == "autoplay" and str(value).strip().lower() not in ("on", "off", "true", "false", "1", "0", "yes", "no"):

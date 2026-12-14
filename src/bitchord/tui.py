@@ -20,6 +20,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widgets import DataTable, Input, OptionList, ProgressBar, Static
+from textual.widget import Widget
 
 from . import addons
 from . import cache as cache_mod
@@ -162,7 +163,7 @@ def _probe_terminal_images() -> tuple[str, tuple[int, int]]:
         # The probe can fail while the terminal does support images. Trust
         # the environment detection before giving up.
         env_mode = art_mod.choose_art_mode("auto")
-        if env_mode in ("kitty", "sixel"):
+        if env_mode in ("kitty", "sixel", "iterm2"):
             protocol = env_mode
     _PROBED_PROTOCOL = protocol
     _PROBED_CELL = cell
@@ -176,26 +177,30 @@ def _probe_terminal_images() -> tuple[str, tuple[int, int]]:
 def effective_art_mode() -> str:
     """The renderer for this run: env override, setting, then the probe.
 
-    ``BITCHORD_ART=kitty|sixel|blocks|none`` wins over Settings > Appearance
-    > Art mode. The env override is for one run and is never saved.
+    ``BITCHORD_ART=kitty|sixel|iterm2|blocks|none`` wins over Settings >
+    Appearance > Art mode. The env override is for one run and is never saved.
     """
     env_art = str(os.environ.get("BITCHORD_ART", "")).strip().lower()
-    if env_art in ("kitty", "sixel", "blocks", "none"):
+    if env_art == "off":
+        env_art = "none"
+    if env_art in ("kitty", "sixel", "iterm2", "blocks", "none"):
         art_mod.debug_log(f"art mode from BITCHORD_ART={env_art}")
         return env_art
     try:
         raw = str(store.load_config().get("art_mode", "auto")).lower()
     except Exception:
         raw = "auto"
-    if raw == "none":
+    if raw in ("none", "off"):
         return "none"
-    if raw in ("kitty", "sixel", "blocks"):
+    if raw in ("kitty", "sixel", "iterm2", "blocks"):
         return raw
     probed, _cell = _probe_terminal_images()
     if probed == "kitty":
         return "kitty"
     if probed == "sixel" and not art_mod.in_tmux():
         return "sixel"
+    if probed == "iterm2" and not art_mod.in_tmux():
+        return "iterm2"
     return "blocks"
 
 
@@ -222,22 +227,22 @@ def _cover_bytes_for(track, seed: str = "") -> bytes:
     if not thumb:
         art_mod.debug_log(f"cover no-thumbnail vid={vid} seed={seed!r}")
         return b""
-    url = art_mod.hi_res_thumbnail(thumb)
-    data, status, error = art_mod.fetch_cover_bytes(url)
-    ok = art_mod.decode_ok(data) if data else False
-    art_mod.debug_log(
-        f"cover fetch url={url} status={status} bytes={len(data)} decode={ok}"
-        f" protocol={effective_art_mode()} colours={art_mod.colour_system_name()}"
-        + (f" error={error}" if error else "")
-    )
-    if data and ok:
-        try:
-            store.save_cover(vid, data)
-        except Exception:
-            pass
-        return data
-    if data and not ok:
-        art_mod.debug_log(f"cover undecodable vid={vid} bytes={len(data)}")
+    for url in art_mod.thumbnail_candidates(thumb):
+        data, status, error = art_mod.fetch_cover_bytes(url, rewrite=False)
+        ok = art_mod.decode_ok(data) if data else False
+        art_mod.debug_log(
+            f"cover fetch url={url} status={status} bytes={len(data)} decode={ok}"
+            f" protocol={effective_art_mode()} colours={art_mod.colour_system_name()}"
+            + (f" error={error}" if error else "")
+        )
+        if data and ok:
+            try:
+                store.save_cover(vid, data)
+            except Exception:
+                pass
+            return data
+        if data and not ok:
+            art_mod.debug_log(f"cover undecodable vid={vid} bytes={len(data)}")
     return b""
 
 
@@ -255,7 +260,9 @@ class CoverImage(Vertical):
     """
 
     def __init__(self, *args, seed: str = "", data: bytes = b"", markup: bool = False, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        child_widgets = [a for a in args if isinstance(a, Widget)]
+        initial_text = next((str(a) for a in args if isinstance(a, str) and a), "")
+        super().__init__(*child_widgets, **kwargs)
         self._seed = str(seed or "")
         self._data = bytes(data or b"")
         self._mode = effective_art_mode()
@@ -263,6 +270,8 @@ class CoverImage(Vertical):
         self._cols = 16
         self._rows = 4
         self._blocks = Static("", classes="cover-blocks", markup=False)
+        if initial_text:
+            self._pending_text = initial_text
 
     def compose(self) -> ComposeResult:
         yield self._blocks
@@ -330,7 +339,7 @@ class CoverImage(Vertical):
             self._dispose_image_widget()
             self._set_text("")
             return
-        if mode in ("kitty", "sixel") and self._data and art_mod.decode_ok(self._data):
+        if mode in ("kitty", "sixel", "iterm2") and self._data and art_mod.decode_ok(self._data):
             if self._mount_image_widget():
                 self._set_text("")
                 art_mod.debug_log(
@@ -382,6 +391,10 @@ class CoverImage(Vertical):
         try:
             if self._mode == "sixel":
                 from textual_image.widget import SixelImage as _W
+            elif self._mode == "iterm2":
+                # textual-image has no iTerm2-inline widget; AutoImage asks
+                # the terminal itself and falls back to half-cells there.
+                from textual_image.widget import AutoImage as _W
             else:
                 from textual_image.widget import TGPImage as _W
             widget = _W(pil)
@@ -413,7 +426,19 @@ class CoverImage(Vertical):
         if widget is None:
             return
         try:
-            widget.remove()
+            # Hide first: removal is scheduled, and a protocol image left
+            # visible for a frame leaves stray tick marks behind. This
+            # mirrors lastwave clearing inline images on screen change.
+            widget.styles.display = "none"
+        except Exception:
+            return
+        for _old in list(getattr(self, "_pick_card_widgets", {}).values()):
+            try:
+                _old._dispose_image_widget()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        try:
+            holder.remove_children()
         except Exception:
             pass
         try:
@@ -2054,8 +2079,8 @@ class SettingsScreen(ModalScreen):
         "Appearance": [
             ("theme", "Theme", "Colour theme.", "cycle"),
             ("accent_mode", "Accent", "Dynamic uses the cover colour.", "cycle"),
-            ("cover_art", "Cover art", "Auto, on or off. Auto picks kitty, sixel or blocks.", "cycle"),
-            ("art_mode", "Art mode", "How art is drawn (auto picks kitty, sixel or blocks).", "cycle"),
+            ("cover_art", "Cover art", "On, auto or off. Auto picks kitty, sixel, iTerm2 or blocks.", "cycle"),
+            ("art_mode", "Art mode", "How art is drawn (auto detects kitty, sixel, iTerm2 or blocks).", "cycle"),
             ("compact_mode", "Compact", "Tighter spacing.", "toggle"),
         ],
         "Lyrics": [
@@ -2290,8 +2315,10 @@ class SettingsScreen(ModalScreen):
             cur = str(cfg.get("accent_mode", "dynamic"))
             store.set_config("accent_mode", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
         elif row_id == "art_mode":
-            vals = ["auto", "kitty", "sixel", "blocks", "none"]
+            vals = ["auto", "kitty", "sixel", "iterm2", "blocks", "off"]
             cur = str(cfg.get("art_mode", "auto")).lower()
+            if cur == "none":
+                cur = "off"
             store.set_config("art_mode", vals[(vals.index(cur) + delta) % len(vals)] if cur in vals else vals[0])
             app = self._app()
             if hasattr(app, "_apply_art_mode"):

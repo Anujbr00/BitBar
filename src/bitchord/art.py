@@ -68,6 +68,20 @@ def hi_res_thumbnail(url: str, size: int = 544) -> str:
     return url
 
 
+def thumbnail_candidates(url: str) -> list[str]:
+    """Urls to try, best first: the hi-res rewrite, then the original.
+
+    A =w544 rewrite can 404 for artwork that only exists at other
+    sizes, so the fetch tries the hi-res url first and the track's own
+    thumbnail second instead of giving up entirely.
+    """
+    url = str(url or "")
+    if not url:
+        return []
+    hi = hi_res_thumbnail(url)
+    return [hi, url] if hi != url else [url]
+
+
 def url_cache_key(url: str) -> str:
     """Disk cache key: hash of the hi-res url."""
     return hashlib.sha256(hi_res_thumbnail(url).encode("utf-8", "ignore")).hexdigest()[:32]
@@ -303,13 +317,29 @@ def dominant_colour(pixels) -> str:
     return "#%02x%02x%02x" % tuple(min(255, int(v * 1.25) + 18) for v in best)
 
 
+def _fit_image(image, width: int, px_rows: int):
+    """Fit ``image`` inside width x px_rows keeping aspect, centred on black."""
+    from PIL import Image as _PILImage
+    src_w, src_h = image.size
+    if src_w <= 0 or src_h <= 0:
+        return _PILImage.new("RGB", (max(1, width), max(1, px_rows)), (0, 0, 0))
+    scale = min(width / src_w, px_rows / src_h)
+    new_w = max(1, round(src_w * scale)); new_h = max(1, round(src_h * scale))
+    resized = image.resize((new_w, new_h), _lanczos()) if (new_w, new_h) != (src_w, src_h) else image
+    if (new_w, new_h) == (width, px_rows):
+        return resized
+    canvas = _PILImage.new("RGB", (max(1, width), max(1, px_rows)), (0, 0, 0))
+    canvas.paste(resized, ((width - new_w) // 2, (px_rows - new_h) // 2))
+    return canvas
+
+
 def render_image(path: str, width: int, half_rows: int) -> Text | None:
     """One picture file -> half-block Text, exactly ``width`` by ``half_rows``.
 
-    The picture is resized to exactly (cell_width x cell_height*2) pixels.
-    One ``▀`` cell per pair: fg = top pixel, bg = bottom pixel. Every row
-    is emitted. Returns None only on a real failure, so callers can show
-    the gradient placeholder only while loading or on failure.
+    The picture is fitted inside the cell box keeping its aspect ratio
+    (Lanczos), centred on black padding, like lastwave fits an image
+    into its cell area. One ``▀`` cell per vertical pixel pair: fg =
+    top pixel, bg = bottom pixel. Returns None only on a real failure.
     """
     width = max(1, int(width)); px_rows = max(1, int(half_rows) * 2)
     image = _pil_image(path)
@@ -319,8 +349,8 @@ def render_image(path: str, width: int, half_rows: int) -> Text | None:
                 image = image.convert("RGB")
             except Exception:
                 pass
-            image = image.resize((width, px_rows), _lanczos())
-            pixels = [[image.getpixel((x, y)) for x in range(width)] for y in range(px_rows)]
+            fitted = _fit_image(image, width, px_rows)
+            pixels = [[fitted.getpixel((x, y)) for x in range(fitted.width)] for y in range(fitted.height)]
             text = render_pixels(pixels, width, half_rows)
             if len(text.plain.splitlines()) == half_rows:
                 return text
@@ -424,22 +454,42 @@ def terminal_supports_sixel(env=None) -> bool:
     return False
 
 
+def terminal_supports_iterm2(env=None) -> bool:
+    """iTerm.app (and compatible OSC 1337 hosts) by environment.
+
+    VS Code is excluded on purpose: it only guesses iTerm2 from its
+    name, and its xterm.js-based terminal shows nothing for it while
+    images are off, as lastwave's auto-protocol rules note.
+    """
+    env = os.environ if env is None else env
+    prog = str(env.get("TERM_PROGRAM", "")).lower()
+    if prog in ("iterm.app", "iterm2"):
+        return True
+    if prog == "vscode":
+        return False
+    if env.get("ITERM_SESSION_ID") or env.get("ITERM_PROFILE"):
+        return True
+    return False
+
+
 def choose_art_mode(mode: str, env=None) -> str:
-    """Pick the real renderer. auto -> kitty -> sixel -> blocks.
+    """Pick the real renderer. auto -> kitty -> iterm2 -> sixel -> blocks.
 
     In tmux, sixel/iTerm2 images vanish when text touches them, so auto
     falls to blocks unless kitty is present (kitty cells survive tmux).
-    Explicit modes are kept as the user asked.
+    Explicit modes are kept as the user asked. "off" means "none".
     """
     want = str(mode or "auto").lower()
-    if want == "none":
+    if want in ("none", "off"):
         return "none"
-    if want in ("kitty", "sixel", "blocks"):
+    if want in ("kitty", "sixel", "iterm2", "blocks"):
         return want
     if terminal_supports_kitty(env):
         return "kitty"
     if in_tmux(env):
         return "blocks"
+    if terminal_supports_iterm2(env):
+        return "iterm2"
     if terminal_supports_sixel(env):
         return "sixel"
     return "blocks"
@@ -457,13 +507,14 @@ def kitty_payload(data: bytes, width_cells: int = 0, height_cells: int = 0) -> s
     return f"\x1b_Ga=T,f=100{cols}{rows};{encoded}\x1b\\"
 
 
-def fetch_cover_bytes(url: str, timeout: float = 10) -> tuple[bytes, int, str]:
+def fetch_cover_bytes(url: str, timeout: float = 10, rewrite: bool = True) -> tuple[bytes, int, str]:
     """Download one URL. Returns (data, http_status, error_text).
 
     Status 0 means the request never got a reply (network error).
     The caller decides the fallback; this helper only reports.
+    With ``rewrite`` the url is upgraded to the hi-res thumbnail size.
     """
-    url = hi_res_thumbnail(str(url or ""))
+    url = hi_res_thumbnail(str(url or "")) if rewrite else str(url or "")
     if not url:
         return b"", 0, "empty url"
     try:

@@ -617,13 +617,13 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("\x1b", now_text)
 
     async def test_cover_art_setting_is_off_by_default(self) -> None:
-        # Step 1: default is now "auto" (show art, pick the best renderer).
-        self.assertEqual(store.DEFAULTS["cover_art"], "auto")
+        # Task 1: cover art is enabled by default.
+        self.assertEqual(store.DEFAULTS["cover_art"], "on")
         app = self.app()
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
             self.assertTrue(app._cover_art_on())
-            self.assertIn(app._art_mode(), ("kitty", "sixel", "blocks"))
+            self.assertIn(app._art_mode(), ("kitty", "sixel", "iterm2", "blocks"))
 
     async def test_now_playing_file_is_written_for_status(self) -> None:
         app = self.app()

@@ -56,8 +56,8 @@ class HalfBlockTests(unittest.TestCase):
 
 
 class CoverDefaultTests(unittest.TestCase):
-    def test_cover_art_defaults_to_auto(self) -> None:
-        self.assertEqual(store.DEFAULTS["cover_art"], "auto")
+    def test_cover_art_defaults_to_on(self) -> None:
+        self.assertEqual(store.DEFAULTS["cover_art"], "on")
 
     def test_cover_art_accepts_auto_on_off(self) -> None:
         for value in ("auto", "on", "off"):
@@ -67,8 +67,9 @@ class CoverDefaultTests(unittest.TestCase):
             store.set_config("cover_art", "maybe")
 
     def test_art_mode_accepts_auto_kitty_sixel_blocks_none(self) -> None:
-        for value in ("auto", "kitty", "sixel", "blocks", "none"):
+        for value in ("auto", "kitty", "sixel", "iterm2", "blocks", "none", "off"):
             store.set_config("art_mode", value)
+        self.assertEqual(store.load_config()["art_mode"], "none")
         with self.assertRaises(ValueError):
             store.set_config("art_mode", "hologram")
 

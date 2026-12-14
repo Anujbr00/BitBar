@@ -83,7 +83,7 @@ class HiResAndCacheTests(unittest.TestCase):
 class ModeAndDefaultTests(unittest.TestCase):
     def test_art_mode_default_auto_cover_auto(self):
         self.assertEqual(store.DEFAULTS["art_mode"], "auto")
-        self.assertEqual(store.DEFAULTS["cover_art"], "auto")
+        self.assertEqual(store.DEFAULTS["cover_art"], "on")
 
     def test_tmux_blocks_sixel_but_keeps_kitty(self):
         env = {"TERM": "xterm", "TERM_PROGRAM": "foot", "TMUX": "/tmp/sock,1,1"}
