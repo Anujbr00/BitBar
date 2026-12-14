@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import shlex
 import threading
 import time
@@ -29,6 +30,332 @@ from . import store, ytm
 from .queue import Queue, Track
 from . import art as art_mod
 from .ui import clean_text, codec_label, escape_markup, format_duration
+
+# -- terminal image support (Step 1) ----------------------------------------
+# Real pictures need one probe of the terminal *before* Textual takes over
+# stdin. We probe once, here, then reuse the answer for every cover.
+# Order: kitty graphics, then sixel, then half-blocks. In tmux, sixel is
+# skipped on purpose: tmux drops sixel images when other text touches the
+# same cells. Kitty graphics survive tmux through passthrough, so they
+# stay allowed. Set art_mode in Settings to force one method.
+_PROBED_PROTOCOL: str | None = None
+_PROBED_CELL = (10, 20)
+
+
+# Known truecolour terminals. If COLORTERM is unset they still get forced
+# to truecolor below: Rich otherwise drops to 256/16 colours and covers
+# quantise to a handful of saturated primaries.
+_TRUECOLOR_TERMS = (
+    "kitty", "wezterm", "alacritty", "ghostty", "contour", "foot",
+    "st", "xterm-ghostty", "iterm", "rio", "ptyxis",
+)
+_TRUECOLOR_PROGRAMS = {
+    "kitty", "wezterm", "alacritty", "ghostty", "contour", "foot",
+    "iTerm.app", "rio", "Ptyxis", "vscode",
+}
+
+
+def _track_from_watch(raw) -> Track | None:
+    """One ytmusicapi watch/related dict -> Track, or None."""
+    if not isinstance(raw, dict):
+        return None
+    vid = str(raw.get("videoId") or raw.get("video_id") or "")
+    title = str(raw.get("title") or "")
+    if not vid or not title:
+        return None
+    artist = ""
+    artists = raw.get("artists")
+    if isinstance(artists, list) and artists:
+        first = artists[0]
+        if isinstance(first, dict):
+            artist = str(first.get("name") or "")
+        else:
+            artist = str(first or "")
+    if not artist:
+        artist = str(raw.get("artist") or raw.get("author") or "")
+    thumb = ""
+    thumbs = raw.get("thumbnails") or raw.get("thumbnail")
+    if isinstance(thumbs, list) and thumbs:
+        t0 = thumbs[0]
+        thumb = str(t0.get("url") or "") if isinstance(t0, dict) else str(t0 or "")
+    elif isinstance(thumbs, str):
+        thumb = thumbs
+    elif isinstance(raw.get("thumbnail"), dict):
+        thumb = str((raw.get("thumbnail") or {}).get("url") or "")
+    duration: int | None = None
+    try:
+        dur = raw.get("duration")
+        if isinstance(dur, (int, float)) and dur:
+            duration = int(dur)
+        elif isinstance(dur, str) and dur:
+            parts = [int(p) for p in dur.split(":") if p]
+            duration = sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
+        elif raw.get("length"):
+            duration = int(raw["length"])
+    except Exception:
+        duration = None
+    return Track(video_id=vid, title=clean_text(title), artist=clean_text(artist), duration=duration, thumbnail=thumb)
+
+
+def _looks_truecolor(env: dict | None = None) -> bool:
+    """True when the terminal is known to do 24-bit colour."""
+    env = os.environ if env is None else env
+    ct = str(env.get("COLORTERM") or "").strip().lower()
+    if ct in ("truecolor", "24bit"):
+        return True
+    term = str(env.get("TERM") or "").lower()
+    prog = str(env.get("TERM_PROGRAM") or "")
+    if prog in _TRUECOLOR_PROGRAMS:
+        return True
+    if term in ("xterm-kitty", "xterm-ghostty", "wezterm", "alacritty", "ghostty"):
+        return True
+    # xterm-256color alone is not proof: many terminals set it and are
+    # 256 only. Only force via the program/term names above.
+    return any(name in term for name in ("kitty", "wezterm", "alacritty", "ghostty", "contour"))
+
+
+def _ensure_truecolor(env: dict | None = None) -> bool:
+    """Force truecolor when safe. Returns True if the env was changed.
+
+    Textual reads TEXTUAL_COLOR_SYSTEM once at import of its constants
+    module; setting it here (before the App is created) is the safe
+    point. Never overrides an explicit user choice.
+    """
+    env = os.environ if env is None else env
+    if env.get("TEXTUAL_COLOR_SYSTEM") not in (None, "", "auto"):
+        return False
+    if not _looks_truecolor(env):
+        return False
+    env["TEXTUAL_COLOR_SYSTEM"] = "truecolor"
+    try:
+        from textual import constants as _tc
+        object.__setattr__(_tc, "COLOR_SYSTEM", "truecolor")
+    except Exception:
+        pass
+    art_mod.debug_log("forced truecolor (known truecolor terminal, COLORTERM was unset)")
+    return True
+
+
+def _probe_terminal_images() -> tuple[str, tuple[int, int]]:
+    """Ask the terminal once. Returns (protocol, cell_pixels). Cached."""
+    global _PROBED_PROTOCOL, _PROBED_CELL
+    if _PROBED_PROTOCOL is not None:
+        return _PROBED_PROTOCOL, _PROBED_CELL
+    protocol = "blocks"
+    cell = (10, 20)
+    try:
+        from textual_image._terminal import probe_terminal
+        caps = probe_terminal()
+        cell = (int(caps.cell_size.width) or 10, int(caps.cell_size.height) or 20)
+        if caps.tgp:
+            protocol = "kitty"
+        elif caps.sixel and not art_mod.in_tmux():
+            protocol = "sixel"
+    except Exception as exc:
+        art_mod.debug_log(f"image probe failed: {exc!r}; falling back to blocks")
+    _PROBED_PROTOCOL = protocol
+    _PROBED_CELL = cell
+    art_mod.debug_log(
+        f"image probe protocol={protocol} cell={cell[0]}x{cell[1]} tmux={art_mod.in_tmux()}"
+        f" colours={art_mod.colour_system_name()}"
+    )
+    return protocol, cell
+
+
+def effective_art_mode() -> str:
+    """The renderer for this run: setting first, then the probe result."""
+    try:
+        raw = str(store.load_config().get("art_mode", "auto")).lower()
+    except Exception:
+        raw = "auto"
+    if raw == "none":
+        return "none"
+    if raw in ("kitty", "sixel", "blocks"):
+        return raw
+    probed, _cell = _probe_terminal_images()
+    if probed == "kitty":
+        return "kitty"
+    if probed == "sixel" and not art_mod.in_tmux():
+        return "sixel"
+    return "blocks"
+
+
+def _cover_bytes_for(track, seed: str = "") -> bytes:
+    """Cover bytes for one track: disk cache first, then the network.
+
+    Logs URL, HTTP status, byte count, decode result, protocol and colour
+    system when BITCHORD_DEBUG=1. Returns b"" on any failure. The hi-res
+    thumbnail (=w544-h544) is requested and the answer is cached on disk
+    keyed by video id.
+    """
+    vid = str(getattr(track, "video_id", "") or "")
+    try:
+        cached = store.cover_bytes(vid) if vid else b""
+    except Exception:
+        cached = b""
+    if cached:
+        art_mod.debug_log(
+            f"cover cache-hit vid={vid} bytes={len(cached)} decode={art_mod.decode_ok(cached)}"
+            f" protocol={effective_art_mode()} colours={art_mod.colour_system_name()}"
+        )
+        return cached
+    thumb = str(getattr(track, "thumbnail", "") or "")
+    if not thumb:
+        art_mod.debug_log(f"cover no-thumbnail vid={vid} seed={seed!r}")
+        return b""
+    url = art_mod.hi_res_thumbnail(thumb)
+    data, status, error = art_mod.fetch_cover_bytes(url)
+    ok = art_mod.decode_ok(data) if data else False
+    art_mod.debug_log(
+        f"cover fetch url={url} status={status} bytes={len(data)} decode={ok}"
+        f" protocol={effective_art_mode()} colours={art_mod.colour_system_name()}"
+        + (f" error={error}" if error else "")
+    )
+    if data and ok:
+        try:
+            store.save_cover(vid, data)
+        except Exception:
+            pass
+        return data
+    if data and not ok:
+        art_mod.debug_log(f"cover undecodable vid={vid} bytes={len(data)}")
+    return b""
+
+
+class CoverImage(Static):
+    """One cover picture. Real protocol image when the terminal allows it.
+
+    Kitty graphics and sixel go through textual-image widgets, which own
+    the terminal driver and clean up their images on unmount, resize and
+    scroll. Half-blocks are plain styled text and need no cleanup. The
+    widget never writes escape codes as text.
+    """
+
+    def __init__(self, *args, seed: str = "", data: bytes = b"", **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._seed = str(seed or "")
+        self._data = bytes(data or b"")
+        self._mode = effective_art_mode()
+        self._image_widget = None
+        self._cols = 16
+        self._rows = 4
+
+    # -- public API used by the app ---------------------------------------
+    def set_cover(self, data: bytes, seed: str = "", cols: int = 16, rows: int = 4) -> None:
+        """Show these cover bytes (or the gradient while none exist)."""
+        self._data = bytes(data or b"")
+        if seed:
+            self._seed = str(seed)
+        self._cols = max(1, int(cols)); self._rows = max(1, int(rows))
+        self._mode = effective_art_mode()
+        self._render_cover()
+
+    def set_seed(self, seed: str, cols: int = 16, rows: int = 4) -> None:
+        """Show the gradient placeholder for this title while loading."""
+        self.set_cover(b"", seed=seed, cols=cols, rows=rows)
+
+    def refresh_cover(self) -> None:
+        """Redraw after a resize or a screen switch (modal over the art)."""
+        self._render_cover()
+
+    def on_mount(self) -> None:
+        # Data may have been set before the widget was mounted.
+        if self._data or self._seed:
+            self._render_cover()
+
+    def on_resize(self) -> None:
+        # Real protocol images must be re-sent at the new size. The
+        # textual-image widget cleans up the old placement itself when
+        # it is removed and re-rendered.
+        try:
+            self._render_cover()
+        except Exception:
+            pass
+
+    # -- internals ---------------------------------------------------------
+    def _render_cover(self) -> None:
+        mode = self._mode
+        if mode == "none":
+            self._dispose_image_widget()
+            try:
+                super().update("")
+            except Exception:
+                pass
+            return
+        if mode in ("kitty", "sixel") and self._data and art_mod.decode_ok(self._data):
+            if self._mount_image_widget():
+                try:
+                    super().update("")
+                except Exception:
+                    pass
+                return
+        self._dispose_image_widget()
+        self._show_blocks()
+
+    def _show_blocks(self) -> None:
+        if self._data and art_mod.decode_ok(self._data):
+            text = art_mod.render_url_bytes(self._data, self._cols, self._rows, self._seed)
+        else:
+            text = art_mod.placeholder(self._seed, self._cols, self._rows)
+        try:
+            super().update(text)
+        except Exception:
+            pass
+
+    def _mount_image_widget(self) -> bool:
+        try:
+            from PIL import Image as PILImage
+            import io as _io
+        except Exception:
+            return False
+        try:
+            pil = PILImage.open(_io.BytesIO(self._data)).convert("RGB")
+        except Exception:
+            return False
+        widget = None
+        try:
+            if self._mode == "sixel":
+                from textual_image.widget import SixelImage as _W
+            else:
+                from textual_image.widget import TGPImage as _W
+            widget = _W(pil)
+        except Exception as exc:
+            art_mod.debug_log(f"image widget failed mode={self._mode}: {exc!r}")
+            return False
+        # Size the widget to the cells we were asked for.
+        try:
+            widget.styles.width = max(1, self._cols)
+            widget.styles.height = max(1, self._rows)
+        except Exception:
+            pass
+        self._dispose_image_widget()
+        self._image_widget = widget
+        try:
+            self.mount(widget)
+            return True
+        except Exception:
+            self._image_widget = None
+            return False
+
+    def _dispose_image_widget(self) -> None:
+        widget = self._image_widget
+        self._image_widget = None
+        if widget is None:
+            return
+        try:
+            widget.remove()
+        except Exception:
+            pass
+
+    def on_unmount(self) -> None:
+        self._dispose_image_widget()
+
+
+def _safe_probe() -> tuple[str, tuple[int, int]]:
+    try:
+        return _probe_terminal_images()
+    except Exception:
+        return "blocks", (10, 20)
 
 # -- themes ----------------------------------------------------------------
 # One dictionary per palette. Textual needs every colour as a string.
@@ -620,6 +947,7 @@ class CommandPaletteScreen(ModalScreen):
             ("Add to playlist", "A", "enqueue"),
             ("Shuffle queue", "S", "palette_shuffle"),
             ("Repeat", "r", "repeat"),
+            ("Toggle autoplay", "", "toggle_autoplay"),
             ("Volume up", "+", "volume_up"),
             ("Volume down", "-", "volume_down"),
             ("Settings", "", "show_settings"),
@@ -727,7 +1055,7 @@ class NowPlayingScreen(ModalScreen):
         title = clean_text(self.track.label()) if self.track else "Lyrics"
         with Vertical(id="nowplaying-box"):
             with Horizontal(id="np-top"):
-                yield Static("", id="np-cover", markup=False)
+                yield CoverImage("", id="np-cover", markup=False)
                 yield Static("", id="np-lyrics")
             yield Static(f"  {title}", id="np-title")
             yield Static("", id="np-artist")
@@ -740,26 +1068,60 @@ class NowPlayingScreen(ModalScreen):
         if self.track is not None:
             seed = f"{clean_text(self.track.title)} {clean_text(self.track.artist)}"
             cached = store.cover_bytes(self.track.video_id) if self.track.video_id else b""
-            art = art_mod.render_url_bytes(cached, 30, 15, seed) if cached else art_mod.placeholder(seed, 30, 15)
-            self.query_one("#np-cover", Static).update(art)
+            try:
+                self.query_one("#np-cover", CoverImage).set_cover(cached or b"", seed=seed, cols=30, rows=15)
+            except Exception:
+                try:
+                    self.query_one("#np-cover", CoverImage).update(
+                        art_mod.render_url_bytes(cached, 30, 15, seed) if cached else art_mod.placeholder(seed, 30, 15))
+                except Exception:
+                    pass
+            self._cover_vid = str(getattr(self.track, "video_id", "") or "")
+            self._cover_seed = seed
             self._apply_tint(cached or b"")
+            if not cached:
+                # Real cover may still be loading in the app worker.
+                try:
+                    self.run_worker(self._fetch_np_cover, thread=True, exclusive=True)
+                except Exception:
+                    pass
         self._refresh()
         self._timer = self.set_interval(0.1, self._refresh)
 
+    def _fetch_np_cover(self) -> None:
+        track = self.track
+        if track is None:
+            return
+        seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+        data = _cover_bytes_for(track, seed)
+        def _put() -> None:
+            if self.track is not track:
+                return
+            try:
+                self.query_one("#np-cover", CoverImage).set_cover(data or b"", seed=seed, cols=30, rows=15)
+            except Exception:
+                pass
+            self._apply_tint(data or b"")
+        try:
+            self.call_from_thread(_put)
+        except Exception:
+            pass
+
     def _apply_tint(self, data: bytes) -> None:
-        try:
-            pixels = art_mod.gradient_pixels("x", 8, 8) if not data else art_mod._pil_pixels(data)  # type: ignore[attr-defined]
-        except Exception:
-            pixels = []
+        """Tint the box from the cover's dominant colour (real bytes only)."""
         tint = "#1e1e2e"
-        try:
-            if pixels:
-                dom = art_mod.dominant_colour(pixels)
-                r, g, b = int(dom[1:3], 16), int(dom[3:5], 16), int(dom[5:7], 16)
-                # Darken the dominant colour so it can sit behind white text.
-                tint = "#%02x%02x%02x" % (r // 5 + 10, g // 5 + 10, b // 5 + 8)
-        except Exception:
-            tint = "#1e1e2e"
+        if data:
+            try:
+                pixels = art_mod._pil_pixels(data)  # type: ignore[attr-defined]
+            except Exception:
+                pixels = []
+            try:
+                if pixels:
+                    dom = art_mod.dominant_colour(pixels)
+                    r, g, b = int(dom[1:3], 16), int(dom[3:5], 16), int(dom[5:7], 16)
+                    tint = "#%02x%02x%02x" % (r // 5 + 10, g // 5 + 10, b // 5 + 8)
+            except Exception:
+                tint = "#1e1e2e"
         try:
             self.query_one("#nowplaying-box", Vertical).styles.background = tint
         except Exception:
@@ -784,9 +1146,17 @@ class NowPlayingScreen(ModalScreen):
         track = (snap.current if snap is not None else None) or self.track
         if track is not None and track is not self.track:
             self.track = track
+            self._cover_vid = str(getattr(track, "video_id", "") or "")
             try:
-                self.query_one("#np-cover", Static).update(
-                    art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 30, 15))
+                seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+                cached = store.cover_bytes(track.video_id) if getattr(track, "video_id", "") else b""
+                self.query_one("#np-cover", CoverImage).set_cover(cached or b"", seed=seed, cols=30, rows=15)
+                self._apply_tint(cached or b"")
+                if not cached:
+                    try:
+                        self.run_worker(self._fetch_np_cover, thread=True, exclusive=True)
+                    except Exception:
+                        pass
             except Exception:
                 pass
         position = float(snap.position) if snap is not None else 0.0
@@ -806,9 +1176,22 @@ class NowPlayingScreen(ModalScreen):
             if self.lyrics_lines:
                 current = lyrics_mod.current_lyric_index(self.lyrics_lines, pos)
                 cur = current if current is not None else 0
-                start = max(0, cur - 3)
-                end = min(len(self.lyrics_lines), start + 9)
-                start = max(0, end - 9)
+                # Smooth scroll: the window follows the current line one
+                # row at a time (no 9-line block jumps) and the active
+                # line gets its own two-row block so it reads bigger.
+                shown = 9
+                prev_top = getattr(self, "_np_top", None)
+                if prev_top is None:
+                    top = max(0, cur - 3)
+                else:
+                    top = int(prev_top)
+                    if cur < top:
+                        top = cur
+                    elif cur >= top + shown:
+                        top = cur - shown + 1
+                top = max(0, min(top, max(0, len(self.lyrics_lines) - shown)))
+                self._np_top = top
+                start, end = top, min(len(self.lyrics_lines), top + shown)
                 lines_out: list[str] = []
                 if getattr(self, "lyrics_source", ""):
                     lines_out.append(f"[dim]Lyrics \u00b7 {escape_markup(self.lyrics_source)}[/dim]")
@@ -818,19 +1201,19 @@ class NowPlayingScreen(ModalScreen):
                     if current is not None and i == current:
                         words = item.get("words") or []
                         if words:
-                            shown = " ".join(escape_markup(w) if float(t) <= pos else f"[dim]{escape_markup(w)}[/dim]" for t, w in words)
-                            lines_out.append(f"[bold {acc}]▸ {shown}[/bold {acc}]")
+                            shown_line = " ".join(escape_markup(w) if float(t) <= pos else f"[dim]{escape_markup(w)}[/dim]" for t, w in words)
                         else:
-                            lines_out.append(f"[bold {acc}]▸ {text}[/bold {acc}]")
+                            shown_line = text
+                        lines_out.append(f"[b {acc}]▸ {shown_line}[/b {acc}]")
+                        lines_out.append(f"[b {acc}]▸ {shown_line}[/b {acc}]")
                     elif current is not None and i < current:
                         lines_out.append(f"[dim]{text}[/dim]")
                     elif current is not None and i == current + 1:
                         lines_out.append(f"[dim]{text}[/dim]")
                     else:
                         lines_out.append(f"[#45475a]{text}[/#45475a]")
-                # Pad top so the current line sits in the middle of the box.
-                above = cur - start
-                pad = max(0, 4 - above)
+                above = (cur - start) if current is not None else 0
+                pad = max(0, 3 - above)
                 lyrics_box.update("\n" * pad + "\n".join(lines_out))
             elif self.plain_body:
                 src = escape_markup(self.lyrics_source) if getattr(self, "lyrics_source", "") else ""
@@ -988,10 +1371,23 @@ class QueueScreen(ModalScreen):
     def on_mount(self) -> None:
         table = self.query_one("#queue-table", DataTable)
         table.add_columns("#", "TITLE", "ARTIST", "TIME")
+        tagged: set[int] = set()
+        try:
+            tagged = set(getattr(self.queue_data, "_autoplay_positions", set()) or set())
+        except Exception:
+            pass
+        separator_shown = False
         for number, track in enumerate(self.queue_data.tracks, start=1):
             marker = "▶" if number - 1 == self.queue_data.index else " "
-            thumb = "\u2588\u2588" if getattr(track, "thumbnail", "") or (getattr(track, "video_id", "") and store.cover_bytes(str(track.video_id))) else "  "
-            table.add_row(marker + str(number), f"{thumb} {track.title}", track.artist, format_duration(track.duration) if track.duration else "")
+            is_auto = bool(getattr(track, "autoplay", False)) or (number - 1) in tagged
+            if is_auto and not separator_shown:
+                table.add_row("", "— Autoplay —", "", "", key=f"sep-{number}")
+                separator_shown = True
+            elif is_auto and separator_shown and False:
+                pass
+            suffix = "  [dim]autoplay[/dim]" if is_auto else ""
+            # Real durations only: no TIME value means the duration is unknown.
+            table.add_row(marker + str(number), f"{track.title}{suffix}", clean_text(track.artist), format_duration(track.duration) if track.duration else "")
         if self.queue_data.tracks:
             table.move_cursor(row=max(0, self.queue_data.index))
 
@@ -1120,6 +1516,7 @@ class SettingsScreen(ModalScreen):
         Binding("escape", "close", "Close"),
         Binding("ctrl+r", "reset_keys", "Reset keys", show=False),
         Binding("enter", "choose", "Change", show=False),
+        Binding("space", "toggle_row", "Toggle", show=False),
         Binding("left", "cycle_left", "Left", show=False),
         Binding("right", "cycle_right", "Right", show=False),
     ]
@@ -1130,6 +1527,7 @@ class SettingsScreen(ModalScreen):
             ("quality", "Quality", "Auto picks the best available stream.", "cycle"),
             ("gapless", "Gapless", "Start the next song with no gap.", "toggle"),
             ("cache_ahead", "Cache ahead", "Download the next song in the background.", "toggle"),
+            ("autoplay", "Autoplay similar music", "Keep playing similar songs when the queue runs out.", "toggle"),
             ("crossfade", "Crossfade", "Fade between songs (seconds).", "cycle"),
         ],
         "Sources": [
@@ -1252,7 +1650,7 @@ class SettingsScreen(ModalScreen):
             elif kind == "text":
                 shown = "‹ set ›" if row_id == "addon" else f"‹ {self._value(row_id)} ›"
             elif kind == "info":
-                shown = "—"
+                shown = "on" if row_id == "source_youtube" else "—"
             else:
                 shown = "›"
             opt = Text()
@@ -1398,6 +1796,13 @@ class SettingsScreen(ModalScreen):
         if row and row[3] == "cycle":
             self._cycle(row[0], 1)
 
+    def action_toggle_row(self) -> None:
+        if self._capturing:
+            return
+        row = self._current_row()
+        if row and row[3] == "toggle":
+            self._toggle_row(row[0])
+
     def action_choose(self) -> None:
         if self._capturing:
             return
@@ -1505,6 +1910,8 @@ class BitChordApp(App):
     CSS = """
     Screen { background: #1e1e2e; color: #cdd6f4; }
     #main { layout: horizontal; height: 100%; }
+    LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen, CommandPaletteScreen { align: center middle; }
+    #mood-chips { height: 3; }
     #sidebar { width: 22; height: 100%; background: #181825; padding: 1 1; border-right: round #313244; }
     #sidebar-brand { height: 2; color: #cba6f7; text-style: bold; padding: 0 1; }
     #sidebar-nav { height: auto; background: #181825; }
@@ -1520,7 +1927,9 @@ class BitChordApp(App):
     #search:focus { border: round #cba6f7; }
     #home-scroll { height: 1fr; margin: 0 2 0 2; }
     #home { height: auto; padding: 0 1 1 1; }
-    #mood-chips { height: 1; color: #cba6f7; padding: 0 0 1 0; }
+    #mood-chips { height: 3; color: #cba6f7; padding: 0 0 1 0; }
+    .mood-chip { width: auto; margin: 0 1 0 0; padding: 0 1; border: round #cba6f7; height: 3; }
+    .mood-chip:hover { background: #313244; }
     #greeting { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
     #picks-title, #recent-title, #made-title { height: 1; color: #6c7086; text-style: bold; padding: 1 0 0 0; }
     #picks-cards { height: 7; width: 100%; }
@@ -1552,10 +1961,10 @@ class BitChordApp(App):
     #controls { height: 1; color: #6c7086; overflow: hidden hidden; }
     #toast { height: 1; background: #181825; color: #a6e3a1; padding: 0 2; }
     #hints { height: 1; background: #181825; color: #45475a; padding: 0 2; }
-    LyricsScreen, NowPlayingScreen, QueueScreen, SleepScreen, CommandPaletteScreen { align: center middle; }
+    SettingsScreen { align: center middle; }
     #nowplaying-box { width: 90%; height: 90%; background: #1e1e2e; border: round #cba6f7; padding: 1 2; }
     #np-top { height: 17; }
-    #np-cover { width: 30; height: 100%; }
+    #np-cover { width: 30; height: 100%; min-height: 15; }
     #np-lyrics { width: 1fr; height: 100%; padding: 0 0 0 2; }
     #np-title { height: 1; color: #cdd6f4; text-style: bold; padding: 1 0 0 0; }
     #np-artist { height: 1; color: #6c7086; }
@@ -1563,7 +1972,7 @@ class BitChordApp(App):
     #np-progress { height: 1; }
     #np-viz { height: 1; color: #cba6f7; }
     #np-hint { height: 1; color: #6c7086; padding: 1 0 0 0; }
-    #settings-box { width: 96%; max-width: 110; height: 94%; max-height: 48; background: #1e1e2e; border: round #cba6f7; align: center middle; }
+    #settings-box { width: 80%; height: 80%; background: #1e1e2e; border: round #cba6f7; }
     #settings-main { height: 1fr; }
     #settings-cats { width: 18; height: 100%; background: #181825; border-right: round #313244; }
     #settings-cats > .option-list--option-highlighted { background: #cba6f7; color: #1e1e2e; text-style: bold; }
@@ -1658,8 +2067,16 @@ class BitChordApp(App):
         self._lyrics_loaded: bool = False
         self.cover_ascii: str = ""
         self.cover_art_text = None
+        self.cover_art_bytes: bytes = b""
+        self.cover_seed: str = ""
         self.dynamic_accent = "#cba6f7"
         self.cover_track_key: str | None = None
+        self._recent_video_ids: list[str] = []
+        self._autoplay_inflight: bool = False
+        self._autoplay_failed_vid: str = ""
+        self._autoplay_seed_vid: str = ""
+        self._autoplay_tagged: set[int] = set()
+        self._player_lyric_line: str = ""
         self.keybinds: dict[str, str] = dict(store.DEFAULT_KEYBINDS)
         # The YouTube Music filter tab: songs, videos, albums, artists or playlists.
         self.kind = "songs"
@@ -1700,7 +2117,7 @@ class BitChordApp(App):
                 yield Input(placeholder="/  Search songs, artists, albums…", id="search")
                 with VerticalScroll(id="home-scroll"):
                     with Vertical(id="home"):
-                        yield Static("Feel good · Romance · Relax · Energize · Party · Workout · Commute · Sad · Focus · Sleep", id="mood-chips")
+                        yield Horizontal(id="mood-chips")
                         yield Static("Good evening", id="greeting")
                         yield Static("JUMP BACK IN", id="picks-title")
                         yield Horizontal(id="picks-cards")
@@ -1716,7 +2133,7 @@ class BitChordApp(App):
                 yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
                 with Horizontal(id="player"):
                     with Vertical(id="cover-box"):
-                        yield Static("", id="cover", markup=False)
+                        yield CoverImage("", id="cover", markup=False)
                     with Vertical(id="player-main"):
                         yield Static("Nothing playing", id="now")
                         with Horizontal(id="progress-row"):
@@ -1751,7 +2168,8 @@ class BitChordApp(App):
         self.greeting_box = self.query_one("#greeting", Static)
         self.sidebar_sources_box = self.query_one("#sidebar-sources", Static)
         self.lyrics_box_main = self.query_one("#lyrics", Static)  # own row, never in art box
-        self.cover_box_main = self.query_one("#cover", Static)
+        self.cover_box_main = self.query_one("#cover", CoverImage)
+        self._build_mood_chips()
         self._update_greeting()
         self._update_sources()
         self.tagline = self.query_one("#tagline", Static)
@@ -1800,6 +2218,46 @@ class BitChordApp(App):
 
     def when(self, stamp: int) -> str:
         return time.strftime("%d %b %H:%M", time.localtime(stamp)) if stamp else ""
+
+    def _build_mood_chips(self) -> None:
+        """One clickable chip per mood, in a single row."""
+        try:
+            holder = self.query_one("#mood-chips", Horizontal)
+        except Exception:
+            return
+        try:
+            holder.remove_children()
+        except Exception:
+            pass
+        for mood in self.MOODS:
+            chip = Static(mood, classes="mood-chip", markup=False)
+            chip.data_mood = mood  # type: ignore[attr-defined]
+            try:
+                holder.mount(chip)
+            except Exception:
+                pass
+
+    def _show_cover_seed(self, track, cols: int = 16, rows: int = 4) -> None:
+        seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+        self.cover_seed = seed
+        self.cover_art_bytes = b""
+        box = getattr(self, "cover_box_main", None)
+        if box is not None and self._cover_art_on():
+            try:
+                box.set_seed(seed, cols=cols, rows=rows)
+            except Exception:
+                pass
+
+    def _show_cover_bytes(self, data: bytes, track, cols: int = 16, rows: int = 4) -> None:
+        seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
+        self.cover_seed = seed
+        self.cover_art_bytes = bytes(data or b"")
+        box = getattr(self, "cover_box_main", None)
+        if box is not None and self._cover_art_on():
+            try:
+                box.set_cover(self.cover_art_bytes, seed=seed, cols=cols, rows=rows)
+            except Exception:
+                pass
 
     def _update_greeting(self) -> None:
         hour = time.localtime().tm_hour
@@ -1865,9 +2323,13 @@ class BitChordApp(App):
         count = _card_count_for_width(term_w)
         self._pick_card_widgets: dict[str, object] = {}
         for track in list(tracks)[:count]:
-            art_widget = Static("", classes="pick-card-art", markup=False)
+            art_widget = CoverImage("", classes="pick-card-art", markup=False)
+            seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
             # Gradient only while loading; worker replaces it with real art.
-            art_widget.update(_gradient_card_pixels(track))
+            try:
+                art_widget.set_seed(seed, cols=16, rows=3)
+            except Exception:
+                pass
             vid = str(getattr(track, "video_id", "") or track.cache_key)
             try:
                 self._pick_card_widgets[vid] = art_widget
@@ -1887,16 +2349,20 @@ class BitChordApp(App):
                 self.run_worker(lambda track=track: self._fetch_card_art(track), thread=True, exclusive=False)
 
     def _fetch_card_art(self, track) -> None:
-        art = _card_art(track, 16, 3)
+        seed = f"{clean_text(getattr(track, 'title', ''))} {clean_text(getattr(track, 'artist', ''))}"
+        data = _cover_bytes_for(track, seed)
         vid = str(getattr(track, "video_id", "") or track.cache_key)
         def _put() -> None:
             widgets = getattr(self, "_pick_card_widgets", {}) or {}
             w = widgets.get(vid)
             if w is not None:
                 try:
-                    w.update(art)
+                    w.set_cover(data or b"", seed=seed, cols=16, rows=3)
                 except Exception:
-                    pass
+                    try:
+                        w.update(art_mod.render_url_bytes(data, 16, 3, seed) if data else _gradient_card_pixels(track))
+                    except Exception:
+                        pass
         self.call_from_thread(_put)
 
     def fill_home(self) -> None:
@@ -2115,6 +2581,236 @@ class BitChordApp(App):
             return None
         return self.tracks[self.results.cursor_row]
 
+    def _autoplay_on(self) -> bool:
+        """Autoplay is on unless off, and never while repeat is engaged."""
+        try:
+            cfg = store.load_config()
+        except Exception:
+            cfg = {}
+        val = str(cfg.get("autoplay", "on")).strip().lower()
+        if val in ("off", "false", "0", "no"):
+            return False
+        engine = getattr(self, "engine", None)
+        q = getattr(engine, "queue", None) if engine is not None else None
+        if q is not None and (getattr(q, "repeat", False) or getattr(q, "repeat_one", False)):
+            return False
+        return True
+
+    def action_toggle_autoplay(self) -> None:
+        try:
+            cfg = store.load_config()
+        except Exception:
+            cfg = {}
+        cur = str(cfg.get("autoplay", "on")).strip().lower()
+        nxt = "off" if cur not in ("off", "false", "0", "no") else "on"
+        try:
+            store.set_config("autoplay", nxt)
+        except Exception:
+            pass
+        self.set_note(f"autoplay {nxt}")
+
+    def _similar_tracks(self, track, limit: int = 25) -> list[Track]:
+        """Radio for one track: watch-playlist radio, then related, then search.
+
+        Tries each source once, in order. Raises nothing a caller cannot
+        handle: returns [] when everything fails."""
+        vid = str(getattr(track, "video_id", "") or "")
+        art_mod.debug_log(f"autoplay similar request vid={vid} title={track.title!r}")
+        # (a) ytmusicapi radio.
+        try:
+            from ytmusicapi import YTMusic as _YTM
+            client = _YTM()
+            watch = client.get_watch_playlist(videoId=vid, radio=True, limit=int(limit))
+            out: list[Track] = []
+            if isinstance(watch, dict):
+                for raw in (watch.get("tracks") or []):
+                    t = _track_from_watch(raw)
+                    if t is not None and t.video_id != vid:
+                        out.append(t)
+            art_mod.debug_log(f"autoplay radio returned {len(out)} tracks")
+            if out:
+                return out
+        except Exception as exc:
+            art_mod.debug_log(f"autoplay radio failed vid={vid}: {exc!r}")
+        # (b) related content, then artist search.
+        try:
+            from ytmusicapi import YTMusic as _YTM2
+            client = _YTM2()
+            rel = client.get_song_related(vid)
+            out = []
+            if isinstance(rel, dict):
+                for _key, section in rel.items():
+                    if not isinstance(section, dict):
+                        continue
+                    for raw in (section.get("contents") or section.get("tracks") or []):
+                        t = _track_from_watch(raw)
+                        if t is not None and t.video_id != vid:
+                            out.append(t)
+            art_mod.debug_log(f"autoplay related returned {len(out)} tracks")
+            if out:
+                return out
+        except Exception as exc:
+            art_mod.debug_log(f"autoplay related failed vid={vid}: {exc!r}")
+        try:
+            artist = clean_text(getattr(track, "artist", "") or "")
+            if artist:
+                search = getattr(self, "search_fn", None) or ytm.search
+                found = search(f"{artist} songs", limit=int(limit))
+                out = [t for t in (found or []) if t.video_id != vid]
+                art_mod.debug_log(f"autoplay search returned {len(out)} tracks")
+                return out
+        except Exception as exc:
+            art_mod.debug_log(f"autoplay search failed vid={vid}: {exc!r}")
+        return []
+
+    def _autoplay_remaining(self) -> int:
+        engine = getattr(self, "engine", None)
+        q = getattr(engine, "queue", None) if engine is not None else None
+        if q is None:
+            return 0
+        tracks = getattr(q, "tracks", []) or []
+        idx = int(getattr(q, "index", -1))
+        return max(0, len(tracks) - idx - 1)
+
+    def _maybe_autoplay(self) -> None:
+        """End-of-queue hook: fire once when ~1 song is left."""
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            return
+        track = engine.current
+        if track is None:
+            return
+        remaining = self._autoplay_remaining()
+        art_mod.debug_log(f"autoplay check remaining={remaining} on={self._autoplay_on()} inflight={self._autoplay_inflight}")
+        if remaining > 1:
+            return
+        if not self._autoplay_on():
+            return
+        if self._autoplay_inflight:
+            return
+        seed_vid = str(getattr(track, "video_id", "") or track.cache_key)
+        if self._autoplay_failed_vid == seed_vid:
+            return
+        self._autoplay_inflight = True
+        self._autoplay_seed_vid = seed_vid
+        try:
+            self.run_worker(self._autoplay_worker, thread=True, exclusive=False, group="autoplay")
+        except Exception:
+            self._autoplay_inflight = False
+
+    def _autoplay_worker(self) -> None:
+        """Worker: ask for similar songs, retry once, then apply on the UI thread."""
+        engine = getattr(self, "engine", None)
+        track = engine.current if engine is not None else None
+        # Manual queueing reseeds: prefer the newest user-added tail track.
+        seed_track = track
+        try:
+            q = engine.queue if engine is not None else None
+            if q is not None and getattr(q, "tracks", None):
+                tail = q.tracks[-1]
+                if not bool(getattr(tail, "autoplay", False)):
+                    seed_track = tail
+        except Exception:
+            pass
+        tracks: list[Track] = []
+        last_exc: Exception | None = None
+        for _attempt in range(2):
+            try:
+                tracks = self._similar_tracks(seed_track) if seed_track is not None else []
+            except Exception as exc:  # _similar_tracks already swallows; belt and braces
+                last_exc = exc
+                tracks = []
+            if tracks:
+                break
+        vid = str(getattr(seed_track, "video_id", "") or "") if seed_track is not None else ""
+        art_mod.debug_log(f"autoplay worker seed={vid} got={len(tracks)} exc={last_exc!r}")
+        try:
+            self.call_from_thread(self._apply_autoplay, vid, tracks)
+        except Exception:
+            self._autoplay_inflight = False
+
+    def _apply_autoplay(self, seed_vid: str, tracks) -> None:
+        self._autoplay_inflight = False
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            return
+        q = getattr(engine, "queue", None)
+        if q is None:
+            return
+        if not tracks:
+            self._autoplay_failed_vid = seed_vid
+            self.set_note("Autoplay: couldn't find similar songs")
+            return
+        # Dedupe against the queue and the last 50 played (history).
+        existing: set[str] = set()
+        for t in (getattr(q, "tracks", []) or []):
+            existing.add(str(getattr(t, "video_id", "") or ""))
+            existing.add(str(getattr(t, "cache_key", "") or ""))
+        try:
+            for entry in (store.load_history(limit=50) or []):
+                data = entry.get("track") or {}
+                v = str(data.get("video_id") or "")
+                if v:
+                    existing.add(v)
+                    self._recent_video_ids.append(v)
+        except Exception:
+            pass
+        existing.update(self._recent_video_ids[-50:])
+        fresh: list[Track] = []
+        for t in (tracks or []):
+            v = str(getattr(t, "video_id", "") or "")
+            if not v or v in existing or v == seed_vid:
+                continue
+            t.autoplay = True
+            fresh.append(t)
+            existing.add(v)
+            if len(fresh) >= 25:
+                break
+        if not fresh:
+            self._autoplay_failed_vid = seed_vid
+            self.set_note("Autoplay: couldn't find similar songs")
+            return
+        start = len(q.tracks)
+        for t in fresh[:25]:
+            q.add(t)
+        try:
+            tagged = set(getattr(q, "_autoplay_positions", set()) or set())
+        except Exception:
+            tagged = set()
+        for i in range(start, start + len(fresh[:25])):
+            tagged.add(i)
+        try:
+            q._autoplay_positions = tagged  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        self._autoplay_tagged.update(tagged)
+        self._autoplay_failed_vid = ""
+        art_mod.debug_log(f"autoplay applied {len(fresh)} tracks seed={seed_vid}")
+        # Prefetch the next stream with the existing cache-ahead logic.
+        try:
+            nxt = None
+            tracks_now = getattr(q, "tracks", []) or []
+            idx = int(getattr(q, "index", -1))
+            if 0 <= idx + 1 < len(tracks_now):
+                nxt = tracks_now[idx + 1]
+            if nxt is not None and str(store.load_config().get("cache_ahead", "on")).lower() == "on":
+                save = getattr(engine, "save_to_cache", None)
+                if callable(save):
+                    save(nxt)
+        except Exception:
+            pass
+
+    def _recent_ids(self) -> list[str]:
+        ids: list[str] = []
+        try:
+            for entry in (store.load_history(limit=50) or []):
+                v = str((entry.get("track") or {}).get("video_id") or "")
+                if v:
+                    ids.append(v)
+        except Exception:
+            pass
+        return ids
+
     def tick(self) -> None:
         engine = self.engine
         if engine is None:
@@ -2139,6 +2835,11 @@ class BitChordApp(App):
         if getattr(engine, "pending", None) is not None and getattr(engine, "upgrade_mode", "on") == "on":
             engine.apply_pending_upgrade()
             snap = engine.snapshot()
+        # Autoplay similar music: top up before the queue runs dry.
+        try:
+            self._maybe_autoplay()
+        except Exception:
+            pass
         note = engine.take_note()
         if note:
             self.set_note(note)
@@ -2237,6 +2938,7 @@ class BitChordApp(App):
             self._lyrics_loaded = False
             self.cover_ascii = ""
             self.cover_art_text = None
+            self.cover_art_bytes = b""
             self.cover_track_key = None
             if lyrics_box is not None:
                 lyrics_box.update("")
@@ -2250,30 +2952,40 @@ class BitChordApp(App):
             self._lyrics_loaded = False
             self.cover_ascii = ""
             self.cover_art_text = None
+            self.cover_art_bytes = b""
             self.cover_track_key = None
             if cover_box is not None and self._art_mode() != "none" and self._cover_art_on():
-                cover_box.update(art_mod.placeholder(f"{clean_text(track.title)} {clean_text(track.artist)}", 16, 4))
+                self._show_cover_seed(track, cols=16, rows=4)
             self.run_worker(self._fetch_media, thread=True, exclusive=True, group="media")
             self._refresh_markers_now()
         if lyrics_box is not None:
             if not self._lyrics_loaded:
                 lyrics_box.update("[dim]loading lyrics…[/dim]")
+                self._player_lyric_line = ""
             elif self.lyrics_lines:
                 try:
                     offset = int(store.load_config().get("lyrics_offset", 0) or 0)
                 except Exception:
                     offset = 0
                 src = getattr(self, "lyrics_source", "") or ""
-                head = f"[dim]Lyrics \u00b7 {escape_markup(src)}[/dim]\n" if src else ""
-                lyrics_box.update(head + lyrics_mod.render_lyrics(self.lyrics_lines, snap.position + offset))
+                pos = snap.position + offset
+                idx = lyrics_mod.current_lyric_index(self.lyrics_lines, pos) if hasattr(lyrics_mod, "current_lyric_index") else None
+                line_text = ""
+                if idx is not None and 0 <= int(idx) < len(self.lyrics_lines):
+                    line_text = str(self.lyrics_lines[int(idx)].get("text") or "")
+                self._player_lyric_line = line_text
+                # One synced lyric line under the progress bar (step 2).
+                lyrics_box.update(escape_markup(line_text))
             elif getattr(self, "lyrics_plain", ""):
                 src = getattr(self, "lyrics_source", "") or ""
                 head = f"[dim]Lyrics (unsynced) \u00b7 {escape_markup(src)}[/dim]\n" if src else "[dim]Lyrics (unsynced)[/dim]\n"
                 lyrics_box.update(head + escape_markup(self.lyrics_plain[:3000]))
+                self._player_lyric_line = ""
             else:
                 lyrics_box.update("[dim]no synced lyrics[/dim]")
-        if cover_box is not None and self.cover_art_text is not None and self._cover_art_on():
-            cover_box.update(self.cover_art_text)
+                self._player_lyric_line = ""
+        if cover_box is not None and self.cover_art_bytes and self._cover_art_on():
+            pass
 
     def _refresh_markers_now(self) -> None:
         try:
@@ -2285,18 +2997,23 @@ class BitChordApp(App):
             pass
 
     def _art_mode(self) -> str:
-        engine = getattr(self, "engine", None)
-        config = engine.config if engine is not None else store.load_config()
-        raw = str(config.get("art_mode", "auto")).lower()
-        return art_mod.choose_art_mode(raw)
+        """The renderer for this run (probed once, then reused)."""
+        return effective_art_mode()
 
     def _apply_art_mode(self) -> None:
-        if getattr(self, "cover_box_main", None) is None:
+        box = getattr(self, "cover_box_main", None)
+        if box is None:
             return
         if self._art_mode() == "none" or not self._cover_art_on():
-            self.cover_box_main.update("")
-        elif self.cover_art_text is not None:
-            self.cover_box_main.update(self.cover_art_text)
+            try:
+                box.set_cover(b"", seed=self.cover_seed or "bitchord", cols=16, rows=4)
+            except Exception:
+                pass
+            return
+        try:
+            box.refresh_cover()
+        except Exception:
+            pass
 
     def _cover_art_on(self) -> bool:
         """True when art may show. cover_art: auto/on show it, off hides it."""
@@ -2309,6 +3026,7 @@ class BitChordApp(App):
         return str(cfg.get("cover_art", "auto")).lower() != "off"
 
     def _fetch_media(self) -> None:
+        """Worker: lyrics for the current song, then its cover bytes."""
         track = self.engine.current if self.engine is not None else None
         if track is None:
             return
@@ -2318,13 +3036,12 @@ class BitChordApp(App):
             result = lyrics_mod.find_lyrics(track)
         except lyrics_mod.LyricsError:
             result = None
+        source = ""
+        plain_body = ""
         if result:
             synced = result.get("syncedLyrics")
             if synced:
                 lines = lyrics_mod.parse_synced(synced)
-        source = ""
-        plain_body = ""
-        if result:
             source = str(result.get("provider") or result.get("source") or "")
             plain_body = str(result.get("plainLyrics") or "")
             if not lines and plain_body and result.get("_plain_only"):
@@ -2342,25 +3059,10 @@ class BitChordApp(App):
         self.call_from_thread(self._apply_lyrics, key, lines)
         if not self._cover_art_on():
             return
-        cached = store.cover_bytes(track.video_id) if track.video_id else b""
         seed = f"{clean_text(track.title)} {clean_text(track.artist)}"
-        if cached:
-            self.call_from_thread(self._apply_cover, key, art_mod.render_url_bytes(cached, 16, 4, seed))
-            return
-        if track.thumbnail:
-            import urllib.request as _urlreq
-            try:
-                request = _urlreq.Request(art_mod.hi_res_thumbnail(track.thumbnail), headers={"User-Agent": "bitchord-cli"})
-                with _urlreq.urlopen(request, timeout=10) as response:
-                    data = response.read()
-                if data:
-                    store.save_cover(track.video_id, data)
-                art = art_mod.render_url_bytes(data, 16, 4, seed) if data else art_mod.placeholder(seed, 16, 4)
-            except Exception:
-                art = art_mod.placeholder(seed, 16, 4)
-        else:
-            art = art_mod.placeholder(seed, 16, 4)
-        self.call_from_thread(self._apply_cover, key, art)
+        data = _cover_bytes_for(track, seed)
+        self.cover_bytes_pending = data
+        self.call_from_thread(self._apply_cover_bytes, key, data, seed)
 
     def _apply_lyrics(self, key: str, lines: list[dict]) -> None:
         if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
@@ -2370,34 +3072,62 @@ class BitChordApp(App):
             self._lyrics_loaded = True
 
     def _apply_cover(self, key: str, art) -> None:
-        if self.engine is not None and self.engine.current is not None and self.engine.current.cache_key == key:
-            self.cover_art_text = art
-            self.cover_ascii = str(art.plain) if hasattr(art, "plain") else ""
-            self.cover_track_key = key
+        """Compatibility: tests pass styled Text. Bytes stay the truth."""
+        try:
+            plain = str(getattr(art, "plain", "") or "")
+        except Exception:
+            plain = ""
+        self.cover_art_text = art
+        self.cover_ascii = plain
+        self.cover_track_key = key
+        try:
+            mode = str(store.load_config().get("accent_mode", "dynamic")).lower()
+            if mode == "dynamic" and self.engine is not None and isinstance(getattr(self.engine, "config", None), dict) and "accent_mode" in self.engine.config:
+                mode = str(self.engine.config.get("accent_mode", "dynamic")).lower()
+        except Exception:
+            mode = "dynamic"
+        if mode == "dynamic":
+            acc = self._accent_from_text(art)
+            if acc:
+                self.dynamic_accent = acc
+                self._apply_accent()
+        if getattr(self, "cover_box_main", None) is not None and self._cover_art_on():
             try:
-                # Store first: the test engine carries {} so its own config
-                # would hide a saved "fixed" choice forever.
-                mode = str(store.load_config().get("accent_mode", "dynamic")).lower()
-                if mode == "dynamic" and self.engine is not None and isinstance(getattr(self.engine, "config", None), dict) and "accent_mode" in self.engine.config:
-                    mode = str(self.engine.config.get("accent_mode", "dynamic")).lower()
-            except Exception:
-                mode = "dynamic"
-            if mode == "dynamic":
-                acc = self._accent_from_text(art)
-                if acc:
-                    self.dynamic_accent = acc
-                    self._apply_accent()
-            if getattr(self, "cover_box_main", None) is not None and self._cover_art_on():
                 self.cover_box_main.update(art or "")
+            except Exception:
+                pass
+
+    def _apply_cover_bytes(self, key: str, data: bytes, seed: str = "") -> None:
+        if self.engine is None or self.engine.current is None or self.engine.current.cache_key != key:
+            return
+        track = self.engine.current
+        self._show_cover_bytes(data or b"", track, cols=16, rows=4)
+        self.cover_track_key = key
+        # Text mirror for accent tests and the ascii cache.
+        try:
+            self.cover_art_text = art_mod.render_url_bytes(
+                self.cover_art_bytes, 16, 4, seed or self.cover_seed
+            ) if self.cover_art_bytes else art_mod.placeholder(seed or self.cover_seed, 16, 4)
+        except Exception:
+            self.cover_art_text = None
+        try:
+            self.cover_ascii = str(self.cover_art_text.plain) if self.cover_art_text is not None else ""
+        except Exception:
+            self.cover_ascii = ""
+        try:
+            mode = str(store.load_config().get("accent_mode", "dynamic")).lower()
+            if mode == "dynamic" and self.engine is not None and isinstance(getattr(self.engine, "config", None), dict) and "accent_mode" in self.engine.config:
+                mode = str(self.engine.config.get("accent_mode", "dynamic")).lower()
+        except Exception:
+            mode = "dynamic"
+        if mode == "dynamic":
+            acc = self._accent_from_text(self.cover_art_text) if self.cover_art_text is not None else ""
+            if acc:
+                self.dynamic_accent = acc
+                self._apply_accent()
 
     def _apply_accent(self) -> None:
-        """Push the dynamic accent into the live widgets.
-
-        The border, progress handle, selected rows and the Now Playing
-        marker all read ``self.dynamic_accent``. Textual CSS does not take
-        a runtime colour by itself, so we set the styles that matter here
-        and let the next draw pick the colour up.
-        """
+        """Push the dynamic accent into the live widgets."""
         acc = self.dynamic_accent or "#cba6f7"
         for selector in ("#player", "#nowplaying-box"):
             try:
@@ -2602,6 +3332,9 @@ class BitChordApp(App):
         if track is None or self.engine is None:
             return
         self.engine.enqueue(track)
+        # Manual queueing reseeds autoplay from this track if it is at the tail.
+        self._autoplay_seed_vid = str(getattr(track, "video_id", "") or "")
+        self._autoplay_failed_vid = ""
         self.set_note(f"added {track.label()} to the queue")
 
     def action_next_theme(self) -> None:
@@ -2737,6 +3470,10 @@ class BitChordApp(App):
             if wid == "mood-chips":
                 self.action_mood()
                 return
+            mood = getattr(getattr(event, "widget", None), "data_mood", "")
+            if mood:
+                self.action_mood(str(mood))
+                return
             if wid in ("player", "cover-box", "cover", "now", "player-main", "controls", "progress-text", "lyrics"):
                 self.action_open_player()
         except Exception:
@@ -2754,6 +3491,12 @@ class BitChordApp(App):
     def on_resize(self, event) -> None:
         self._update_greeting()
         self._apply_width_rules()
+        try:
+            cover = getattr(self, "cover_box_main", None)
+            if cover is not None:
+                cover.refresh_cover()
+        except Exception:
+            pass
 
     def on_unmount(self) -> None:
         store.clear_now()
@@ -2763,6 +3506,7 @@ class BitChordApp(App):
 
 def run(query: str | None = None, sleep_minutes: int | None = None, upgrade: bool = True) -> int:
     """Start the interface. Returns the process exit code."""
+    _ensure_truecolor()
     BitChordApp(query=query, sleep_minutes=sleep_minutes, upgrade=upgrade).run()
     return 0
 

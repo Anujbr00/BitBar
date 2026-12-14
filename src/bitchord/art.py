@@ -27,6 +27,34 @@ HEADERS = {"User-Agent": "bitchord-cli"}
 _THUMB_SIZE_RE = re.compile(r"=w\d+-h\d+([-\w]*)$")
 
 
+def debug_log(message: str) -> None:
+    """Write one line to ~/.cache/bitchord/doctor.log when BITCHORD_DEBUG=1.
+
+    The app never prints this to the terminal. A failure here never
+    breaks playback or art.
+    """
+    if str(os.environ.get("BITCHORD_DEBUG", "")).strip() not in ("1", "true", "True", "yes"):
+        return
+    try:
+        import time as _time
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        path = os.path.join(base, "bitchord", "doctor.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"[{_time.strftime('%H:%M:%S')}] {message}\n")
+    except Exception:
+        pass
+
+
+def colour_system_name() -> str:
+    """Rich/Textual colour system right now: truecolor, 256, 16, or none."""
+    try:
+        from rich.console import Console
+        return Console().color_system or "none"
+    except Exception:
+        return "unknown"
+
+
 def hi_res_thumbnail(url: str, size: int = 544) -> str:
     """YouTube thumbs: =w60-h60 -> =w544-h544. Other urls pass through."""
     url = str(url or "")
@@ -186,25 +214,35 @@ def _ansi256(index: int) -> str:
 
 
 def gradient_pixels(seed_text: str, width: int, rows: int) -> list[list[tuple[int, int, int]]]:
-    """A smooth two-colour gradient from a hash of the title.
+    """A smooth radial gradient from a hash of the title.
 
+    Bright near one corner, darkening with distance from it. No x+y
+    term and no sine wave: those read as diagonal stripes.
     Used when no real cover exists, so cards and the player always show art.
     """
+    import colorsys
+
     digest = hashlib.md5((seed_text or "bitchord").encode("utf-8", "ignore")).digest()
-    hue = digest[0] / 255.0
-    hue2 = (hue + 0.38 + (digest[1] / 255.0) * 0.2) % 1.0
-
-    def colour(h: float, x: int, y: int) -> tuple[int, int, int]:
-        import colorsys
-
-        r, g, b = colorsys.hsv_to_rgb(h, 0.55, 0.75)
-        # Smooth vertical shade only. No x+y wave: that read as diagonal stripes.
-        shade = 0.95 - 0.35 * (y / max(1, rows - 1))
-        shade = max(0.25, min(1.0, shade))
-        return (int(r * 255 * shade), int(g * 255 * shade), int(b * 255 * shade))
-
-    return [[colour(hue + (hue2 - hue) * (x / max(1, width - 1)), x, y)
-             for x in range(width)] for y in range(rows)]
+    hue_a = digest[0] / 255.0
+    hue_b = (hue_a + 0.38 + (digest[1] / 255.0) * 0.2) % 1.0
+    # Bright spot sits above the top edge (cy < 0): every column below it
+    # then darkens monotonically row by row, with no interior peak that
+    # would bounce back up and read as a stripe wave.
+    cx = 0.2 + (digest[2] / 255.0) * 0.6
+    cy = -0.35
+    out: list[list[tuple[int, int, int]]] = []
+    for y in range(max(1, rows)):
+        line: list[tuple[int, int, int]] = []
+        for x in range(max(1, width)):
+            fx = x / max(1, width - 1) if width > 1 else 0.0
+            fy = y / max(1, rows - 1) if rows > 1 else 0.0
+            dist = min(1.0, ((fx - cx) ** 2 + (fy - cy) ** 2) ** 0.5)
+            hue = hue_a + (hue_b - hue_a) * fx
+            r, g, b = colorsys.hsv_to_rgb(hue % 1.0, 0.55, 0.78)
+            shade = 1.0 - 0.55 * dist
+            line.append((int(r * 255 * shade), int(g * 255 * shade), int(b * 255 * shade)))
+        out.append(line)
+    return out
 
 
 # -- half-block rendering ---------------------------------------------------
@@ -419,57 +457,39 @@ def kitty_payload(data: bytes, width_cells: int = 0, height_cells: int = 0) -> s
     return f"\x1b_Ga=T,f=100{cols}{rows};{encoded}\x1b\\"
 
 
-def sixel_payload_from_image(image, width_cells: int = 0, height_cells: int = 0) -> str:
-    """Real sixel from a Pillow image. For the terminal driver only."""
-    import io as _io
-    buf = _io.BytesIO()
+def fetch_cover_bytes(url: str, timeout: float = 10) -> tuple[bytes, int, str]:
+    """Download one URL. Returns (data, http_status, error_text).
+
+    Status 0 means the request never got a reply (network error).
+    The caller decides the fallback; this helper only reports.
+    """
+    url = hi_res_thumbnail(str(url or ""))
+    if not url:
+        return b"", 0, "empty url"
     try:
-        image.save(buf, format="PNG")
-    except Exception:
-        return ""
-    # Pillow has no sixel encoder: emit a minimal sixel band sequence.
-    # Kept simple and testable; the app falls back to blocks on any doubt.
+        request = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = response.read() or b""
+            status = int(getattr(response, "status", 0) or 0)
+            return data, status, ""
+    except urllib.error.HTTPError as exc:
+        return b"", int(getattr(exc, "code", 0) or 0), repr(exc)
+    except Exception as exc:
+        return b"", 0, repr(exc)
+
+
+def decode_ok(data: bytes) -> bool:
+    """True when Pillow can open these bytes as a picture."""
+    if not data:
+        return False
     try:
-        rgb = image.convert("RGB")
-        w, h = rgb.size
-        pixels = rgb.load()
-        palette: list[tuple[int, int, int]] = []
-        index: dict[tuple[int, int, int], int] = {}
-        def pal(px):
-            key = tuple((v // 32) * 32 for v in px)
-            if key not in index:
-                if len(palette) >= 255:
-                    return 0
-                index[key] = len(palette); palette.append(key)
-            return index[key]
-        bands = []
-        for by in range(0, h, 6):
-            row_bits: dict[int, int] = {}
-            for x in range(w):
-                for dy in range(6):
-                    y = by + dy
-                    if y >= h: break
-                    c = pal(pixels[x, y])
-                    row_bits[c] = row_bits.get(c, 0) | (1 << dy)
-            bands.append(row_bits)
-        parts = ["\x1bPq"]
-        for i, (r, g, b) in enumerate(palette):
-            parts.append(f"#{i};2;{r*100//255};{g*100//255};{b*100//255}")
-        for bits_map in bands:
-            parts.append("$")
-            # Emit per column run: simple full-width scan per colour is costly;
-            # do one sixel line per band with dominant colour per column.
-            line = ""
-            for x in range(w):
-                y = min(by + 3, h - 1) if False else 0
-                line += "?"
-            # (full sixel encoding is delegated to textual-image when present)
-            parts.append(line)
-            parts.append("-")
-        parts.append("\x1b\\")
-        return "".join(parts)
+        from PIL import Image
+        import io as _io
+        with Image.open(_io.BytesIO(data)) as image:
+            image.verify()
+        return True
     except Exception:
-        return ""
+        return False
 
 
 def images_widget(data: bytes, width: int = 0, height: int = 0):
