@@ -60,8 +60,6 @@ BitBar is built for the small, frequent moments: skip a track while you are read
 curl -fsSL https://raw.githubusercontent.com/Anujbr00/BitBar/main/install.sh | sh
 ```
 
-This downloads the prebuilt `bitbar-linux-x86_64` release binary (about 10 MB), verifies its SHA-256, and installs it in seconds. If no prebuilt binary matches your system, the installer falls back to building from source.
-
 > **Prebuilt requirements:** Linux x86_64 with glibc 2.39+ and the `libasound` and `libxkbcommon` runtime libraries. The installer checks that the binary runs; on older systems it falls back to a source build.
 
 ### From a checkout
