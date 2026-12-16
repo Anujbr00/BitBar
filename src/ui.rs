@@ -5,6 +5,8 @@
 
 use fontdue::Font;
 use image::imageops::FilterType;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 pub type Color = [u8; 4];
 pub const COVER_CACHE_SIZE: u32 = 160;
@@ -82,18 +84,18 @@ impl Theme {
     pub fn glass(accent: Color) -> Self {
         let glass_accent = if accent == ACCENT_FALLBACK { ACCENT_GLASS_FALLBACK } else { accent };
         Self {
-            background: bgra_a(0x14, 0x18, 0x21, 0xB8),
-            surface: bgra_a(0x19, 0x1D, 0x26, 0xAA),
-            elevated: bgra_a(0xFF, 0xFF, 0xFF, 0x1E),
-            hover: bgra_a(0xFF, 0xFF, 0xFF, 0x16),
-            selected: bgra_a(0xFF, 0xFF, 0xFF, 0x2A),
-            border: bgra_a(0xFF, 0xFF, 0xFF, 0x30),
-            border_strong: bgra_a(0xFF, 0xFF, 0xFF, 0x4C),
+            background: bgra_a(0x14, 0x18, 0x22, 0x90),
+            surface: bgra_a(0x18, 0x1C, 0x26, 0x88),
+            elevated: bgra_a(0xFF, 0xFF, 0xFF, 0x22),
+            hover: bgra_a(0xFF, 0xFF, 0xFF, 0x1A),
+            selected: bgra_a(0xFF, 0xFF, 0xFF, 0x2E),
+            border: bgra_a(0xFF, 0xFF, 0xFF, 0x38),
+            border_strong: bgra_a(0xFF, 0xFF, 0xFF, 0x58),
             text: bgra(0xFA, 0xFB, 0xFD),
-            text_dim: bgra_a(0xEB, 0xEF, 0xF7, 0xC4),
-            text_muted: bgra_a(0xC9, 0xD2, 0xE2, 0x8F),
+            text_dim: bgra_a(0xEB, 0xEF, 0xF7, 0xCC),
+            text_muted: bgra_a(0xCE, 0xD7, 0xE6, 0x98),
             accent: glass_accent,
-            accent_on: bgra(0x14, 0x18, 0x21),
+            accent_on: bgra(0x14, 0x18, 0x22),
             error: bgra(0xFF, 0x6B, 0x57),
             is_light: false,
             is_glass: true,
@@ -189,6 +191,10 @@ pub fn blend_pixel(canvas: &mut [u8], offset: usize, color: Color) {
 }
 
 pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, size: i32, icon: Icon, color: Color) {
+    draw_icon_clipped(canvas, width, height, 0, height as i32, x, y, size, icon, color);
+}
+
+pub fn draw_icon_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, x: i32, y: i32, size: i32, icon: Icon, color: Color) {
     if size < 4 { return; }
     let t = (size / 12).max(1);
     let left = x + size / 5;
@@ -205,14 +211,13 @@ pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32,
                 for px in (cx - radius)..=(cx + radius) {
                     let d = (px - cx) * (px - cx) + (py - cy) * (py - cy);
                     if (radius - t).pow(2) <= d && d <= (radius + t).pow(2) {
-                        fill_rect(canvas, width, height, px, py, t, t, color);
+                        fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, px, py, t, t, color);
                     }
                 }
             }
-            line(canvas, width, height, cx + radius / 2, cy + radius / 2, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, cx + radius / 2, cy + radius / 2, right, bottom, t, color);
         }
         Icon::Play => {
-            // Solid filled play triangle matching the redesigned vector glyphs.
             let x0 = x + (size * 28) / 100;
             let x1 = x + (size * 80) / 100;
             let y0 = y + (size * 18) / 100;
@@ -224,18 +229,18 @@ pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32,
                 let frac = 1.0 - ((py as f32 - cy).abs() / half_h).min(1.0);
                 let row_end = x0 + (span_x * frac).round() as i32;
                 if row_end >= x0 {
-                    fill_rect(canvas, width, height, x0, py, row_end - x0 + 1, 1, color);
+                    fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, x0, py, row_end - x0 + 1, 1, color);
                 }
             }
         }
         Icon::Pause => {
             let bar_w = (size / 6).max(t * 2);
-            fill_rounded(canvas, width, height, x + size * 26 / 100, top, bar_w, bottom - top + 1, 1, color);
-            fill_rounded(canvas, width, height, x + size * 74 / 100 - bar_w, top, bar_w, bottom - top + 1, 1, color);
+            fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 26 / 100, top, bar_w, bottom - top + 1, 1, color);
+            fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 74 / 100 - bar_w, top, bar_w, bottom - top + 1, 1, color);
         }
         Icon::Previous => {
             let bar_w = (size / 9).max(t);
-            fill_rounded(canvas, width, height, x + size * 18 / 100, top, bar_w, bottom - top + 1, 1, color);
+            fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 18 / 100, top, bar_w, bottom - top + 1, 1, color);
             let tx0 = x + size * 34 / 100;
             let tx1 = x + size * 84 / 100;
             let cy = (top + bottom) as f32 / 2.0;
@@ -244,12 +249,12 @@ pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32,
             for py in top..=bottom {
                 let frac = 1.0 - ((py as f32 - cy).abs() / half_h).min(1.0);
                 let row_start = tx1 - (span * frac).round() as i32;
-                fill_rect(canvas, width, height, row_start, py, tx1 - row_start + 1, 1, color);
+                fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, row_start, py, tx1 - row_start + 1, 1, color);
             }
         }
         Icon::Next => {
             let bar_w = (size / 9).max(t);
-            fill_rounded(canvas, width, height, x + size * 82 / 100 - bar_w, top, bar_w, bottom - top + 1, 1, color);
+            fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 82 / 100 - bar_w, top, bar_w, bottom - top + 1, 1, color);
             let tx0 = x + size * 16 / 100;
             let tx1 = x + size * 66 / 100;
             let cy = (top + bottom) as f32 / 2.0;
@@ -258,70 +263,70 @@ pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32,
             for py in top..=bottom {
                 let frac = 1.0 - ((py as f32 - cy).abs() / half_h).min(1.0);
                 let row_end = tx0 + (span * frac).round() as i32;
-                fill_rect(canvas, width, height, tx0, py, row_end - tx0 + 1, 1, color);
+                fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, tx0, py, row_end - tx0 + 1, 1, color);
             }
         }
         Icon::Close => {
-            line(canvas, width, height, left, top, right, bottom, t, color);
-            line(canvas, width, height, right, top, left, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, top, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right, top, left, bottom, t, color);
         }
         Icon::Plus => {
             let cx = x + size / 2;
             let cy = y + size / 2;
             let arm = (size * 3 / 10).max(2);
             let th = (size / 9).max(1);
-            fill_rect(canvas, width, height, cx - arm, cy - th / 2, arm * 2 + 1, th, color);
-            fill_rect(canvas, width, height, cx - th / 2, cy - arm, th, arm * 2 + 1, color);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, cx - arm, cy - th / 2, arm * 2 + 1, th, color);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, cx - th / 2, cy - arm, th, arm * 2 + 1, color);
         }
         Icon::Terminal => {
-            line(canvas, width, height, left, top, x + size / 2, mid, t, color);
-            line(canvas, width, height, x + size / 2, mid, left, bottom, t, color);
-            line(canvas, width, height, x + size * 3 / 5, bottom, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, top, x + size / 2, mid, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size / 2, mid, left, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, bottom, right, bottom, t, color);
         }
         Icon::Equalizer => {
             for (index, knob_y) in [top + size / 5, bottom - size / 5, mid].into_iter().enumerate() {
                 let bar_x = x + size / 4 + index as i32 * size / 4;
-                line(canvas, width, height, bar_x, top, bar_x, bottom, t, color);
-                fill_rect(canvas, width, height, bar_x - t, knob_y - t, t * 3, t * 3, color);
+                line_clipped(canvas, width, height, clip_top, clip_bottom, bar_x, top, bar_x, bottom, t, color);
+                fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, bar_x - t, knob_y - t, t * 3, t * 3, color);
             }
         }
         Icon::Shuffle => {
-            line(canvas, width, height, left, top, x + size * 3 / 5, bottom, t, color);
-            line(canvas, width, height, left, bottom, x + size * 3 / 5, top, t, color);
-            line(canvas, width, height, x + size * 3 / 5, top, right, top, t, color);
-            line(canvas, width, height, x + size * 3 / 5, bottom, right, bottom, t, color);
-            line(canvas, width, height, right - size / 5, top - t, right, top, t, color);
-            line(canvas, width, height, right - size / 5, top + t, right, top, t, color);
-            line(canvas, width, height, right - size / 5, bottom - t, right, bottom, t, color);
-            line(canvas, width, height, right - size / 5, bottom + t, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, top, x + size * 3 / 5, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, bottom, x + size * 3 / 5, top, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, top, right, top, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, bottom, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right - size / 5, top - t, right, top, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right - size / 5, top + t, right, top, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right - size / 5, bottom - t, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right - size / 5, bottom + t, right, bottom, t, color);
         }
         Icon::Repeat => {
-            line(canvas, width, height, left, top, right, top, t, color);
-            line(canvas, width, height, right, top, right, mid - t, t, color);
-            line(canvas, width, height, right, mid - t, right - size / 5, mid - size / 4, t, color);
-            line(canvas, width, height, left, bottom, right, bottom, t, color);
-            line(canvas, width, height, left, mid + t, left, bottom, t, color);
-            line(canvas, width, height, left, mid + t, left + size / 5, mid + size / 4, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, top, right, top, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right, top, right, mid - t, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right, mid - t, right - size / 5, mid - size / 4, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, bottom, right, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, mid + t, left, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left, mid + t, left + size / 5, mid + size / 4, t, color);
         }
         Icon::Volume => {
-            fill_rect(canvas, width, height, left, y + size * 2 / 5, t * 2, size / 5, color);
-            line(canvas, width, height, left + t * 2, y + size * 2 / 5, x + size * 3 / 5, top, t, color);
-            line(canvas, width, height, x + size * 3 / 5, top, x + size * 3 / 5, bottom, t, color);
-            line(canvas, width, height, x + size * 3 / 5, bottom, left + t * 2, y + size * 3 / 5, t, color);
-            line(canvas, width, height, x + size * 2 / 3, y + size / 3, right, mid, t, color);
-            line(canvas, width, height, right, mid, x + size * 2 / 3, y + size * 2 / 3, t, color);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, left, y + size * 2 / 5, t * 2, size / 5, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, left + t * 2, y + size * 2 / 5, x + size * 3 / 5, top, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, top, x + size * 3 / 5, bottom, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, bottom, left + t * 2, y + size * 3 / 5, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 2 / 3, y + size / 3, right, mid, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right, mid, x + size * 2 / 3, y + size * 2 / 3, t, color);
         }
         Icon::Note => {
-            line(canvas, width, height, x + size * 3 / 5, top, x + size * 3 / 5, y + size * 3 / 5, t, color);
-            line(canvas, width, height, x + size * 3 / 5, top, right, y + size / 4, t, color);
-            line(canvas, width, height, right, y + size / 4, right, y + size * 3 / 5, t, color);
-            fill_rounded(canvas, width, height, left, y + size * 3 / 5, size / 3, size / 5, size / 10, color);
-            fill_rounded(canvas, width, height, x + size / 2, y + size * 3 / 5, size / 3, size / 5, size / 10, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, top, x + size * 3 / 5, y + size * 3 / 5, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, x + size * 3 / 5, top, right, y + size / 4, t, color);
+            line_clipped(canvas, width, height, clip_top, clip_bottom, right, y + size / 4, right, y + size * 3 / 5, t, color);
+            fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, left, y + size * 3 / 5, size / 3, size / 5, size / 10, color);
+            fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, x + size / 2, y + size * 3 / 5, size / 3, size / 5, size / 10, color);
         }
     }
 }
 
-fn line(canvas: &mut [u8], width: usize, height: usize, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, color: Color) {
+fn line_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, color: Color) {
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -329,7 +334,7 @@ fn line(canvas: &mut [u8], width: usize, height: usize, x0: i32, y0: i32, x1: i3
     let mut error = dx + dy;
     let (mut x, mut y) = (x0, y0);
     loop {
-        fill_rect(canvas, width, height, x, y, thickness, thickness, color);
+        fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, x, y, thickness, thickness, color);
         if x == x1 && y == y1 { break; }
         let twice = 2 * error;
         if twice >= dy { error += dy; x += sx; }
@@ -358,7 +363,14 @@ pub fn text_width(font: &Font, text: &str, size: f32) -> f32 {
 }
 
 pub fn draw_text(canvas: &mut [u8], width: usize, height: usize, font: &Font, text: &str, x: i32, baseline: i32, size: f32, color: Color, max_width: i32) {
+    draw_text_clipped(canvas, width, height, 0, height as i32, font, text, x, baseline, size, color, max_width);
+}
+
+pub fn draw_text_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, font: &Font, text: &str, x: i32, baseline: i32, size: f32, color: Color, max_width: i32) {
     if max_width <= 0 || color[3] == 0 { return; }
+    let min_y = clip_top.max(0);
+    let max_y = clip_bottom.min(height as i32);
+    if min_y >= max_y { return; }
     let mut pen = x as f32;
     let color_alpha = color[3] as u32;
     for ch in text.chars() {
@@ -368,10 +380,11 @@ pub fn draw_text(canvas: &mut [u8], width: usize, height: usize, font: &Font, te
         let left = pen as i32 + metrics.xmin;
         let top = baseline - metrics.ymin - metrics.height as i32;
         for gy in 0..metrics.height {
+            let py = top + gy as i32;
+            if py < min_y || py >= max_y { continue; }
             for gx in 0..metrics.width {
                 let px = left + gx as i32;
-                let py = top + gy as i32;
-                if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 { continue; }
+                if px < 0 || px >= width as i32 { continue; }
                 let glyph_alpha = bitmap[gy * metrics.width + gx] as u32;
                 if glyph_alpha == 0 { continue; }
                 let sa = (glyph_alpha * color_alpha) / 255;
@@ -390,9 +403,13 @@ pub fn draw_text(canvas: &mut [u8], width: usize, height: usize, font: &Font, te
 
 /// Draw text with single-line ellipsis (`…`) when overflowing `max_width`.
 pub fn draw_text_ellipsis(canvas: &mut [u8], width: usize, height: usize, font: &Font, text: &str, x: i32, baseline: i32, size: f32, color: Color, max_width: i32) {
+    draw_text_ellipsis_clipped(canvas, width, height, 0, height as i32, font, text, x, baseline, size, color, max_width);
+}
+
+pub fn draw_text_ellipsis_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, font: &Font, text: &str, x: i32, baseline: i32, size: f32, color: Color, max_width: i32) {
     if max_width <= 0 || text.is_empty() { return; }
     if text_width(font, text, size) <= max_width as f32 {
-        draw_text(canvas, width, height, font, text, x, baseline, size, color, max_width);
+        draw_text_clipped(canvas, width, height, clip_top, clip_bottom, font, text, x, baseline, size, color, max_width);
         return;
     }
     let ell_w = text_width(font, "…", size);
@@ -407,15 +424,19 @@ pub fn draw_text_ellipsis(canvas: &mut [u8], width: usize, height: usize, font: 
     }
     let mut truncated = text[..end].trim_end().to_owned();
     truncated.push('…');
-    draw_text(canvas, width, height, font, &truncated, x, baseline, size, color, max_width + 4);
+    draw_text_clipped(canvas, width, height, clip_top, clip_bottom, font, &truncated, x, baseline, size, color, max_width + 4);
 }
 
 pub fn fill_rect(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, color: Color) {
+    fill_rect_clipped(canvas, width, height, 0, height as i32, x, y, w, h, color);
+}
+
+pub fn fill_rect_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, x: i32, y: i32, w: i32, h: i32, color: Color) {
     if color[3] == 0 { return; }
     let x0 = x.max(0);
-    let y0 = y.max(0);
+    let y0 = y.max(clip_top).max(0);
     let x1 = (x + w).min(width as i32);
-    let y1 = (y + h).min(height as i32);
+    let y1 = (y + h).min(clip_bottom).min(height as i32);
     if x0 >= x1 || y0 >= y1 { return; }
     if color[3] == 255 {
         for py in y0..y1 {
@@ -443,34 +464,101 @@ fn rounded_inset(row: i32, h: i32, radius: i32) -> i32 {
 }
 
 pub fn fill_rounded(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
+    fill_rounded_clipped(canvas, width, height, 0, height as i32, x, y, w, h, radius, color);
+}
+
+pub fn fill_rounded_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
     if w <= 0 || h <= 0 || color[3] == 0 { return; }
     let radius = radius.clamp(0, w.min(h) / 2);
     for row in 0..h {
+        let py = y + row;
+        if py < clip_top || py >= clip_bottom { continue; }
         let inset = rounded_inset(row, h, radius);
-        fill_rect(canvas, width, height, x + inset, y + row, w - 2 * inset, 1, color);
+        fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, x + inset, py, w - 2 * inset, 1, color);
     }
 }
 
 pub fn stroke_rounded(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, radius: i32, thickness: i32, color: Color) {
+    stroke_rounded_clipped(canvas, width, height, 0, height as i32, x, y, w, h, radius, thickness, color);
+}
+
+pub fn stroke_rounded_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, thickness: i32, color: Color) {
     if w <= 0 || h <= 0 || thickness <= 0 || color[3] == 0 { return; }
-    if thickness >= (w.min(h) + 1) / 2 { return fill_rounded(canvas, width, height, x, y, w, h, radius, color); }
+    if thickness >= (w.min(h) + 1) / 2 {
+        return fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, x, y, w, h, radius, color);
+    }
     let radius = radius.clamp(0, w.min(h) / 2);
     let inner_radius = (radius - thickness).max(0);
     for row in 0..h {
+        let py = y + row;
+        if py < clip_top || py >= clip_bottom { continue; }
         let outer = rounded_inset(row, h, radius);
         if row < thickness || row >= h - thickness {
-            fill_rect(canvas, width, height, x + outer, y + row, w - 2 * outer, 1, color);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, x + outer, py, w - 2 * outer, 1, color);
         } else {
             let inner = thickness + rounded_inset(row - thickness, h - 2 * thickness, inner_radius);
-            fill_rect(canvas, width, height, x + outer, y + row, inner - outer, 1, color);
-            fill_rect(canvas, width, height, x + w - inner, y + row, inner - outer, 1, color);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, x + outer, py, inner - outer, 1, color);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, x + w - inner, py, inner - outer, 1, color);
         }
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PanelCacheKey {
+    width: usize,
+    height: usize,
+    radius: i32,
+    border_w: i32,
+    is_light: bool,
+    is_glass: bool,
+    surface: Color,
+    border: Color,
+    accent: Color,
+    has_cover: bool,
+}
+
+fn panel_cache() -> &'static Mutex<Option<(PanelCacheKey, Vec<u8>)>> {
+    static CACHE: OnceLock<Mutex<Option<(PanelCacheKey, Vec<u8>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes.iter().step_by(3) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn resized_cover_cache() -> &'static Mutex<HashMap<(u64, i32), Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, i32), Vec<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Render a surface panel frame: rounded `surface` fill + subtle Liquid Glass optical
-/// edge refraction/dispersion/rim pass when `theme.is_glass` is true, over a transparent canvas.
+/// edge refraction/dispersion/rim pass when `theme.is_glass` is true, cached per size/theme.
 pub fn draw_panel_frame(canvas: &mut [u8], width: usize, height: usize, radius: i32, border_w: i32, theme: &Theme, cover: Option<&[u8]>) {
+    let key = PanelCacheKey {
+        width,
+        height,
+        radius,
+        border_w,
+        is_light: theme.is_light,
+        is_glass: theme.is_glass,
+        surface: theme.surface,
+        border: theme.border,
+        accent: theme.accent,
+        has_cover: cover.is_some(),
+    };
+    if let Ok(guard) = panel_cache().lock() {
+        if let Some((cached_key, bytes)) = guard.as_ref() {
+            if cached_key == &key && bytes.len() == canvas.len() {
+                canvas.copy_from_slice(bytes);
+                return;
+            }
+        }
+    }
     canvas.fill(0);
     let w = width as i32;
     let h = height as i32;
@@ -478,11 +566,13 @@ pub fn draw_panel_frame(canvas: &mut [u8], width: usize, height: usize, radius: 
         draw_liquid_glass_panel(canvas, width, height, radius, border_w, theme, cover);
     } else {
         fill_rounded(canvas, width, height, 0, 0, w, h, radius, theme.surface);
-        // Subtle 1px inner top highlight matching DESIGN.md dark shadow spec
         if !theme.is_light && w > radius * 2 {
             fill_rect(canvas, width, height, radius.max(2), border_w, w - 2 * radius.max(2), 1, bgra_a(255, 255, 255, 13));
         }
         stroke_rounded(canvas, width, height, 0, 0, w, h, radius, border_w, theme.border);
+    }
+    if let Ok(mut guard) = panel_cache().lock() {
+        *guard = Some((key, canvas.to_vec()));
     }
 }
 
@@ -500,35 +590,30 @@ fn draw_liquid_glass_panel(canvas: &mut [u8], width: usize, height: usize, radiu
     let base_g = theme.surface[1] as f32;
     let base_b = theme.surface[0] as f32;
     let base_a = theme.surface[3] as f32;
-
-    // Optional ultra-soft cover glow wash inside the glass (`tint_follow`)
     let has_cover = cover.is_some();
 
     for row in 0..h {
         let inset = rounded_inset(row, h, r);
         let row_t = row as f32 / (h.max(1) as f32);
-        // Subtle vertical specular gradient + inner glow from top
-        let top_sheen = ((1.0 - row_t * 2.4).max(0.0)).powf(2.0) * 26.0;
-        let cover_glow = if has_cover { ((1.0 - (row_t - 0.18).abs() * 2.2).max(0.0)) * 0.14 } else { 0.05 * (1.0 - row_t) };
+        let top_sheen = ((1.0 - row_t * 2.2).max(0.0)).powf(2.0) * 34.0;
+        let cover_glow = if has_cover { ((1.0 - (row_t - 0.18).abs() * 2.2).max(0.0)) * 0.18 } else { 0.08 * (1.0 - row_t) };
         for px in inset..(w - inset) {
             let col_t = px as f32 / (w.max(1) as f32);
             let diag = (1.0 - (col_t * 0.65 + row_t * 0.35)).clamp(0.0, 1.0);
-            let tint_r = base_r * (1.0 - cover_glow) + accent_r * cover_glow + top_sheen + diag * 10.0;
-            let tint_g = base_g * (1.0 - cover_glow) + accent_g * cover_glow + top_sheen + diag * 12.0;
-            let tint_b = base_b * (1.0 - cover_glow) + accent_b * cover_glow + top_sheen + diag * 16.0;
-            let a = (base_a + top_sheen * 0.5).min(238.0) as u8;
+            let tint_r = base_r * (1.0 - cover_glow) + accent_r * cover_glow + top_sheen + diag * 14.0;
+            let tint_g = base_g * (1.0 - cover_glow) + accent_g * cover_glow + top_sheen + diag * 16.0;
+            let tint_b = base_b * (1.0 - cover_glow) + accent_b * cover_glow + top_sheen + diag * 22.0;
+            let a = (base_a + top_sheen * 0.4).min(176.0) as u8;
             let c = bgra_a(
                 tint_r.round().clamp(0.0, 255.0) as u8,
                 tint_g.round().clamp(0.0, 255.0) as u8,
                 tint_b.round().clamp(0.0, 255.0) as u8,
                 a,
             );
-            let offset = (row as usize * width + px as usize) * 4;
-            blend_pixel(canvas, offset, c);
+            blend_pixel(canvas, (row as usize * width + px as usize) * 4, c);
         }
     }
 
-    // Specular rim light & chromatic dispersion along border shoulders (`Material::THICK` feel)
     let inner_rim = (border_w + 1).max(2);
     for row in 0..h {
         let outer = rounded_inset(row, h, r);
@@ -544,23 +629,20 @@ fn draw_liquid_glass_panel(canvas: &mut [u8], width: usize, height: usize, radiu
         for (sx, ex) in spans {
             for px in sx..ex {
                 let left_bias = 1.0 - (px as f32 / w.max(1) as f32);
-                let rim_strength = (0.34 + 0.55 * (top_bias * 0.65 + left_bias * 0.35)).clamp(0.24, 0.92);
-                let alpha = (rim_strength * 115.0).round() as u8;
-                // Chromatic corner dispersion (cool cyan-white top-left, warm rose-gold opposite edge)
+                let rim_strength = (0.36 + 0.58 * (top_bias * 0.65 + left_bias * 0.35)).clamp(0.26, 0.94);
+                let alpha = (rim_strength * 135.0).round() as u8;
                 let (dr, dg, db) = if is_corner_band && top_bias > 0.5 {
-                    (225, 244, 255)
+                    (222, 245, 255)
                 } else if is_corner_band {
                     (255, 232, 224)
                 } else {
-                    (242, 246, 255)
+                    (244, 248, 255)
                 };
-                let offset = (row as usize * width + px as usize) * 4;
-                blend_pixel(canvas, offset, bgra_a(dr, dg, db, alpha));
+                blend_pixel(canvas, (row as usize * width + px as usize) * 4, bgra_a(dr, dg, db, alpha));
             }
         }
     }
-    // Crisp dark edge outline matching `Material::dark_edge`
-    stroke_rounded(canvas, width, height, 0, 0, w, h, r, border_w.max(1), bgra_a(255, 255, 255, 58));
+    stroke_rounded(canvas, width, height, 0, 0, w, h, r, border_w.max(1), bgra_a(255, 255, 255, 76));
 }
 
 #[allow(dead_code)]
@@ -569,20 +651,41 @@ pub fn draw_cover(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32
 }
 
 pub fn draw_cover_styled(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, size: i32, radius: i32, opacity: u8, rgba: &[u8]) {
+    draw_cover_clipped(canvas, width, height, 0, height as i32, x, y, size, radius, opacity, rgba);
+}
+
+pub fn draw_cover_clipped(canvas: &mut [u8], width: usize, height: usize, clip_top: i32, clip_bottom: i32, x: i32, y: i32, size: i32, radius: i32, opacity: u8, rgba: &[u8]) {
     if rgba.len() != (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize || size <= 0 || opacity == 0 { return; }
-    let Some(source) = image::RgbaImage::from_raw(COVER_CACHE_SIZE, COVER_CACHE_SIZE, rgba.to_vec()) else { return; };
-    let cover = image::imageops::resize(&source, size as u32, size as u32, FilterType::Triangle);
+    let key = (bytes_hash(rgba), size);
+    let resized = {
+        let mut cache = resized_cover_cache().lock().ok();
+        if let Some(ref mut map) = cache {
+            if let Some(hit) = map.get(&key) {
+                hit.clone()
+            } else {
+                let Some(source) = image::RgbaImage::from_raw(COVER_CACHE_SIZE, COVER_CACHE_SIZE, rgba.to_vec()) else { return; };
+                let out = image::imageops::resize(&source, size as u32, size as u32, FilterType::Triangle).into_raw();
+                if map.len() >= 96 { map.clear(); }
+                map.insert(key, out.clone());
+                out
+            }
+        } else {
+            let Some(source) = image::RgbaImage::from_raw(COVER_CACHE_SIZE, COVER_CACHE_SIZE, rgba.to_vec()) else { return; };
+            image::imageops::resize(&source, size as u32, size as u32, FilterType::Triangle).into_raw()
+        }
+    };
     let r = radius.clamp(0, size / 2);
+    let stride = size as usize;
     for row in 0..size {
+        let py = y + row;
+        if py < clip_top || py >= clip_bottom || py < 0 || py >= height as i32 { continue; }
         let inset = if r > 0 { rounded_inset(row, size, r) } else { 0 };
         for col in inset..(size - inset) {
             let px = x + col;
-            let py = y + row;
-            if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 { continue; }
-            let src = cover.get_pixel(col as u32, row as u32).0;
-            let eff_a = ((src[3] as u32 * opacity as u32) / 255) as u8;
-            let offset = (py as usize * width + px as usize) * 4;
-            blend_pixel(canvas, offset, bgra_a(src[0], src[1], src[2], eff_a));
+            if px < 0 || px >= width as i32 { continue; }
+            let src_i = (row as usize * stride + col as usize) * 4;
+            let eff_a = ((resized[src_i + 3] as u32 * opacity as u32) / 255) as u8;
+            blend_pixel(canvas, (py as usize * width + px as usize) * 4, bgra_a(resized[src_i], resized[src_i + 1], resized[src_i + 2], eff_a));
         }
     }
 }

@@ -1037,7 +1037,11 @@ configure_hyprland_keybind() {
     choose_desktop_keybind hypr "" Hyprland "$existing_chord" || kb_rc=$?
     if [ "$kb_rc" -eq 2 ]; then
         say "BitBar keybind already configured in $hypr_target (${kb_display:-$existing_chord})"
-        if [ -n "${kb_mask:-}" ] && [ -n "${kb_key:-}" ] && ! hypr_chord_in_use "$kb_mask" "$kb_key"; then
+        if [ "$hypr_mode" = lua ] && [ -f "$hypr_target" ] && ! grep -F -q 'bitbar-blur' "$hypr_target" 2>/dev/null; then
+            if printf '\n-- BitBar Liquid Glass blur (added by install.sh)\nhl.layer_rule({\n  name         = "bitbar-blur",\n  match        = { namespace = "^(bitbar-popup|bitbar-mini)$" },\n  blur         = true,\n  ignore_alpha = 0.05,\n})\n' >> "$hypr_target"; then
+                reload_hyprland
+            fi
+        elif [ -n "${kb_mask:-}" ] && [ -n "${kb_key:-}" ] && ! hypr_chord_in_use "$kb_mask" "$kb_key"; then
             reload_hyprland
         fi
         keybind_status=existing

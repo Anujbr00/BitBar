@@ -14,6 +14,7 @@ pub enum Page {
     Addons,
     AddonDetail,
     Login,
+    Scrobble,
     Update,
     Confirm,
 }
@@ -34,6 +35,7 @@ impl Page {
             Self::Addons => "/addon · Add-ons",
             Self::AddonDetail => "/addon · Actions",
             Self::Login => "/login · YouTube Music",
+            Self::Scrobble => "/scrobble · Resonance",
             Self::Update => "/update · BitBar Update",
             Self::Confirm => "Confirm removal",
         })
@@ -46,6 +48,8 @@ pub enum Action {
     Theme(&'static str),
     Quality(&'static str),
     ToggleAutoplay,
+    ToggleScrobble,
+    ScrobbleDisconnect,
     Playlist(String),
     QueueSelect(usize),
     Play(String),
@@ -117,6 +121,8 @@ pub enum Field {
     PlaylistName,
     Volume,
     AddonQuality(String),
+    ResonanceConnect,
+    ResonanceUrl,
 }
 
 impl Field {
@@ -126,6 +132,8 @@ impl Field {
             Self::PlaylistName => "/save · Playlist name",
             Self::Volume => "/volume · 0–130%",
             Self::AddonQuality(_) => "/quality · Add-on quality",
+            Self::ResonanceConnect => "/connect · Resonance API key",
+            Self::ResonanceUrl => "/server · Resonance URL",
         }
     }
 
@@ -135,6 +143,8 @@ impl Field {
             Self::PlaylistName => "Name this queue",
             Self::Volume => "Enter a percentage from 0 to 130",
             Self::AddonQuality(_) => "For example: max, hires, high, low",
+            Self::ResonanceConnect => "Paste username:api_key (key hidden)",
+            Self::ResonanceUrl => "https://resonance.env.pm",
         }
     }
 }
@@ -151,6 +161,12 @@ impl Input {
         }
         if matches!(self.field, Field::AddonUrl) {
             return "URL entered (hidden)".into();
+        }
+        if matches!(self.field, Field::ResonanceConnect) {
+            if let Some((user, _)) = self.value.split_once(':') {
+                return format!("{} [token hidden]", user.trim());
+            }
+            return "Credentials entered (hidden)".into();
         }
         self.value.clone()
     }

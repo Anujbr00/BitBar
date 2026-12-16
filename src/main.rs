@@ -17,6 +17,7 @@ mod mpris;
 mod popup;
 mod native_audio;
 mod native_popup;
+mod scrobble;
 mod search;
 mod stream;
 mod tls;

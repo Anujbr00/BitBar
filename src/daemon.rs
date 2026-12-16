@@ -191,6 +191,14 @@ impl AudioBackend {
     }
 }
 
+struct ScrobbleTracker {
+    play_generation: u64,
+    video_id: String,
+    accumulated_secs: f64,
+    last_tick: std::time::Instant,
+    scrobbled: bool,
+}
+
 pub struct DaemonState {
     player: Option<AudioBackend>,
     queue: Vec<Track>,
@@ -212,6 +220,7 @@ pub struct DaemonState {
     pipeline: String,
     prefetched: Option<(String, PathBuf)>,
     prefetching_video: Option<String>,
+    scrobble_tracker: Option<ScrobbleTracker>,
     shutting_down: bool,
 }
 
@@ -231,6 +240,7 @@ impl DaemonState {
             mpris_updates: None, self_ref: None, play_generation: 0,
             played_history: Vec::new(), autoplay_fetching: false,
             pipeline: String::new(), prefetched: None, prefetching_video: None,
+            scrobble_tracker: None,
             shutting_down: false,
         }
     }
@@ -589,6 +599,20 @@ impl DaemonState {
     fn commit_track(&mut self, index: usize, track: Track, new_stream_file: Option<PathBuf>) {
         let old_stream_file = std::mem::replace(&mut self.stream_file, new_stream_file);
         if let Some(file) = old_stream_file { let _ = fs::remove_file(file); }
+        let is_same_play = self.scrobble_tracker.as_ref().is_some_and(|t| {
+            t.play_generation == self.play_generation && t.video_id == track.video_id
+        });
+        if !is_same_play {
+            let dur = track.duration.unwrap_or(0) as f64;
+            self.scrobble_tracker = Some(ScrobbleTracker {
+                play_generation: self.play_generation,
+                video_id: track.video_id.clone(),
+                accumulated_secs: 0.0,
+                last_tick: std::time::Instant::now(),
+                scrobbled: false,
+            });
+            crate::scrobble::notify_now_playing_async(track.clone(), dur);
+        }
         self.queue[index] = track;
         self.index = Some(index);
     }
@@ -596,6 +620,7 @@ impl DaemonState {
     fn release_player(&mut self) {
         self.play_generation = self.play_generation.wrapping_add(1);
         self.player = None;
+        self.scrobble_tracker = None;
         if let Some(file) = self.stream_file.take() { let _ = fs::remove_file(file); }
     }
 
@@ -603,9 +628,39 @@ impl DaemonState {
         if let Some(updates) = &self.mpris_updates { let _ = updates.try_send(()); }
     }
 
+    fn maybe_scrobble(&mut self, playback: Option<&PlaybackState>, finished: bool) {
+        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return; };
+        let Some(tracker) = self.scrobble_tracker.as_mut() else { return; };
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(tracker.last_tick).as_secs_f64().min(2.0);
+        tracker.last_tick = now;
+        if let Some(pb) = playback {
+            if !pb.idle && !pb.paused {
+                tracker.accumulated_secs += dt;
+            }
+        }
+        if tracker.scrobbled { return; }
+        let eff_dur = playback
+            .map(|pb| pb.duration)
+            .filter(|d| *d > 0.0)
+            .unwrap_or_else(|| track.duration.unwrap_or(0) as f64);
+        if let Some(threshold) = crate::scrobble::scrobble_threshold_secs(eff_dur) {
+            let min_needed = if finished { threshold * 0.9 } else { threshold };
+            if tracker.accumulated_secs >= min_needed {
+                tracker.scrobbled = true;
+                crate::scrobble::submit_listen_async(track, eff_dur);
+            }
+        }
+    }
+
     fn watch_playback(&mut self) {
-        let Some(player) = self.player.as_mut() else { return; };
-        match player.take_end() {
+        let (playback, end_result) = {
+            let Some(player) = self.player.as_mut() else { return; };
+            (player.state().ok(), player.take_end())
+        };
+        let finished = matches!(end_result, Ok(Some(PlaybackEnd::Finished)));
+        self.maybe_scrobble(playback.as_ref(), finished);
+        match end_result {
             Ok(None) => return,
             Ok(Some(end)) => self.handle_playback_end(end, Self::start_load_async),
             Err(_) => self.handle_playback_end(PlaybackEnd::Failed, Self::start_load_async),
@@ -971,6 +1026,7 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
             state.play_generation = state.play_generation.wrapping_add(1);
             if let Some(player) = state.player.as_mut() { player.stop()?; }
             state.player = None;
+            state.scrobble_tracker = None;
             state.queue.clear();
             state.index = None;
             state.pipeline.clear();

@@ -163,7 +163,7 @@ Clicking a result plays it. `Shift+click` queues it.
 | `↑` / `↓` | Volume up / down (or step Pipeline stage) |
 | `Q` / `L` / `P` / `A` | Toggle Queue / Playlists (`+` adds track) / Audio Pipeline / Autoplay |
 | `1`–`5` / `Tab` | Jump or cycle Audio Pipeline stage |
-| `Esc` | Close the mini-player |
+| `Esc` | Dismiss backdrop click / close the mini-player |
 
 The progress bar, volume bar, transport buttons, drawer tabs, up-next rows, and playlist play / `+` / `New playlist` buttons are clickable.
 
@@ -180,6 +180,7 @@ Open it with `/` from an empty search.
 | `/playlist` | Local playlists and YouTube Music account playlists |
 | `/addons` | Optional stream add-ons |
 | `/login` | Optional YouTube Music sign-in |
+| `/scrobble` | Resonance scrobbling & now playing |
 
 Inside a settings page, use `↑`/`↓` and `Enter`, type a slash command to filter, or press `Esc` to go back. In the EQ, use `←`/`→` for presets, `Tab` to select a band, and `↑`/`↓` to edit it.
 
@@ -235,6 +236,7 @@ playerctl -p bitbar next
 - **Playlists**: save the current queue locally; open playlists from the signed-in YouTube Music account read-only.
 - **Add-ons**: optional lossless or alternate stream sources. The token is stored in a private file and is never shown in the UI or logs.
 - **Login**: optional. Import a YouTube Music session from Firefox, Chromium, Chrome, or Brave, or paste a `Cookie` header from DevTools. Cookies go to Secret Service/keyring first; otherwise BitBar writes a `0600` file. Sign out from `/login` or `bitbar logout`.
+- **Scrobbling**: optional [Resonance](https://resonance.env.pm/docs) support (`bitbar scrobble connect <user> <api-key>`, `login`, or `/scrobble` in the palette) for live now-playing updates (`/nowplaying`) and automatic listen scrobbling (`/listens` at 50% or 4 minutes). Credentials are stored in a `0600` file.
 
 BitBar has no telemetry. Stream URLs and login cookies are never part of the bar or status output. Playlist files never store temporary signed stream URLs.
 
@@ -249,6 +251,32 @@ BitBar is a Rust daemon plus native Wayland surfaces:
 - **MPRIS**: the daemon publishes `org.mpris.MediaPlayer2.bitbar`, so media keys and `playerctl` work without a bar integration.
 
 The daemon starts on demand when you play, queue, or change a track. `bitbar status` and `bitbar bar` stay silent instead of starting it.
+
+## Resource usage
+
+Measured locally with `bitbar 0.1.8` on Linux/Wayland (`Hyprland`, `Intel Core i5-8350U @ 1.70GHz`, RSS/PSS from `/proc/<pid>/smaps_rollup` and delta CPU% over 3–4s steady-state windows):
+
+| Component / Mode | RAM (RSS / PSS) | CPU | Lifetime |
+| :--- | :--- | :--- | :--- |
+| **Idle daemon** | **7.5 MiB** / 4.9 MiB | **0.00%** | Background socket + MPRIS |
+| **Live FLAC playback daemon** (`16-bit / 44.1 kHz`) | **204.8 MiB** / 198.3 MiB | **0.50%** | Pre-decoded PCM buffer in RAM; freed on stop |
+| **Search popup** (`bitbar popup`) | **45.7 MiB** / 40.8 MiB | **2.00%** | Exits immediately on `Esc` or play (`0 MiB` closed) |
+| **Mini-player** (`bitbar mini`, spinning disc) | **48.8 MiB** / 44.1 MiB | **4.50%** | Exits immediately on `Esc` or outside click (`0 MiB` closed) |
+| **Bar probe** (`bitbar bar --format json --progress`) | ephemeral CLI | **~6.6 ms** avg | Prints one line and exits |
+| **Stripped binary size** | **~10.3 MiB** on disk | — | Single native Rust executable |
+
+### Comparison with full desktop music apps
+
+Full desktop clients for Spotify and YouTube Music on Linux (`Spotify` / `ytmdesktop` / Chromium PWAs) embed Electron or the Chromium Embedded Framework (CEF) plus a persistent Blink/V8 runtime:
+
+| Aspect | BitBar (Rust + Wayland) | Full desktop apps (Electron / CEF) |
+| :--- | :--- | :--- |
+| **Idle background footprint** | **~7.5 MiB RSS, 0.00% CPU** | **150–250+ MiB RSS** (bundled Chromium/V8 runtime stays loaded) |
+| **Active playback + UI open** | **~250 MiB combined** only while mini/popup open; drops when overlay closes | **300–800+ MiB RSS** across renderer/GPU/utility processes; grows over session |
+| **Search & quick controls** | On-demand overlay (`~46 MiB`, closes to `0 MiB`) | Full desktop window kept resident in tray/workspace |
+| **Install footprint** | Single **~10.3 MiB** binary | **150–350+ MB** packaged browser + Node runtime |
+
+*Note: Active daemon RSS reflects holding the active track's decoded float32 PCM buffer in memory for lock-free EQ/seeking at `0.50%` CPU and is released as soon as playback stops.*
 
 ## Platform support
 

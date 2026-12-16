@@ -7,13 +7,15 @@ use crate::updater::{self, ReleaseInfo, UpdateProgress};
 use crate::{
     account_library, addon, daemon_lifecycle,
     palette::{self, Action, Field, Frame, Input, Page as PaletteView, Remove, Row},
-    playlist,
+    playlist, scrobble,
     settings::{self, Settings},
     track::Track,
     ui::{
-        self, Icon, Theme, bgra_a, draw_cover_styled, draw_disc_cover, draw_icon,
-        draw_panel_frame, draw_text, draw_text_ellipsis, fill_rect, fill_rounded, format_clock,
-        initials, scaled_dimension, stroke_rounded, text_width,
+        self, Icon, Theme, bgra_a, draw_cover_clipped, draw_disc_cover, draw_icon,
+        draw_icon_clipped, draw_panel_frame, draw_text, draw_text_clipped, draw_text_ellipsis,
+        draw_text_ellipsis_clipped, fill_rect, fill_rect_clipped, fill_rounded,
+        fill_rounded_clipped, format_clock, initials, scaled_dimension, stroke_rounded,
+        stroke_rounded_clipped, text_width,
     },
 };
 use fontdue::{Font, FontSettings};
@@ -117,12 +119,13 @@ enum PopupMode { Search, Mini }
 #[derive(Clone, Copy)]
 struct CommandEntry { name: &'static str, description: &'static str, badge: &'static str }
 
-const COMMANDS: [CommandEntry; 10] = [
+const COMMANDS: [CommandEntry; 11] = [
     CommandEntry { name: "/login", description: "Optional YouTube Music sign-in", badge: "optional" },
     CommandEntry { name: "/quality", description: "Choose audio quality", badge: "auto" },
     CommandEntry { name: "/eq", description: "Five-band equalizer", badge: "Flat" },
     CommandEntry { name: "/playlist", description: "Local & YouTube Music playlists", badge: "open" },
     CommandEntry { name: "/addons", description: "Manage configured add-ons", badge: "manage" },
+    CommandEntry { name: "/scrobble", description: "Resonance scrobbling & now playing", badge: "off" },
     CommandEntry { name: "/theme", description: "Dark, light, or liquid glass", badge: "dark" },
     CommandEntry { name: "/settings", description: "Playback and interface settings", badge: "open" },
     CommandEntry { name: "/queue", description: "View current & autoplay queue", badge: "open" },
@@ -226,12 +229,69 @@ fn mini_button_at(width: i32, x: f64, y: f64) -> Option<MiniButton> {
     })
 }
 
-fn search_result_at(width: u32, x: f64, y: f64, list_top: u32, visible: usize, scroll: usize, total: usize) -> Option<usize> {
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollState {
+    current: f64,
+    target: f64,
+}
+
+impl ScrollState {
+    fn reset(&mut self) {
+        self.current = 0.0;
+        self.target = 0.0;
+    }
+
+    fn max_px(total: usize, visible: usize, row_h: u32) -> f64 {
+        total.saturating_sub(visible) as f64 * f64::from(row_h)
+    }
+
+    fn scroll_by(&mut self, delta_px: f64, max_px: f64, immediate_fraction: f64) {
+        self.target = (self.target + delta_px).clamp(0.0, max_px);
+        if immediate_fraction > 0.0 {
+            self.current = (self.current + delta_px * immediate_fraction).clamp(0.0, max_px);
+        }
+    }
+
+    fn ensure_visible(&mut self, index: usize, visible: usize, row_h: u32, max_px: f64) {
+        let rh = f64::from(row_h);
+        let top = index as f64 * rh;
+        let view_h = visible as f64 * rh;
+        if top < self.target {
+            self.target = top.clamp(0.0, max_px);
+        } else if top + rh > self.target + view_h {
+            self.target = (top + rh - view_h).clamp(0.0, max_px);
+        }
+    }
+
+    fn step(&mut self, dt_secs: f64) -> bool {
+        let diff = self.target - self.current;
+        if diff.abs() < 0.35 {
+            let moved = diff != 0.0;
+            self.current = self.target;
+            return moved;
+        }
+        let alpha = 1.0 - (-28.0 * dt_secs.clamp(0.001, 0.05)).exp();
+        self.current += diff * alpha;
+        true
+    }
+
+    fn animating(&self) -> bool {
+        (self.target - self.current).abs() >= 0.35
+    }
+}
+
+struct MiniBackdrop {
+    layer: LayerSurface,
+    viewport: wp_viewport::WpViewport,
+    pool: SlotPool,
+    configured: bool,
+}
+
+fn search_result_at(width: u32, x: f64, y: f64, list_top: u32, visible: usize, scroll_px: f64, total: usize) -> Option<usize> {
     if total == 0 || !(1.0..f64::from(width.saturating_sub(1))).contains(&x) { return None; }
-    if y < f64::from(list_top) { return None; }
-    let row = ((y - f64::from(list_top)) / f64::from(SONG_ROW_HEIGHT)) as usize;
-    if row >= visible { return None; }
-    let index = scroll + row;
+    let list_bottom = f64::from(list_top) + f64::from(visible.min(total) as u32 * SONG_ROW_HEIGHT);
+    if y < f64::from(list_top) || y >= list_bottom { return None; }
+    let index = ((y - f64::from(list_top) + scroll_px.max(0.0)) / f64::from(SONG_ROW_HEIGHT)) as usize;
     (index < total).then_some(index)
 }
 
@@ -260,6 +320,7 @@ enum PaletteCompletion {
     MiniAccountPlaylists(Vec<account_library::Playlist>),
     MiniPlayTracks(Vec<Track>),
     AddedAccountPlaylist(String),
+    ResonanceConnected(scrobble::ScrobbleStatus),
 }
 
 impl PopupMode {
@@ -488,6 +549,23 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         };
         (mode.width(), h)
     };
+    let backdrop = if mode == PopupMode::Mini {
+        // Transparent click-catcher layer below `bitbar-mini` so clicking anywhere outside closes it.
+        let b_surface = compositor.create_surface(&qh);
+        let b_viewport = viewporter.get_viewport(&b_surface, &qh, ());
+        b_surface.set_buffer_scale(1);
+        let b_layer = layer_shell.create_layer_surface(&qh, b_surface, Layer::Overlay, Some("bitbar-mini-backdrop"), None);
+        b_layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        b_layer.set_exclusive_zone(-1);
+        b_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        b_layer.set_size(0, 0);
+        b_layer.commit();
+        let b_pool = SlotPool::new(16, &shm).map_err(|_| "could not allocate mini-player backdrop buffer".to_owned())?;
+        Some(MiniBackdrop { layer: b_layer, viewport: b_viewport, pool: b_pool, configured: false })
+    } else {
+        None
+    };
+
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
     let fractional_scale = fractional_scale_manager.get_fractional_scale(&surface, &qh, ());
@@ -519,6 +597,7 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         output_state: OutputState::new(&globals, &qh),
         shm,
         layer,
+        backdrop,
         pool,
         mini_control,
         _viewporter: viewporter,
@@ -531,6 +610,9 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         height,
         configured: false,
         exit: false,
+        dirty: false,
+        frame_pending: false,
+        last_anim_tick: Instant::now(),
         keyboard: None,
         pointer: None,
         drag_target: None,
@@ -543,8 +625,8 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         mini_playlists: Vec::new(),
         mini_account_playlists: Vec::new(),
         mini_playlists_loaded: false,
-        mini_playlist_scroll: 0,
-        mini_queue_scroll: 0,
+        mini_playlist_scroll: ScrollState::default(),
+        mini_queue_scroll: ScrollState::default(),
         mini_added_flash: None,
         mini_new_playlist: None,
         disc_angle: 0.0,
@@ -554,7 +636,7 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         mono_font,
         query: String::new(),
         searched_query: String::new(),
-        search_scroll: 0,
+        search_scroll: ScrollState::default(),
         search_hover_row: None,
         search_strip_hover: None,
         search_history: load_search_history(),
@@ -562,7 +644,7 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         command_palette: false,
         command_query: String::new(),
         command_selected: 0,
-        command_scroll: 0,
+        command_scroll: ScrollState::default(),
         palette_view: PaletteView::Commands,
         palette_items: Vec::new(),
         palette_history: Vec::new(),
@@ -592,24 +674,25 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
     while !app.exit {
         let is_actively_playing = mode == PopupMode::Mini
             && app.status.as_ref().is_some_and(|s| s.playing && !s.paused);
+        let animating = app.has_active_scroll() || app.dirty;
         let fast_poll = app.update_check_rx.is_some()
             || app.update_progress_rx.is_some()
             || !app.covers_pending.is_empty()
-            || is_actively_playing;
+            || is_actively_playing
+            || animating;
         let needs_poll = mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some() || fast_poll;
         if !needs_poll {
             event_queue.blocking_dispatch(&mut app).map_err(|_| "Wayland event loop failed".to_owned())?;
             continue;
         }
         event_queue.dispatch_pending(&mut app).map_err(|_| "Wayland event loop failed".to_owned())?;
-        let mut updated = false;
+        let mut updated = app.step_animations();
         if (mode == PopupMode::Mini || app.showing_home_queue()) && app.last_status_poll.elapsed() >= Duration::from_millis(500) {
             app.refresh_status(&qh);
         }
         if is_actively_playing {
             let dt = app.disc_last_tick.elapsed().as_secs_f32();
             if dt >= 0.08 {
-                // One revolution in 20 seconds per DESIGN.md 5.5
                 app.disc_angle = (app.disc_angle + dt * (std::f32::consts::TAU / 20.0)) % std::f32::consts::TAU;
                 app.disc_last_tick = Instant::now();
                 updated = true;
@@ -621,8 +704,13 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
         if app.poll_covers() { updated = true; }
         if app.poll_update_check() { updated = true; }
         if app.poll_update_progress() { updated = true; }
-        if updated { app.redraw(&qh); }
-        let fast_poll = app.update_check_rx.is_some() || app.update_progress_rx.is_some() || !app.covers_pending.is_empty() || is_actively_playing;
+        if updated { app.request_redraw(&qh); }
+        let fast_poll = app.update_check_rx.is_some()
+            || app.update_progress_rx.is_some()
+            || !app.covers_pending.is_empty()
+            || is_actively_playing
+            || app.has_active_scroll()
+            || app.dirty;
         if !(mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some() || fast_poll) { continue; }
         let _ = connection.flush();
         let Some(read_guard) = event_queue.prepare_read() else { continue; };
@@ -635,7 +723,7 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
             },
         ];
         let fd_count = if app.mini_control.is_some() { 2 } else { 1 };
-        let timeout_ms = if is_actively_playing { 100 } else if fast_poll { 60 } else { 250 };
+        let timeout_ms = if app.has_active_scroll() || app.dirty { 6 } else if is_actively_playing { 80 } else if fast_poll { 50 } else { 250 };
         let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), fd_count, timeout_ms) };
         if ready < 0 {
             let error = std::io::Error::last_os_error();
@@ -709,6 +797,7 @@ struct Spotlight {
     output_state: OutputState,
     shm: Shm,
     layer: LayerSurface,
+    backdrop: Option<MiniBackdrop>,
     pool: SlotPool,
     mini_control: Option<MiniControl>,
     _viewporter: wp_viewporter::WpViewporter,
@@ -721,6 +810,9 @@ struct Spotlight {
     height: u32,
     configured: bool,
     exit: bool,
+    dirty: bool,
+    frame_pending: bool,
+    last_anim_tick: Instant,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     drag_target: Option<MiniDrag>,
@@ -733,8 +825,8 @@ struct Spotlight {
     mini_playlists: Vec<playlist::Playlist>,
     mini_account_playlists: Vec<account_library::Playlist>,
     mini_playlists_loaded: bool,
-    mini_playlist_scroll: usize,
-    mini_queue_scroll: usize,
+    mini_playlist_scroll: ScrollState,
+    mini_queue_scroll: ScrollState,
     mini_added_flash: Option<(String, Instant)>,
     mini_new_playlist: Option<String>,
     disc_angle: f32,
@@ -744,7 +836,7 @@ struct Spotlight {
     mono_font: Font,
     query: String,
     searched_query: String,
-    search_scroll: usize,
+    search_scroll: ScrollState,
     search_hover_row: Option<usize>,
     search_strip_hover: Option<StripHit>,
     search_history: Vec<String>,
@@ -752,7 +844,7 @@ struct Spotlight {
     command_palette: bool,
     command_query: String,
     command_selected: usize,
-    command_scroll: usize,
+    command_scroll: ScrollState,
     palette_view: PaletteView,
     palette_items: Vec<Row>,
     palette_history: Vec<Frame>,
@@ -877,8 +969,35 @@ impl Spotlight {
         (1 + INPUT_HEIGHT + strip + 1 + shown * SONG_ROW_HEIGHT + footer + 1).min(MAX_HEIGHT)
     }
 
+    fn has_active_scroll(&self) -> bool {
+        self.search_scroll.animating()
+            || self.command_scroll.animating()
+            || self.mini_playlist_scroll.animating()
+            || self.mini_queue_scroll.animating()
+    }
+
+    fn step_animations(&mut self) -> bool {
+        let dt = self.last_anim_tick.elapsed().as_secs_f64();
+        self.last_anim_tick = Instant::now();
+        let a = self.search_scroll.step(dt);
+        let b = self.command_scroll.step(dt);
+        let c = self.mini_playlist_scroll.step(dt);
+        let d = self.mini_queue_scroll.step(dt);
+        a || b || c || d
+    }
+
+    fn request_redraw(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured { return; }
+        if !self.frame_pending {
+            self.redraw(qh);
+        } else {
+            self.dirty = true;
+        }
+    }
+
     fn redraw(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured { return; }
+        self.dirty = false;
         let (base_w, base_h) = if self.mode == PopupMode::Mini {
             (MINI_WIDTH, self.desired_height())
         } else {
@@ -930,14 +1049,14 @@ impl Spotlight {
                 pipeline_stage: self.mini_pipeline_stage,
                 playlists: &self.mini_playlists,
                 account_playlists: &self.mini_account_playlists,
-                playlist_scroll: self.mini_playlist_scroll,
-                queue_scroll: self.mini_queue_scroll,
+                playlist_scroll_px: self.mini_playlist_scroll.current,
+                queue_scroll_px: self.mini_queue_scroll.current,
                 new_playlist_input: self.mini_new_playlist.as_deref(),
             });
         } else if self.command_palette {
             render_commands(canvas, buffer_width, buffer_height, base_w, base_h, scale, &theme, PaletteRender {
                 ui_font: &self.font, mono_font: &self.mono_font, query: &self.command_query,
-                selected: self.command_selected, scroll: self.command_scroll, message: &self.message,
+                selected: self.command_selected, scroll_px: self.command_scroll.current, message: &self.message,
                 settings: &self.settings, view: self.palette_view, items: &self.palette_items,
                 eq_band: self.eq_band, filter: self.page_filter.as_deref(), input: self.palette_input.as_ref(),
                 available_update: self.available_update.as_ref(), update_state: self.update_state.as_ref(),
@@ -949,7 +1068,7 @@ impl Spotlight {
                 ghost: ghost.as_deref(),
                 tracks: &tracks,
                 selected: self.selected,
-                scroll: self.search_scroll,
+                scroll_px: self.search_scroll.current,
                 hover_row: self.search_hover_row,
                 strip_hover: self.search_strip_hover,
                 message: &self.message,
@@ -961,8 +1080,11 @@ impl Spotlight {
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, buffer_width as i32, buffer_height as i32);
         let _ = buffer.attach_to(surface);
+        if !self.frame_pending {
+            surface.frame(qh, surface.clone());
+            self.frame_pending = true;
+        }
         self.layer.commit();
-        let _ = qh;
     }
 
     fn queue_cover_url(&mut self, url: &str) {
@@ -1170,7 +1292,11 @@ impl Spotlight {
                 MiniTab::Autoplay => self.mini_request("autoplay-set", "toggle", None, Vec::new(), 0, qh),
             }
         } else if self.mini_panel == MiniPanel::Queue && y >= MINI_QUEUE_START as f64 {
-            let row = ((y - MINI_QUEUE_START as f64) / MINI_QUEUE_ROW_HEIGHT as f64) as usize + self.mini_queue_scroll;
+            let q_len = self.status.as_ref().map(|s| s.up_next.len()).unwrap_or(0);
+            let visible_q = q_len.min(MINI_MAX_QUEUE_ROWS).max(1);
+            let q_bottom = f64::from(MINI_QUEUE_START + visible_q as u32 * MINI_QUEUE_ROW_HEIGHT);
+            if y >= q_bottom { return; }
+            let row = ((y - f64::from(MINI_QUEUE_START) + self.mini_queue_scroll.current.max(0.0)) / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
             if let Some(status) = self.status.as_ref() {
                 if row < status.up_next.len() {
                     if let Some(index) = daemon::upcoming_index(status.queue_index, status.queue_length, status.repeat, row) {
@@ -1179,18 +1305,18 @@ impl Spotlight {
                 }
             }
         } else if self.mini_panel == MiniPanel::Playlists && y >= MINI_QUEUE_START as f64 {
-            let visual_row = ((y - MINI_QUEUE_START as f64) / MINI_QUEUE_ROW_HEIGHT as f64) as usize;
             let total_lists = self.mini_playlist_rows_len();
             let visible_lists = total_lists.min(MINI_MAX_PLAYLIST_ROWS).max(1);
-            if visual_row == visible_lists {
+            let list_bottom = f64::from(MINI_QUEUE_START + visible_lists as u32 * MINI_QUEUE_ROW_HEIGHT);
+            if y >= list_bottom && y < list_bottom + f64::from(MINI_QUEUE_ROW_HEIGHT) {
                 self.start_mini_new_playlist();
                 self.redraw(qh);
                 return;
             }
-            if total_lists == 0 {
+            if total_lists == 0 || y >= list_bottom {
                 return;
             }
-            let row = self.mini_playlist_scroll + visual_row;
+            let row = ((y - f64::from(MINI_QUEUE_START) + self.mini_playlist_scroll.current.max(0.0)) / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
             if row >= total_lists { return; }
             if x >= MINI_PLAYLIST_ADD_X {
                 self.add_current_track_to_playlist_row(row, qh);
@@ -1256,7 +1382,7 @@ impl Spotlight {
             self.message.clear();
             self.results.clear();
             self.covers.clear();
-            self.search_scroll = 0;
+            self.search_scroll.reset();
             self.redraw(qh);
             return;
         }
@@ -1268,7 +1394,7 @@ impl Spotlight {
             Ok(results) => {
                 self.results = results;
                 self.selected = 0;
-                self.search_scroll = 0;
+                self.search_scroll.reset();
                 self.searched_query = query.clone();
                 self.message = if self.results.is_empty() { format!("No results for: {query}") } else { String::new() };
                 self.sync_visible_covers();
@@ -1296,7 +1422,7 @@ impl Spotlight {
             match result {
                 Ok(()) => {
                     self.selected = 0;
-                    self.search_scroll = 0;
+                    self.search_scroll.reset();
                     self.refresh_status(qh);
                 }
                 Err(error) => {
@@ -1348,21 +1474,14 @@ impl Spotlight {
     }
 
     fn adjust_search_scroll(&mut self) {
-        if self.selected < self.search_scroll {
-            self.search_scroll = self.selected;
-        } else if self.selected >= self.search_scroll + VISIBLE_ROWS {
-            self.search_scroll = self.selected + 1 - VISIBLE_ROWS;
-        }
+        let total = self.visible_search_count();
+        let max_px = ScrollState::max_px(total, VISIBLE_ROWS, SONG_ROW_HEIGHT);
+        self.search_scroll.ensure_visible(self.selected, VISIBLE_ROWS, SONG_ROW_HEIGHT, max_px);
     }
 
     fn adjust_command_scroll(&mut self, total: usize) {
-        let max_scroll = total.saturating_sub(VISIBLE_ROWS);
-        if self.command_selected < self.command_scroll {
-            self.command_scroll = self.command_selected;
-        } else if self.command_selected >= self.command_scroll + VISIBLE_ROWS {
-            self.command_scroll = self.command_selected + 1 - VISIBLE_ROWS;
-        }
-        self.command_scroll = self.command_scroll.min(max_scroll);
+        let max_px = ScrollState::max_px(total, VISIBLE_ROWS, COMMAND_ROW_HEIGHT);
+        self.command_scroll.ensure_visible(self.command_selected, VISIBLE_ROWS, COMMAND_ROW_HEIGHT, max_px);
     }
 
     fn matching_commands(&self) -> Vec<usize> { filtered_commands(&self.command_query) }
@@ -1388,14 +1507,29 @@ impl Spotlight {
         Err(error)
     }
 
+    fn set_theme_local_and_notify(&mut self, value: &str) -> Result<String, String> {
+        let mut settings = Settings::load();
+        let saved = settings.set_theme(value)?;
+        settings.save()?;
+        self.settings = settings;
+        // Best-effort sync to a running daemon; an older daemon must not block switching theme locally.
+        if daemon::socket_path().is_ok_and(|path| path.exists()) {
+            let _ = daemon::send(&daemon::Request {
+                cmd: "theme-set".into(),
+                query: saved.into(),
+                value: None,
+                tracks: Vec::new(),
+                index: 0,
+            });
+        }
+        Ok(format!("Saved {saved} theme"))
+    }
+
     fn run_palette_action(&mut self, command: &str, args: &str) -> Result<String, String> {
         let (action, name) = command_parts(args);
         match command {
             "/theme" if args.is_empty() => Ok(self.open_page(PaletteView::Theme)),
-            "/theme" => {
-                self.send_palette("theme-set", args, None, 0)?;
-                Ok(format!("Saved {} theme", self.settings.theme))
-            }
+            "/theme" => self.set_theme_local_and_notify(args),
             "/quality" if args.is_empty() => Ok(self.open_page(PaletteView::Quality)),
             "/quality" => {
                 self.send_palette("quality-set", args, None, 0)?;
@@ -1443,6 +1577,30 @@ impl Spotlight {
             }
             "/login" if args.is_empty() => Ok(self.open_page(PaletteView::Login)),
             "/login" => Err("Use /login to open setup or /login logout to sign out".into()),
+            "/scrobble" => match action {
+                "" | "status" => Ok(self.open_page(PaletteView::Scrobble)),
+                "on" | "off" | "toggle" => {
+                    let st = scrobble::set_enabled(action)?;
+                    Ok(format!("Resonance: {}", st.short_label()))
+                }
+                "disconnect" => {
+                    scrobble::disconnect()?;
+                    Ok("Resonance disconnected".into())
+                }
+                "connect" if !name.is_empty() => {
+                    let (user, token) = scrobble::parse_connect_input(name)?;
+                    self.open_page(PaletteView::Scrobble);
+                    self.start_palette_job(move || {
+                        scrobble::connect_api_key(&user, &token, None).map(PaletteCompletion::ResonanceConnected)
+                    });
+                    Ok("Verifying Resonance API key…".into())
+                }
+                "url" if !name.is_empty() => {
+                    let st = scrobble::set_base_url(name)?;
+                    Ok(format!("Resonance server: {}", st.base_url))
+                }
+                _ => Err("Open /scrobble to configure Resonance".into()),
+            },
             "/settings" => Ok(self.open_page(PaletteView::Settings)),
             "/queue" => Ok(self.open_page(PaletteView::Queue)),
             "/mini" => {
@@ -1473,6 +1631,7 @@ impl Spotlight {
                 Row::new("/autoplay", if self.settings.autoplay { "on" } else { "off" }, Action::ToggleAutoplay),
                 Row::new("/playlist", "Local and account playlists", Action::Page(PaletteView::Playlists)),
                 Row::new("/addon", "Sources & priorities", Action::Page(PaletteView::Addons)),
+                Row::new("/scrobble · Resonance", scrobble::status().short_label(), Action::Page(PaletteView::Scrobble)),
                 Row::new("/login", "Optional YouTube login", Action::Page(PaletteView::Login)),
             ],
             PaletteView::Theme => [("dark", "Dark"), ("light", "Light"), ("glass", "Liquid Glass")]
@@ -1510,6 +1669,21 @@ impl Spotlight {
             }
             PaletteView::Addons => std::iter::once(Row::new("/add", "Add from a URL", Action::Prompt(Field::AddonUrl)))
                 .chain(addon::summaries().into_iter().map(|item| Row::new(&item.name, item.host, Action::Addon(item.name.clone())))).collect(),
+            PaletteView::Scrobble => {
+                let st = scrobble::status();
+                if st.configured {
+                    vec![
+                        Row::new("/toggle · Scrobbling", if st.enabled { "on" } else { "paused" }, Action::ToggleScrobble),
+                        Row::new("/connect · Update API key", format!("@{} on {}", st.username, st.base_url), Action::Prompt(Field::ResonanceConnect)),
+                        Row::new("/server · Instance URL", st.base_url, Action::Prompt(Field::ResonanceUrl)),
+                        Row::new("/disconnect · Remove Resonance", "Clear saved key", Action::ScrobbleDisconnect),
+                    ]
+                } else {
+                    vec![
+                        Row::new("/connect · API key", "Format: username:api_key", Action::Prompt(Field::ResonanceConnect)),
+                    ]
+                }
+            }
             PaletteView::Login => {
                 let status = crate::auth::status();
                 if status.logged_in {
@@ -1541,7 +1715,7 @@ impl Spotlight {
         self.palette_view = page;
         self.palette_items = rows;
         self.command_selected = 0;
-        self.command_scroll = 0;
+        self.command_scroll.reset();
     }
 
     fn start_inline_update(&mut self) {
@@ -1706,9 +1880,9 @@ impl Spotlight {
         match action {
             Action::Page(page) => Ok(self.open_page(page)),
             Action::Theme(value) => {
-                self.send_palette("theme-set", value, None, 0)?;
+                let message = self.set_theme_local_and_notify(value)?;
                 self.palette_items = self.page_rows(PaletteView::Theme);
-                Ok(String::new())
+                Ok(message)
             }
             Action::Quality(value) => {
                 self.send_palette("quality-set", value, None, 0)?;
@@ -1719,6 +1893,16 @@ impl Spotlight {
                 self.send_palette("autoplay-set", "toggle", None, 0)?;
                 self.palette_items = self.page_rows(PaletteView::Settings);
                 Ok(String::new())
+            }
+            Action::ToggleScrobble => {
+                let st = scrobble::set_enabled("toggle")?;
+                self.palette_items = self.page_rows(PaletteView::Scrobble);
+                Ok(format!("Resonance: {}", st.short_label()))
+            }
+            Action::ScrobbleDisconnect => {
+                scrobble::disconnect()?;
+                self.refresh_menu();
+                Ok("Resonance disconnected".into())
             }
             Action::Prompt(field) => Ok(self.prompt(field)),
             Action::Addon(name) => {
@@ -1782,7 +1966,7 @@ impl Spotlight {
                 while self.palette_view != page && self.back_page() {}
                 self.page_filter = None;
                 self.command_selected = 0;
-                self.command_scroll = 0;
+                self.command_scroll.reset();
                 Ok(message.into())
             }
             Action::OpenBrowser(id) => {
@@ -1811,7 +1995,7 @@ impl Spotlight {
     fn refresh_menu(&mut self) {
         self.palette_items = self.page_rows(self.palette_view);
         self.command_selected = 0;
-        self.command_scroll = 0;
+        self.command_scroll.reset();
         self.page_filter = None;
     }
 
@@ -1839,6 +2023,18 @@ impl Spotlight {
                 let updated = addon::set_quality(&name, &value)?;
                 if let Some(row) = self.palette_items.iter_mut().find(|row| row.label == "/quality") { row.detail = updated.quality; }
                 "Add-on quality saved".into()
+            }
+            Field::ResonanceConnect => {
+                let (user, token) = scrobble::parse_connect_input(&value)?;
+                self.start_palette_job(move || {
+                    scrobble::connect_api_key(&user, &token, None).map(PaletteCompletion::ResonanceConnected)
+                });
+                return Ok("Verifying Resonance API key…".into());
+            }
+            Field::ResonanceUrl => {
+                let st = scrobble::set_base_url(&value)?;
+                self.refresh_menu();
+                format!("Resonance server: {}", st.base_url)
             }
         };
         self.palette_input = None;
@@ -1913,6 +2109,11 @@ impl Spotlight {
                 self.mini_added_flash = Some((format!("Added to {title}"), Instant::now()));
                 return true;
             }
+            Ok(PaletteCompletion::ResonanceConnected(st)) => {
+                self.palette_input = None;
+                self.refresh_menu();
+                format!("Connected Resonance: {}", st.short_label())
+            }
             Ok(PaletteCompletion::MiniPlayTracks(tracks)) => {
                 if tracks.is_empty() {
                     return true;
@@ -1955,23 +2156,19 @@ impl Spotlight {
 
     fn click_palette(&mut self, y: f64, qh: &QueueHandle<Self>) {
         let list_top = 1 + INPUT_HEIGHT + 1;
+        let list_bottom = list_top + VISIBLE_ROWS as u32 * COMMAND_ROW_HEIGHT;
         if self.palette_job.is_some() || self.palette_input.is_some() || self.palette_view == PaletteView::Eq
-            || y < f64::from(list_top) { return; }
-        let visual_row = ((y - f64::from(list_top)) / f64::from(COMMAND_ROW_HEIGHT)) as usize;
-        if visual_row >= VISIBLE_ROWS { return; }
+            || y < f64::from(list_top) || y >= f64::from(list_bottom) { return; }
+        let index = ((y - f64::from(list_top) + self.command_scroll.current.max(0.0)) / f64::from(COMMAND_ROW_HEIGHT)) as usize;
         if self.palette_view == PaletteView::Commands {
-            let index = self.command_scroll + visual_row;
             if index < self.matching_commands().len() {
                 self.command_selected = index;
                 self.activate_command(qh);
             }
-        } else {
-            let index = self.command_scroll + visual_row;
-            if index < self.matching_rows().len() {
-                self.command_selected = index;
-                self.activate_selected_menu();
-                self.redraw(qh);
-            }
+        } else if index < self.matching_rows().len() {
+            self.command_selected = index;
+            self.activate_selected_menu();
+            self.redraw(qh);
         }
     }
 
@@ -2022,7 +2219,7 @@ impl Spotlight {
             let total = self.matching_rows().len();
             match (self.palette_view, event.keysym) {
                 (_, Keysym::Escape) => {
-                    if self.page_filter.take().is_some() { self.command_selected = 0; self.command_scroll = 0; self.message.clear(); }
+                    if self.page_filter.take().is_some() { self.command_selected = 0; self.command_scroll.reset(); self.message.clear(); }
                     else { self.back_page(); }
                 }
                 (PaletteView::Eq, Keysym::Tab) => self.eq_band = Some(self.eq_band.map_or(0, |band| (band + 1) % 5)),
@@ -2045,7 +2242,7 @@ impl Spotlight {
                     self.command_selected = (self.command_selected + 1).min(total.saturating_sub(1));
                     self.adjust_command_scroll(total);
                 }
-                (_, Keysym::Home) => { self.command_selected = 0; self.command_scroll = 0; }
+                (_, Keysym::Home) => { self.command_selected = 0; self.command_scroll.reset(); }
                 (_, Keysym::End) => {
                     self.command_selected = total.saturating_sub(1);
                     self.adjust_command_scroll(total);
@@ -2056,7 +2253,7 @@ impl Spotlight {
                     if let Some(filter) = self.page_filter.as_mut() {
                         if filter.pop().is_none() { self.page_filter = None; }
                         self.command_selected = 0;
-                        self.command_scroll = 0;
+                        self.command_scroll.reset();
                     }
                 }
                 _ if !self.modifiers.ctrl && !self.modifiers.alt => {
@@ -2064,7 +2261,7 @@ impl Spotlight {
                         let filter = self.page_filter.get_or_insert_with(String::new);
                         if filter.len() + text.len() <= 128 { filter.push_str(&text); }
                         self.command_selected = 0;
-                        self.command_scroll = 0;
+                        self.command_scroll.reset();
                         self.message.clear();
                     }
                 }
@@ -2078,7 +2275,7 @@ impl Spotlight {
             Keysym::Escape => {
                 self.command_palette = false;
                 self.command_query.clear();
-                self.command_scroll = 0;
+                self.command_scroll.reset();
                 self.message.clear();
                 self.redraw(qh);
             }
@@ -2100,7 +2297,7 @@ impl Spotlight {
             Keysym::BackSpace => {
                 self.command_query.pop();
                 self.command_selected = 0;
-                self.command_scroll = 0;
+                self.command_scroll.reset();
                 if self.command_query.is_empty() { self.command_palette = false; }
                 self.redraw(qh);
             }
@@ -2109,7 +2306,7 @@ impl Spotlight {
                     if let Some(text) = event.utf8.filter(|text| !text.chars().any(char::is_control)) {
                         self.command_query.push_str(&text);
                         self.command_selected = 0;
-                        self.command_scroll = 0;
+                        self.command_scroll.reset();
                         self.message.clear();
                     }
                 }
@@ -2123,7 +2320,7 @@ impl Spotlight {
         self.covers.clear();
         self.searched_query.clear();
         self.selected = 0;
-        self.search_scroll = 0;
+        self.search_scroll.reset();
         if self.query.is_empty() {
             self.status = fetch_status();
             self.sync_visible_covers();
@@ -2222,7 +2419,7 @@ impl Spotlight {
                     self.covers.clear();
                     self.searched_query.clear();
                     self.selected = 0;
-                    self.search_scroll = 0;
+                    self.search_scroll.reset();
                     self.redraw(qh);
                 }
             }
@@ -2261,7 +2458,7 @@ impl Spotlight {
                             self.command_palette = true;
                             self.command_query.clear();
                             self.command_selected = 0;
-                            self.command_scroll = 0;
+                            self.command_scroll.reset();
                             self.palette_view = PaletteView::Commands;
                             self.palette_history.clear();
                             self.page_filter = None;
@@ -2273,7 +2470,7 @@ impl Spotlight {
                             self.covers.clear();
                             self.searched_query.clear();
                             self.selected = 0;
-                            self.search_scroll = 0;
+                            self.search_scroll.reset();
                             self.message.clear();
                         }
                     }
@@ -2287,7 +2484,14 @@ impl Spotlight {
 impl CompositorHandler for Spotlight {
     fn scale_factor_changed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _new_factor: i32) {}
     fn transform_changed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _new_transform: wl_output::Transform) {}
-    fn frame(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _time: u32) {}
+    fn frame(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _time: u32) {
+        if surface != self.layer.wl_surface() { return; }
+        self.frame_pending = false;
+        let moved = self.step_animations();
+        if moved || self.dirty {
+            self.redraw(qh);
+        }
+    }
     fn surface_enter(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _output: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _output: &wl_output::WlOutput) {}
 }
@@ -2300,9 +2504,29 @@ impl OutputHandler for Spotlight {
 }
 
 impl LayerShellHandler for Spotlight {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) { self.exit = true; }
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if layer.wl_surface() == self.layer.wl_surface() {
+            self.exit = true;
+        }
+    }
 
-    fn configure(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _layer: &LayerSurface, configure: LayerSurfaceConfigure, _serial: u32) {
+    fn configure(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _serial: u32) {
+        if let Some(backdrop) = self.backdrop.as_mut() {
+            if backdrop.layer.wl_surface() == layer.wl_surface() {
+                let w = configure.new_size.0.max(1);
+                let h = configure.new_size.1.max(1);
+                if let Ok((buffer, canvas)) = backdrop.pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888) {
+                    canvas.fill(0);
+                    backdrop.viewport.set_destination(w as i32, h as i32);
+                    let b_surface = backdrop.layer.wl_surface();
+                    b_surface.damage_buffer(0, 0, 1, 1);
+                    let _ = buffer.attach_to(b_surface);
+                    backdrop.layer.commit();
+                    backdrop.configured = true;
+                }
+                return;
+            }
+        }
         if configure.new_size.0 > 0 { self.width = configure.new_size.0; }
         if configure.new_size.1 > 0 { self.height = configure.new_size.1; }
         self.configured = true;
@@ -2336,21 +2560,41 @@ impl KeyboardHandler for Spotlight {
     fn update_modifiers(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _keyboard: &wl_keyboard::WlKeyboard, _serial: u32, modifiers: Modifiers, _layout: u32) { self.modifiers = modifiers; }
 }
 
-fn scroll_steps(axis: AxisScroll) -> isize {
-    if axis.discrete != 0 {
-        axis.discrete.signum() as isize
-    } else if axis.absolute.abs() >= 1.0 {
-        axis.absolute.signum() as isize
+fn scroll_delta(axis: AxisScroll, row_h: u32) -> Option<(f64, f64)> {
+    if axis.discrete == 0 {
+        if axis.absolute.abs() > 0.01 {
+            Some((axis.absolute * 1.45, 0.85))
+        } else {
+            None
+        }
     } else {
-        0
+        Some((f64::from(axis.discrete) * (f64::from(row_h) * 1.35), 0.25))
     }
 }
 
 impl PointerHandler for Spotlight {
     fn pointer_frame(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
-            if &event.surface != self.layer.wl_surface() { continue; }
+            let is_backdrop = self.backdrop.as_ref().is_some_and(|b| &event.surface == b.layer.wl_surface());
+            if is_backdrop {
+                if matches!(event.kind, PointerEventKind::Press { .. }) && self.drag_target.is_none() {
+                    self.exit = true;
+                    return;
+                }
+                if self.drag_target.is_none() {
+                    continue;
+                }
+            }
+            if &event.surface != self.layer.wl_surface() && self.drag_target.is_none() {
+                continue;
+            }
             match event.kind {
+                PointerEventKind::Motion { .. } if self.drag_target.is_some() => {
+                    self.update_mini_drag(mini_base_coord(event.position.0), false, qh);
+                }
+                PointerEventKind::Release { button, .. } if button == 0x110 && self.drag_target.is_some() => {
+                    self.update_mini_drag(mini_base_coord(event.position.0), true, qh);
+                }
                 PointerEventKind::Press { button, .. } if button == 0x110 && self.mode == PopupMode::Mini => {
                     self.click_mini(mini_base_coord(event.position.0), mini_base_coord(event.position.1), qh);
                 }
@@ -2379,26 +2623,28 @@ impl PointerHandler for Spotlight {
                     }
                     let total = self.visible_search_count();
                     let list_top = self.search_list_top();
-                    if let Some(index) = search_result_at(WIDTH, event.position.0, event.position.1, list_top, VISIBLE_ROWS, self.search_scroll, total) {
+                    if let Some(index) = search_result_at(WIDTH, event.position.0, event.position.1, list_top, VISIBLE_ROWS, self.search_scroll.current, total) {
                         self.selected = index;
                         self.submit(conn, qh);
                     }
-                }
-                PointerEventKind::Motion { .. } if self.drag_target.is_some() => {
-                    self.update_mini_drag(mini_base_coord(event.position.0), false, qh);
                 }
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } if self.mode == PopupMode::Mini => {
                     let bx = mini_base_coord(event.position.0);
                     let by = mini_base_coord(event.position.1);
                     let hover = mini_button_at(MINI_WIDTH as i32, bx, by);
                     let (hover_row, hover_plus) = if self.mini_panel == MiniPanel::Playlists && by >= f64::from(MINI_QUEUE_START) {
-                        let vr = ((by - f64::from(MINI_QUEUE_START)) / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
                         let total_lists = self.mini_playlist_rows_len();
                         let visible_lists = total_lists.min(MINI_MAX_PLAYLIST_ROWS).max(1);
-                        if vr < visible_lists && total_lists > 0 && self.mini_playlist_scroll + vr < total_lists {
-                            (Some(vr), bx >= MINI_PLAYLIST_ADD_X)
-                        } else if vr == visible_lists {
-                            (Some(vr), false)
+                        let list_bottom = f64::from(MINI_QUEUE_START + visible_lists as u32 * MINI_QUEUE_ROW_HEIGHT);
+                        if by >= list_bottom && by < list_bottom + f64::from(MINI_QUEUE_ROW_HEIGHT) {
+                            (Some(total_lists), false)
+                        } else if total_lists > 0 && by < list_bottom {
+                            let row = ((by - f64::from(MINI_QUEUE_START) + self.mini_playlist_scroll.current.max(0.0)) / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
+                            if row < total_lists {
+                                (Some(row), bx >= MINI_PLAYLIST_ADD_X)
+                            } else {
+                                (None, false)
+                            }
                         } else {
                             (None, false)
                         }
@@ -2409,7 +2655,7 @@ impl PointerHandler for Spotlight {
                         self.mini_hover = hover;
                         self.mini_hover_row = hover_row;
                         self.mini_hover_plus = hover_plus;
-                        self.redraw(qh);
+                        self.request_redraw(qh);
                     }
                 }
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } if self.mode == PopupMode::Search && !self.command_palette => {
@@ -2417,11 +2663,11 @@ impl PointerHandler for Spotlight {
                         update_strip_hit(WIDTH, event.position.0, event.position.1, 1 + INPUT_HEIGHT)
                     } else { None };
                     let list_top = self.search_list_top();
-                    let hover_row = search_result_at(WIDTH, event.position.0, event.position.1, list_top, VISIBLE_ROWS, self.search_scroll, self.visible_search_count());
+                    let hover_row = search_result_at(WIDTH, event.position.0, event.position.1, list_top, VISIBLE_ROWS, self.search_scroll.current, self.visible_search_count());
                     if strip_hit != self.search_strip_hover || hover_row != self.search_hover_row {
                         self.search_strip_hover = strip_hit;
                         self.search_hover_row = hover_row;
-                        self.redraw(qh);
+                        self.request_redraw(qh);
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -2430,36 +2676,39 @@ impl PointerHandler for Spotlight {
                         || std::mem::take(&mut self.mini_hover_plus)
                         || self.search_hover_row.take().is_some()
                         || self.search_strip_hover.take().is_some();
-                    if changed { self.redraw(qh); }
+                    if changed { self.request_redraw(qh); }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    let delta = scroll_steps(vertical);
-                    if delta != 0 {
+                    let row_h = if self.mode == PopupMode::Mini {
+                        MINI_QUEUE_ROW_HEIGHT
+                    } else if self.command_palette {
+                        COMMAND_ROW_HEIGHT
+                    } else {
+                        SONG_ROW_HEIGHT
+                    };
+                    if let Some((delta_px, immediate)) = scroll_delta(vertical, row_h) {
                         if self.mode == PopupMode::Mini {
                             if self.mini_panel == MiniPanel::Playlists {
-                                let max_s = self.mini_playlist_rows_len().saturating_sub(MINI_MAX_PLAYLIST_ROWS);
-                                let next = (self.mini_playlist_scroll as isize + delta).clamp(0, max_s as isize) as usize;
-                                if next != self.mini_playlist_scroll { self.mini_playlist_scroll = next; self.redraw(qh); }
+                                let max_px = ScrollState::max_px(self.mini_playlist_rows_len(), MINI_MAX_PLAYLIST_ROWS, MINI_QUEUE_ROW_HEIGHT);
+                                self.mini_playlist_scroll.scroll_by(delta_px, max_px, immediate);
+                                self.request_redraw(qh);
                             } else if self.mini_panel == MiniPanel::Queue {
                                 let q_len = self.status.as_ref().map(|s| s.up_next.len()).unwrap_or(0);
-                                let max_s = q_len.saturating_sub(MINI_MAX_QUEUE_ROWS);
-                                let next = (self.mini_queue_scroll as isize + delta).clamp(0, max_s as isize) as usize;
-                                if next != self.mini_queue_scroll { self.mini_queue_scroll = next; self.redraw(qh); }
+                                let max_px = ScrollState::max_px(q_len, MINI_MAX_QUEUE_ROWS, MINI_QUEUE_ROW_HEIGHT);
+                                self.mini_queue_scroll.scroll_by(delta_px, max_px, immediate);
+                                self.request_redraw(qh);
                             }
                         } else if !self.command_palette {
-                            let max_s = self.visible_search_count().saturating_sub(VISIBLE_ROWS);
-                            let next = (self.search_scroll as isize + delta).clamp(0, max_s as isize) as usize;
-                            if next != self.search_scroll { self.search_scroll = next; self.redraw(qh); }
+                            let max_px = ScrollState::max_px(self.visible_search_count(), VISIBLE_ROWS, SONG_ROW_HEIGHT);
+                            self.search_scroll.scroll_by(delta_px, max_px, immediate);
+                            self.request_redraw(qh);
                         } else {
                             let total = if self.palette_view == PaletteView::Commands { self.matching_commands().len() } else { self.matching_rows().len() };
-                            let max_s = total.saturating_sub(VISIBLE_ROWS);
-                            let next = (self.command_scroll as isize + delta).clamp(0, max_s as isize) as usize;
-                            if next != self.command_scroll { self.command_scroll = next; self.redraw(qh); }
+                            let max_px = ScrollState::max_px(total, VISIBLE_ROWS, COMMAND_ROW_HEIGHT);
+                            self.command_scroll.scroll_by(delta_px, max_px, immediate);
+                            self.request_redraw(qh);
                         }
                     }
-                }
-                PointerEventKind::Release { button, .. } if button == 0x110 && self.drag_target.is_some() => {
-                    self.update_mini_drag(mini_base_coord(event.position.0), true, qh);
                 }
                 _ => {}
             }
@@ -2537,7 +2786,7 @@ fn draw_field_hints(canvas: &mut [u8], width: usize, height: usize, mono_font: &
     rule_x
 }
 
-fn draw_scrollbar(canvas: &mut [u8], width: usize, height: usize, right_edge_px: i32, top_px: i32, track_h_px: i32, total: usize, visible: usize, scroll: usize, theme: &Theme, scale: f32, thumb_color: ui::Color) {
+fn draw_scrollbar(canvas: &mut [u8], width: usize, height: usize, right_edge_px: i32, top_px: i32, track_h_px: i32, total: usize, visible: usize, row_h: u32, scroll_px: f64, theme: &Theme, scale: f32, thumb_color: ui::Color) {
     if total <= visible || track_h_px <= 16 { return; }
     let px = |value: i32| (value as f32 * scale).round() as i32;
     let bar_w = px(2).max(2);
@@ -2546,8 +2795,8 @@ fn draw_scrollbar(canvas: &mut [u8], width: usize, height: usize, right_edge_px:
     let inset_h = track_h_px - px(12);
     fill_rounded(canvas, width, height, bar_x, inset_top, bar_w, inset_h, 1, theme.border);
     let thumb_h = ((inset_h as f64 * visible as f64 / total as f64).round() as i32).max(px(16)).min(inset_h);
-    let max_scroll = total - visible;
-    let ratio = if max_scroll == 0 { 0.0 } else { scroll as f64 / max_scroll as f64 };
+    let max_px = ScrollState::max_px(total, visible, row_h);
+    let ratio = if max_px <= 0.0 { 0.0 } else { (scroll_px / max_px).clamp(0.0, 1.0) };
     let thumb_y = inset_top + ((inset_h - thumb_h) as f64 * ratio).round() as i32;
     fill_rounded(canvas, width, height, bar_x, thumb_y, bar_w, thumb_h, 1, thumb_color);
 }
@@ -2557,7 +2806,7 @@ struct SearchRender<'a> {
     ghost: Option<&'a str>,
     tracks: &'a [Track],
     selected: usize,
-    scroll: usize,
+    scroll_px: f64,
     hover_row: Option<usize>,
     strip_hover: Option<StripHit>,
     message: &'a str,
@@ -2567,7 +2816,7 @@ struct SearchRender<'a> {
 }
 
 fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, app: SearchRender<'_>) {
-    let SearchRender { query, ghost, tracks, selected, scroll, hover_row, strip_hover, message, available_update, update_state, cover_bg } = app;
+    let SearchRender { query, ghost, tracks, selected, scroll_px, hover_row, strip_hover, message, available_update, update_state, cover_bg } = app;
     let width = buffer_width as usize;
     let height = buffer_height as usize;
     let scale = scale_120.max(1) as f32 / 120.0;
@@ -2673,71 +2922,78 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
     fill_rect(canvas, width, height, bw, px(cur_y), px(logical_width as i32) - bw * 2, bw, theme.border);
     cur_y += 1;
 
-    let visible_slice = &tracks[scroll.min(tracks.len())..(scroll + VISIBLE_ROWS).min(tracks.len())];
-    for (visual, track) in visible_slice.iter().enumerate() {
-        let track_idx = scroll + visual;
-        let row_y = cur_y + visual as i32 * SONG_ROW_HEIGHT as i32;
+    let visible_count = tracks.len().min(VISIBLE_ROWS);
+    let clip_top = px(cur_y);
+    let row_h_px = px(SONG_ROW_HEIGHT as i32);
+    let clip_bottom = clip_top + visible_count as i32 * row_h_px;
+    let scroll_scaled = (scroll_px.max(0.0) * f64::from(scale)).round() as i32;
+
+    for (track_idx, track) in tracks.iter().enumerate() {
+        let row_y_px = clip_top + track_idx as i32 * row_h_px - scroll_scaled;
+        if row_y_px + row_h_px <= clip_top { continue; }
+        if row_y_px >= clip_bottom { break; }
         let is_sel = track_idx == selected;
         let is_hov = hover_row == Some(track_idx);
         if is_sel {
-            fill_rect(canvas, width, height, bw, px(row_y), px(logical_width as i32) - bw * 2, px(SONG_ROW_HEIGHT as i32), theme.selected);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, bw, row_y_px, px(logical_width as i32) - bw * 2, row_h_px, theme.selected);
         } else if is_hov {
-            fill_rect(canvas, width, height, bw, px(row_y), px(logical_width as i32) - bw * 2, px(SONG_ROW_HEIGHT as i32), theme.hover);
+            fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, bw, row_y_px, px(logical_width as i32) - bw * 2, row_h_px, theme.hover);
         }
 
         // 32x32 cover thumbnail (radius 4, opacity 0.9 unselected / 1.0 selected)
         let art_x = px(12);
-        let art_y = px(row_y + 6);
+        let art_y = row_y_px + px(6);
         let art_sz = px(32);
-        fill_rounded(canvas, width, height, art_x, art_y, art_sz, art_sz, px(4), theme.elevated);
+        fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, art_x, art_y, art_sz, art_sz, px(4), theme.elevated);
         if let Some(bytes) = cached_cover(&track.thumbnail) {
-            draw_cover_styled(canvas, width, height, art_x, art_y, art_sz, px(4), if is_sel { 255 } else { 230 }, &bytes);
+            draw_cover_clipped(canvas, width, height, clip_top, clip_bottom, art_x, art_y, art_sz, px(4), if is_sel { 255 } else { 230 }, &bytes);
         } else {
-            draw_text(canvas, width, height, mono_font, &initials(&track.title), art_x + px(4), art_y + px(21), 10.0 * scale, theme.text_muted, px(24));
+            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, &initials(&track.title), art_x + px(4), art_y + px(21), 10.0 * scale, theme.text_muted, px(24));
         }
-        stroke_rounded(canvas, width, height, art_x, art_y, art_sz, art_sz, px(4), bw, theme.border);
+        stroke_rounded_clipped(canvas, width, height, clip_top, clip_bottom, art_x, art_y, art_sz, art_sz, px(4), bw, theme.border);
 
         // Right-aligned duration (11px mono)
         let dur_str = track.display_duration();
         let dur_w = text_width(mono_font, &dur_str, 11.0 * scale).ceil() as i32;
         let dur_x = px(logical_width as i32 - 16) - dur_w;
-        draw_text(canvas, width, height, mono_font, &dur_str, dur_x, px(row_y + 26), 11.0 * scale, if is_sel { theme.text_dim } else { theme.text_muted }, dur_w + 4);
+        draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, &dur_str, dur_x, row_y_px + px(26), 11.0 * scale, if is_sel { theme.text_dim } else { theme.text_muted }, dur_w + 4);
 
         // Baseline-aligned metadata: Title · Artist · Album
         let meta_x = px(12 + 32 + 10);
         let meta_max_x = dur_x - px(14);
-        let baseline = px(row_y + 27);
+        let baseline = row_y_px + px(27);
         let t_col = if is_sel { theme.text } else { theme.text_dim };
         let a_col = if is_sel { theme.text_dim } else { theme.text_muted };
         let mut cursor_x = meta_x;
         let title_budget = px(230).min((meta_max_x - cursor_x).max(0));
         let title_w = text_width(ui_font, &track.title, 14.0 * scale).ceil() as i32;
-        draw_text_ellipsis(canvas, width, height, ui_font, &track.title, cursor_x, baseline, 14.0 * scale, t_col, title_budget);
+        draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, &track.title, cursor_x, baseline, 14.0 * scale, t_col, title_budget);
         cursor_x += title_w.min(title_budget);
 
         if !track.artist.is_empty() && cursor_x + px(24) < meta_max_x {
-            draw_text(canvas, width, height, ui_font, "·", cursor_x + px(6), baseline, 12.0 * scale, theme.border_strong, px(12));
+            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, "·", cursor_x + px(6), baseline, 12.0 * scale, theme.border_strong, px(12));
             cursor_x += px(14);
             let artist_budget = (meta_max_x - cursor_x).max(0);
             let artist_w = text_width(ui_font, &track.artist, 12.0 * scale).ceil() as i32;
-            draw_text_ellipsis(canvas, width, height, ui_font, &track.artist, cursor_x, baseline, 12.0 * scale, a_col, artist_budget);
+            draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, &track.artist, cursor_x, baseline, 12.0 * scale, a_col, artist_budget);
             cursor_x += artist_w.min(artist_budget);
         }
 
         if !track.album.is_empty() && cursor_x + px(30) < meta_max_x {
-            draw_text(canvas, width, height, ui_font, "·", cursor_x + px(6), baseline, 12.0 * scale, theme.border_strong, px(12));
+            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, "·", cursor_x + px(6), baseline, 12.0 * scale, theme.border_strong, px(12));
             cursor_x += px(14);
             let album_budget = (meta_max_x - cursor_x).max(0);
-            draw_text_ellipsis(canvas, width, height, ui_font, &track.album, cursor_x, baseline, 12.0 * scale, theme.text_muted, album_budget);
+            draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, &track.album, cursor_x, baseline, 12.0 * scale, theme.text_muted, album_budget);
         }
     }
 
-    draw_scrollbar(canvas, width, height, px(logical_width as i32), px(cur_y), px(visible_slice.len() as i32 * SONG_ROW_HEIGHT as i32), tracks.len(), VISIBLE_ROWS, scroll, theme, scale, theme.text_muted);
+    draw_scrollbar(canvas, width, height, px(logical_width as i32), clip_top, clip_bottom - clip_top, tracks.len(), VISIBLE_ROWS, SONG_ROW_HEIGHT, scroll_px, theme, scale, theme.text_muted);
 
     if tracks.len() > VISIBLE_ROWS {
         let foot_y = cur_y + VISIBLE_ROWS as i32 * SONG_ROW_HEIGHT as i32;
         fill_rect(canvas, width, height, bw, px(foot_y), px(logical_width as i32) - bw * 2, bw, theme.border);
-        let remaining = tracks.len().saturating_sub(scroll + VISIBLE_ROWS);
+        let first_visible = (scroll_px.max(0.0) / f64::from(SONG_ROW_HEIGHT)).round() as usize;
+        let remaining = tracks.len().saturating_sub(first_visible + VISIBLE_ROWS);
         let label = if remaining > 0 { format!("{remaining} more") } else { format!("{} total", tracks.len()) };
         let lw = text_width(mono_font, &label, 10.0 * scale).ceil() as i32;
         draw_text(canvas, width, height, mono_font, &label, (width as i32 - lw) / 2, px(foot_y + 17), 10.0 * scale, theme.text_muted, lw + 4);
@@ -2750,7 +3006,7 @@ struct PaletteRender<'a> {
     mono_font: &'a Font,
     query: &'a str,
     selected: usize,
-    scroll: usize,
+    scroll_px: f64,
     message: &'a str,
     settings: &'a Settings,
     view: PaletteView,
@@ -2764,7 +3020,7 @@ struct PaletteRender<'a> {
 }
 
 fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, theme: &Theme, app: PaletteRender<'_>) {
-    let PaletteRender { ui_font, mono_font, query, selected, scroll, message, settings, .. } = app;
+    let PaletteRender { ui_font, mono_font, query, selected, scroll_px, message, settings, .. } = app;
     let eq_preset = settings.preset_index();
     let width = buffer_width as usize;
     let height = buffer_height as usize;
@@ -2850,19 +3106,25 @@ fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, log
         }
     } else if app.view.title().is_some() {
         let matches = palette::matching_rows(app.items, app.filter);
-        let slice = &matches[scroll.min(matches.len())..(scroll + VISIBLE_ROWS).min(matches.len())];
-        for (visual, &index) in slice.iter().enumerate() {
+        let visible_count = matches.len().min(VISIBLE_ROWS);
+        let clip_top = px(rows_top);
+        let row_h_px = px(COMMAND_ROW_HEIGHT as i32);
+        let clip_bottom = clip_top + visible_count as i32 * row_h_px;
+        let scroll_scaled = (scroll_px.max(0.0) * f64::from(scale)).round() as i32;
+        for (item_pos, &index) in matches.iter().enumerate() {
+            let row_y_px = clip_top + item_pos as i32 * row_h_px - scroll_scaled;
+            if row_y_px + row_h_px <= clip_top { continue; }
+            if row_y_px >= clip_bottom { break; }
             let item = &app.items[index];
-            let y = rows_top + visual as i32 * COMMAND_ROW_HEIGHT as i32;
-            let active = scroll + visual == selected;
+            let active = item_pos == selected;
             if active {
-                fill_rect(canvas, width, height, bw, px(y), px(logical_width as i32) - bw * 2, px(COMMAND_ROW_HEIGHT as i32), theme.selected);
+                fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, bw, row_y_px, px(logical_width as i32) - bw * 2, row_h_px, theme.selected);
             }
-            draw_text_ellipsis(canvas, width, height, mono_font, &item.label, px(54), px(y + 27), 13.0 * scale, if active { theme.text } else { theme.text_dim }, px(290));
+            draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, &item.label, px(54), row_y_px + px(27), 13.0 * scale, if active { theme.text } else { theme.text_dim }, px(290));
             let val_w = text_width(mono_font, &item.detail, 11.5 * scale).ceil() as i32;
-            draw_text(canvas, width, height, mono_font, &item.detail, px(logical_width as i32 - 16) - val_w, px(y + 27), 11.5 * scale, if active { theme.text_dim } else { theme.text_muted }, val_w + 4);
+            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, &item.detail, px(logical_width as i32 - 16) - val_w, row_y_px + px(27), 11.5 * scale, if active { theme.text_dim } else { theme.text_muted }, val_w + 4);
         }
-        draw_scrollbar(canvas, width, height, px(logical_width as i32), px(rows_top), px(slice.len() as i32 * COMMAND_ROW_HEIGHT as i32), matches.len(), VISIBLE_ROWS, scroll, theme, scale, theme.text_muted);
+        draw_scrollbar(canvas, width, height, px(logical_width as i32), clip_top, clip_bottom - clip_top, matches.len(), VISIBLE_ROWS, COMMAND_ROW_HEIGHT, scroll_px, theme, scale, theme.text_muted);
         if matches.is_empty() {
             draw_text(canvas, width, height, ui_font, "No actions match", px(54), px(rows_top + 27), 13.0 * scale, theme.text_dim, px(logical_width as i32 - 68));
         }
@@ -2875,22 +3137,34 @@ fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, log
         if matches.is_empty() && app.view == PaletteView::Commands {
             draw_text(canvas, width, height, ui_font, "No commands match", px(54), px(rows_top + 27), 13.0 * scale, theme.text_dim, px(logical_width as i32 - 68));
         }
-        let slice = &matches[scroll.min(matches.len())..(scroll + VISIBLE_ROWS).min(matches.len())];
-        for (visual, &command_index) in slice.iter().enumerate() {
+        let visible_count = matches.len().min(VISIBLE_ROWS);
+        let clip_top = px(rows_top);
+        let row_h_px = px(COMMAND_ROW_HEIGHT as i32);
+        let clip_bottom = clip_top + visible_count as i32 * row_h_px;
+        let scroll_scaled = (scroll_px.max(0.0) * f64::from(scale)).round() as i32;
+        for (item_pos, &command_index) in matches.iter().enumerate() {
+            let row_y_px = clip_top + item_pos as i32 * row_h_px - scroll_scaled;
+            if row_y_px + row_h_px <= clip_top { continue; }
+            if row_y_px >= clip_bottom { break; }
             let command = COMMANDS[command_index];
-            let y = rows_top + visual as i32 * COMMAND_ROW_HEIGHT as i32;
-            let active = scroll + visual == selected || app.view == PaletteView::Eq;
+            let active = item_pos == selected || app.view == PaletteView::Eq;
             if active {
-                fill_rect(canvas, width, height, bw, px(y), px(logical_width as i32) - bw * 2, px(COMMAND_ROW_HEIGHT as i32), theme.selected);
+                fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, bw, row_y_px, px(logical_width as i32) - bw * 2, row_h_px, theme.selected);
             }
             // DESIGN.md 5.4: 32px gutter + 10px gap -> command at x=54
-            draw_text(canvas, width, height, mono_font, command.name, px(54), px(y + 27), 14.0 * scale, if active { theme.text } else { theme.text_dim }, px(110));
+            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, command.name, px(54), row_y_px + px(27), 14.0 * scale, if active { theme.text } else { theme.text_dim }, px(110));
             let cmd_w = text_width(mono_font, command.name, 14.0 * scale).ceil() as i32;
             let dynamic_badge;
             let (badge, badge_accent) = match command.name {
                 "/theme" => (settings.theme.as_str(), false),
                 "/quality" => (settings.quality.as_str(), false),
                 "/eq" => (settings.preset_label(), false),
+                "/scrobble" => {
+                    let st = scrobble::status();
+                    if st.enabled && st.configured { ("on", true) }
+                    else if st.configured { ("paused", false) }
+                    else { ("off", false) }
+                }
                 "/update" => {
                     if let Some(info) = app.available_update { (info.tag.as_str(), true) }
                     else { dynamic_badge = format!("v{}", updater::current_version()); (dynamic_badge.as_str(), false) }
@@ -2900,11 +3174,11 @@ fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, log
             let val_w = text_width(mono_font, badge, 12.0 * scale).ceil() as i32;
             let val_x = px(logical_width as i32 - 16) - val_w;
             let desc_x = px(54) + cmd_w + px(12);
-            draw_text_ellipsis(canvas, width, height, ui_font, command.description, desc_x, px(y + 27), 12.0 * scale, if active { theme.text_dim } else { theme.text_muted }, (val_x - px(16) - desc_x).max(0));
+            draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, command.description, desc_x, row_y_px + px(27), 12.0 * scale, if active { theme.text_dim } else { theme.text_muted }, (val_x - px(16) - desc_x).max(0));
             let val_col = if badge_accent { theme.accent } else if active { theme.text_dim } else { theme.text_muted };
-            draw_text(canvas, width, height, mono_font, badge, val_x, px(y + 27), 12.0 * scale, val_col, val_w + 4);
+            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, badge, val_x, row_y_px + px(27), 12.0 * scale, val_col, val_w + 4);
         }
-        draw_scrollbar(canvas, width, height, px(logical_width as i32), px(rows_top), px(slice.len() as i32 * COMMAND_ROW_HEIGHT as i32), matches.len(), VISIBLE_ROWS, scroll, theme, scale, theme.text_muted);
+        draw_scrollbar(canvas, width, height, px(logical_width as i32), clip_top, clip_bottom - clip_top, matches.len(), VISIBLE_ROWS, COMMAND_ROW_HEIGHT, scroll_px, theme, scale, theme.text_muted);
     }
 
     if app.view == PaletteView::Eq {
@@ -2954,6 +3228,8 @@ fn palette_input_label(query: &str) -> String {
         "/login [input hidden]".into()
     } else if !parameters.is_empty() && !command.is_empty() && "addons".starts_with(&command.to_ascii_lowercase()) && action.eq_ignore_ascii_case("add") {
         "/addons add [input hidden]".into()
+    } else if !parameters.is_empty() && !command.is_empty() && "scrobble".starts_with(&command.to_ascii_lowercase()) && (action.eq_ignore_ascii_case("connect") || action.eq_ignore_ascii_case("login")) {
+        format!("/scrobble {} [input hidden]", action.to_ascii_lowercase())
     } else {
         format!("/{query}")
     }
@@ -2986,8 +3262,8 @@ struct MiniRender<'a> {
     pipeline_stage: usize,
     playlists: &'a [playlist::Playlist],
     account_playlists: &'a [account_library::Playlist],
-    playlist_scroll: usize,
-    queue_scroll: usize,
+    playlist_scroll_px: f64,
+    queue_scroll_px: f64,
     new_playlist_input: Option<&'a str>,
 }
 
@@ -3111,7 +3387,7 @@ fn draw_centered_text(canvas: &mut [u8], width: usize, height: usize, font: &Fon
 fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, app: MiniRender<'_>) {
     let MiniRender {
         status, cover, disc_angle, drag_target, drag_value, hover, hover_row, hover_plus,
-        message, panel, pipeline_stage, playlists, account_playlists, playlist_scroll, queue_scroll, new_playlist_input,
+        message, panel, pipeline_stage, playlists, account_playlists, playlist_scroll_px, queue_scroll_px, new_playlist_input,
     } = app;
     let width = buffer_width as usize;
     let height = buffer_height as usize;
@@ -3255,36 +3531,42 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
                 if status.up_next.is_empty() {
                     draw_text(canvas, width, height, ui_font, "Queue is empty", px(12), px(MINI_QUEUE_START as i32 + 16), 10.0 * scale, theme.text_muted, px(logical_width as i32 - 24));
                 } else {
-                    let slice = &status.up_next[queue_scroll.min(status.up_next.len())..(queue_scroll + MINI_MAX_QUEUE_ROWS).min(status.up_next.len())];
-                    for (visual, next) in slice.iter().enumerate() {
-                        let y = MINI_QUEUE_START as i32 + visual as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
+                    let visible_q = status.up_next.len().min(MINI_MAX_QUEUE_ROWS);
+                    let clip_top = px(MINI_QUEUE_START as i32);
+                    let row_h_px = px(MINI_QUEUE_ROW_HEIGHT as i32);
+                    let clip_bottom = clip_top + visible_q as i32 * row_h_px;
+                    let scroll_scaled = (queue_scroll_px.max(0.0) * f64::from(scale)).round() as i32;
+                    for (row_idx, next) in status.up_next.iter().enumerate() {
+                        let y_px = clip_top + row_idx as i32 * row_h_px - scroll_scaled;
+                        if y_px + row_h_px <= clip_top { continue; }
+                        if y_px >= clip_bottom { break; }
                         let thumb_x = px(12);
-                        let thumb_y = px(y + 3);
+                        let thumb_y = y_px + px(3);
                         let thumb_s = px(20);
-                        fill_rounded(canvas, width, height, thumb_x, thumb_y, thumb_s, thumb_s, px(4), theme.elevated);
+                        fill_rounded_clipped(canvas, width, height, clip_top, clip_bottom, thumb_x, thumb_y, thumb_s, thumb_s, px(4), theme.elevated);
                         if let Some(bytes) = cached_cover(&next.thumbnail) {
-                            draw_cover_styled(canvas, width, height, thumb_x, thumb_y, thumb_s, px(4), 255, &bytes);
+                            draw_cover_clipped(canvas, width, height, clip_top, clip_bottom, thumb_x, thumb_y, thumb_s, px(4), 255, &bytes);
                         }
-                        stroke_rounded(canvas, width, height, thumb_x, thumb_y, thumb_s, thumb_s, px(4), bw, theme.border);
+                        stroke_rounded_clipped(canvas, width, height, clip_top, clip_bottom, thumb_x, thumb_y, thumb_s, thumb_s, px(4), bw, theme.border);
 
                         let dur = next.display_duration();
                         let dw = text_width(mono_font, &dur, 9.0 * scale).ceil() as i32;
                         let dx = px(logical_width as i32 - 12) - dw;
-                        draw_text(canvas, width, height, mono_font, &dur, dx, px(y + 16), 9.0 * scale, theme.text_muted, dw + 4);
+                        draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, &dur, dx, y_px + px(16), 9.0 * scale, theme.text_muted, dw + 4);
 
                         let tx = px(40);
                         let max_tx = dx - px(10);
                         let tw = text_width(ui_font, &next.title, 10.0 * scale).ceil() as i32;
                         let title_budget = px(172).min((max_tx - tx).max(0));
-                        draw_text_ellipsis(canvas, width, height, ui_font, &next.title, tx, px(y + 16), 10.0 * scale, theme.text, title_budget);
+                        draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, &next.title, tx, y_px + px(16), 10.0 * scale, theme.text, title_budget);
                         let mut cx_meta = tx + tw.min(title_budget);
                         if !next.artist.is_empty() && cx_meta + px(20) < max_tx {
-                            draw_text(canvas, width, height, ui_font, "·", cx_meta + px(5), px(y + 16), 10.0 * scale, theme.text_muted, px(10));
+                            draw_text_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, "·", cx_meta + px(5), y_px + px(16), 10.0 * scale, theme.text_muted, px(10));
                             cx_meta += px(12);
-                            draw_text_ellipsis(canvas, width, height, ui_font, &next.artist, cx_meta, px(y + 16), 10.0 * scale, theme.text_dim, (max_tx - cx_meta).max(0));
+                            draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, &next.artist, cx_meta, y_px + px(16), 10.0 * scale, theme.text_dim, (max_tx - cx_meta).max(0));
                         }
                     }
-                    draw_scrollbar(canvas, width, height, px(logical_width as i32), px(MINI_QUEUE_START as i32), px(slice.len() as i32 * MINI_QUEUE_ROW_HEIGHT as i32), status.up_next.len(), MINI_MAX_QUEUE_ROWS, queue_scroll, theme, scale, theme.text_dim);
+                    draw_scrollbar(canvas, width, height, px(logical_width as i32), clip_top, clip_bottom - clip_top, status.up_next.len(), MINI_MAX_QUEUE_ROWS, MINI_QUEUE_ROW_HEIGHT, queue_scroll_px, theme, scale, theme.text_dim);
                 }
             } else {
                 draw_text(canvas, width, height, ui_font, "Queue is empty", px(12), px(MINI_QUEUE_START as i32 + 16), 10.0 * scale, theme.text_muted, px(logical_width as i32 - 24));
@@ -3325,24 +3607,28 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
                 for a in account_playlists {
                     combined.push((false, a.title.clone(), "YTM".into()));
                 }
-                let start = playlist_scroll.min(combined.len());
-                let slice = &combined[start..(start + MINI_MAX_PLAYLIST_ROWS).min(combined.len())];
-                for (visual, (is_local, name, badge)) in slice.iter().enumerate() {
-                    let y = MINI_QUEUE_START as i32 + visual as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
-                    let hovered = hover_row == Some(visual);
+                let clip_top = px(MINI_QUEUE_START as i32);
+                let row_h_px = px(MINI_QUEUE_ROW_HEIGHT as i32);
+                let clip_bottom = clip_top + visible_lists as i32 * row_h_px;
+                let scroll_scaled = (playlist_scroll_px.max(0.0) * f64::from(scale)).round() as i32;
+                for (row_idx, (is_local, name, badge)) in combined.iter().enumerate() {
+                    let y_px = clip_top + row_idx as i32 * row_h_px - scroll_scaled;
+                    if y_px + row_h_px <= clip_top { continue; }
+                    if y_px >= clip_bottom { break; }
+                    let hovered = hover_row == Some(row_idx);
                     if hovered {
-                        fill_rect(canvas, width, height, bw, px(y), px(logical_width as i32) - bw * 2, px(MINI_QUEUE_ROW_HEIGHT as i32), theme.hover);
+                        fill_rect_clipped(canvas, width, height, clip_top, clip_bottom, bw, y_px, px(logical_width as i32) - bw * 2, row_h_px, theme.hover);
                     }
                     let play_col = if *is_local { theme.accent } else { theme.text_muted };
-                    draw_icon(canvas, width, height, px(12), px(y + 7), px(12), Icon::Play, play_col);
-                    draw_text_ellipsis(canvas, width, height, ui_font, name, px(32), px(y + 16), 10.0 * scale, theme.text, px(196));
+                    draw_icon_clipped(canvas, width, height, clip_top, clip_bottom, px(12), y_px + px(7), px(12), Icon::Play, play_col);
+                    draw_text_ellipsis_clipped(canvas, width, height, clip_top, clip_bottom, ui_font, name, px(32), y_px + px(16), 10.0 * scale, theme.text, px(196));
                     let bw_txt = text_width(mono_font, badge, 9.0 * scale).ceil() as i32;
                     // Badge positioned 12px left of `+` (`x = 336`, minus 12 = 324)
-                    draw_text(canvas, width, height, mono_font, badge, px(324) - bw_txt, px(y + 16), 9.0 * scale, theme.text_muted, bw_txt + 4);
+                    draw_text_clipped(canvas, width, height, clip_top, clip_bottom, mono_font, badge, px(324) - bw_txt, y_px + px(16), 9.0 * scale, theme.text_muted, bw_txt + 4);
                     let plus_col = if hovered && hover_plus { theme.accent } else if hovered { theme.text } else { theme.text_muted };
-                    draw_icon(canvas, width, height, px(336), px(y + 7), px(12), Icon::Plus, plus_col);
+                    draw_icon_clipped(canvas, width, height, clip_top, clip_bottom, px(336), y_px + px(7), px(12), Icon::Plus, plus_col);
                 }
-                draw_scrollbar(canvas, width, height, px(logical_width as i32), px(MINI_QUEUE_START as i32), px(visible_lists as i32 * MINI_QUEUE_ROW_HEIGHT as i32), total_rows, MINI_MAX_PLAYLIST_ROWS, playlist_scroll, theme, scale, theme.text_dim);
+                draw_scrollbar(canvas, width, height, px(logical_width as i32), clip_top, clip_bottom - clip_top, total_rows, MINI_MAX_PLAYLIST_ROWS, MINI_QUEUE_ROW_HEIGHT, playlist_scroll_px, theme, scale, theme.text_dim);
             }
 
             // `+ New playlist` row (slot below visible playlist rows)
@@ -3358,7 +3644,7 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
                     fill_rect(canvas, width, height, px(32) + tw.min(px(290)) + px(1), px(new_y + 7), px(1).max(1), px(12), theme.accent);
                 }
             } else {
-                if hover_row == Some(visible_lists) {
+                if hover_row == Some(total_rows) {
                     fill_rect(canvas, width, height, bw, px(new_y), px(logical_width as i32) - bw * 2, px(MINI_QUEUE_ROW_HEIGHT as i32), theme.hover);
                 }
                 draw_icon(canvas, width, height, px(12), px(new_y + 7), px(12), Icon::Plus, theme.text_muted);
@@ -3498,11 +3784,11 @@ mod mini_player_tests {
     #[test]
     fn search_results_and_update_strip_hit_areas_are_exact() {
         let list_top = 1 + INPUT_HEIGHT + 1;
-        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 2), list_top, VISIBLE_ROWS, 0, 15), Some(0));
-        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 5 * SONG_ROW_HEIGHT + 10), list_top, VISIBLE_ROWS, 0, 15), Some(5));
-        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 5 * SONG_ROW_HEIGHT + 10), list_top, VISIBLE_ROWS, 3, 15), Some(8));
-        assert_eq!(search_result_at(WIDTH, 0.0, f64::from(list_top + 2), list_top, VISIBLE_ROWS, 0, 15), None);
-        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 6 * SONG_ROW_HEIGHT), list_top, VISIBLE_ROWS, 0, 15), None);
+        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 2), list_top, VISIBLE_ROWS, 0.0, 15), Some(0));
+        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 5 * SONG_ROW_HEIGHT + 10), list_top, VISIBLE_ROWS, 0.0, 15), Some(5));
+        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 5 * SONG_ROW_HEIGHT + 10), list_top, VISIBLE_ROWS, f64::from(3 * SONG_ROW_HEIGHT), 15), Some(8));
+        assert_eq!(search_result_at(WIDTH, 0.0, f64::from(list_top + 2), list_top, VISIBLE_ROWS, 0.0, 15), None);
+        assert_eq!(search_result_at(WIDTH, 80.0, f64::from(list_top + 6 * SONG_ROW_HEIGHT), list_top, VISIBLE_ROWS, 0.0, 15), None);
         let strip_top = 1 + INPUT_HEIGHT;
         assert_eq!(update_strip_hit(WIDTH, f64::from(WIDTH - 16), f64::from(strip_top + STRIP_HEIGHT / 2), strip_top), Some(StripHit::Dismiss));
         assert_eq!(update_strip_hit(WIDTH, f64::from(WIDTH - 70), f64::from(strip_top + STRIP_HEIGHT / 2), strip_top), Some(StripHit::Action));
@@ -3540,9 +3826,11 @@ mod mini_player_tests {
     #[test]
     fn slash_palette_contains_and_filters_the_specified_commands() {
         let all: Vec<_> = filtered_commands("").into_iter().map(|index| COMMANDS[index].name).collect();
-        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings", "/queue", "/mini", "/update"]);
+        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/scrobble", "/theme", "/settings", "/queue", "/mini", "/update"]);
         let eq: Vec<_> = filtered_commands("eq").into_iter().map(|index| COMMANDS[index].name).collect();
         assert_eq!(eq, ["/eq"]);
+        let scr: Vec<_> = filtered_commands("scrobble").into_iter().map(|index| COMMANDS[index].name).collect();
+        assert_eq!(scr, ["/scrobble"]);
         let upd: Vec<_> = filtered_commands("update").into_iter().map(|index| COMMANDS[index].name).collect();
         assert_eq!(upd, ["/update"]);
         let playlist = "playlist play Road trip";
@@ -3557,5 +3845,7 @@ mod mini_player_tests {
         assert_eq!(palette_input_label("login SID=private-cookie"), "/login [input hidden]");
         assert_eq!(palette_input_label("addons add https://example.test/private-token"), "/addons add [input hidden]");
         assert_eq!(palette_input_label("addon ADD https://example.test/private-token"), "/addons add [input hidden]");
+        assert_eq!(palette_input_label("scrobble connect anuj:secret-token"), "/scrobble connect [input hidden]");
+        assert_eq!(palette_input_label("scrobble login anuj secret-pass"), "/scrobble login [input hidden]");
     }
 }

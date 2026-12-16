@@ -1,6 +1,6 @@
 [package]
 name = "bitbar"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "BitBar — keyboard-first YouTube Music for Linux/Wayland"
 license = "GPL-3.0-only"
@@ -33,3 +33,6 @@ fontdue = "0.9.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [dev-dependencies]
+
+[profile.release]
+strip = "symbols"

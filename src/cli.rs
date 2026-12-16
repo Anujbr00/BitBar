@@ -1,5 +1,5 @@
 use crate::daemon::{self, Request, Response};
-use crate::{addon, auth, playlist, settings};
+use crate::{addon, auth, playlist, scrobble, settings};
 use serde_json::json;
 use std::io::{IsTerminal, Read};
 
@@ -46,6 +46,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "playlist" => playlist_command(&args[1..]),
         "addon" => addon_command(&args[1..]),
         "theme" => theme_command(&args[1..]),
+        "scrobble" => scrobble_command(&args[1..]),
         "settings" => settings_command(),
         "doctor" => crate::doctor::run(),
         "update" => update_command(&args[1..]),
@@ -236,6 +237,65 @@ fn theme_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn scrobble_command(args: &[String]) -> Result<(), String> {
+    let usage = "Usage: bitbar scrobble [status|on|off|toggle|disconnect|url <base-url>]\n       bitbar scrobble connect <username> <api-key> [--url <base-url>]\n       bitbar scrobble login <username> <password> [--url <base-url>]";
+    let parse_url_flag = |rest: &[String]| -> Result<Option<String>, String> {
+        match rest {
+            [] => Ok(None),
+            [flag, url] if flag == "--url" => Ok(Some(url.clone())),
+            _ => Err(usage.into()),
+        }
+    };
+    let head = args.first().map(String::as_str).unwrap_or("status");
+    match head {
+        "--help" | "-h" => {
+            println!("{usage}");
+            Ok(())
+        }
+        "status" => {
+            let st = scrobble::status();
+            println!("Resonance: {}", st.short_label());
+            println!("Server: {}", st.base_url);
+            Ok(())
+        }
+        "on" | "off" | "toggle" => {
+            let st = scrobble::set_enabled(head)?;
+            println!("Resonance: {}", st.short_label());
+            Ok(())
+        }
+        "disconnect" => {
+            scrobble::disconnect()?;
+            println!("Resonance disconnected");
+            Ok(())
+        }
+        "url" => {
+            let [_, url] = args else { return Err("Usage: bitbar scrobble url <base-url>".into()); };
+            let st = scrobble::set_base_url(url)?;
+            println!("Resonance server: {}", st.base_url);
+            Ok(())
+        }
+        "connect" => {
+            if args.len() < 3 {
+                return Err("Usage: bitbar scrobble connect <username> <api-key> [--url <base-url>]".into());
+            }
+            let url = parse_url_flag(&args[3..])?;
+            let st = scrobble::connect_api_key(&args[1], &args[2], url.as_deref())?;
+            println!("Connected Resonance as @{} ({})", st.username, st.base_url);
+            Ok(())
+        }
+        "login" => {
+            if args.len() < 3 {
+                return Err("Usage: bitbar scrobble login <username> <password> [--url <base-url>]".into());
+            }
+            let url = parse_url_flag(&args[3..])?;
+            let st = scrobble::login_password(&args[1], &args[2], url.as_deref())?;
+            println!("Connected Resonance as @{} ({})", st.username, st.base_url);
+            Ok(())
+        }
+        _ => Err(usage.into()),
+    }
+}
+
 fn settings_command() -> Result<(), String> {
     let current = settings::Settings::load();
     println!("Theme: {}", current.theme);
@@ -243,6 +303,7 @@ fn settings_command() -> Result<(), String> {
     println!("Equalizer: {} ({})", current.preset_label(), current.eq_gains.iter().map(i8::to_string).collect::<Vec<_>>().join(", "));
     println!("Volume: {}%", current.volume);
     println!("Autoplay: {}", if current.autoplay { "on" } else { "off" });
+    println!("Resonance: {}", scrobble::status().short_label());
     let login = auth::status();
     if login.logged_in {
         println!("Login: signed in ({})", if login.storage == "keyring" { "keyring" } else { "private file" });
@@ -478,7 +539,7 @@ fn update_command(args: &[String]) -> Result<(), String> {
 }
 
 fn print_help() {
-    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar theme [dark|light|glass|toggle] Switch between dark, light and liquid glass themes\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar update [--check] Check GitHub for updates or self-update cleanly\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
+    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar theme [dark|light|glass|toggle] Switch between dark, light and liquid glass themes\n  bitbar scrobble status|connect|login|on|off|toggle|url|disconnect Manage Resonance scrobbling\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar update [--check] Check GitHub for updates or self-update cleanly\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
 }
 
 #[cfg(test)]
