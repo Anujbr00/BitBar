@@ -88,6 +88,21 @@ pub fn has_addons() -> bool {
     !load_addons(&addons_path()).is_empty()
 }
 
+fn addon_client() -> Result<&'static Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::tls::ensure_ring_provider();
+        Client::builder()
+            .timeout(Duration::from_secs(12))
+            // A manifest URL can embed a private token. Do not forward it through a redirect.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "could not initialize the add-on client".to_owned())
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 pub fn add_from_url(url: &str) -> Result<AddonSummary, String> {
     let trimmed = url.trim();
     let mut parsed = Url::parse(trimmed).map_err(|_| "the add-on URL is invalid".to_owned())?;
@@ -98,11 +113,7 @@ pub fn add_from_url(url: &str) -> Result<AddonSummary, String> {
     parsed.set_path(if path.is_empty() { "" } else { &path });
     parsed.set_fragment(None);
     let base = parsed.to_string();
-    crate::tls::ensure_ring_provider();
-    let client = Client::builder().timeout(Duration::from_secs(12))
-        // A manifest URL can embed a private token. Do not forward it through a redirect.
-        .redirect(reqwest::redirect::Policy::none())
-        .build().map_err(|_| "could not initialize the add-on client".to_owned())?;
+    let client = addon_client()?;
     let manifest_url = addon_url(&base, "/manifest.json", &[])?;
     let manifest = get_json(&client, manifest_url).map_err(|_| "could not read the add-on manifest".to_owned())?;
     let path = addons_path();
@@ -365,8 +376,7 @@ pub fn try_upgrade(track: &Track) -> Option<Upgrade> {
 fn try_upgrade_from(track: &Track, path: &Path) -> Option<Upgrade> {
     let addons = load_addons(path);
     if addons.is_empty() { return None; }
-    crate::tls::ensure_ring_provider();
-    let client = Client::builder().timeout(Duration::from_secs(12)).build().ok()?;
+    let client = addon_client().ok()?;
     let query = format!("{} {}", track.title, track.artist).trim().to_owned();
     for addon in addons {
         let candidates = match search_addon(&client, &addon, &query) {

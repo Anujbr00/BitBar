@@ -20,14 +20,22 @@ impl std::fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 
+fn innertube_client() -> Result<&'static Client, SearchError> {
+    static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    let result = CLIENT.get_or_init(|| {
+        crate::tls::ensure_ring_provider();
+        Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("bitbar/0.1 (Linux; Wayland)")
+            .build()
+            .map_err(|_| "could not initialize HTTP client".to_owned())
+    });
+    result.as_ref().map_err(|msg| SearchError(msg.clone()))
+}
+
 fn post_innertube(url: &str, body: &Value, label: &str) -> Result<Value, SearchError> {
-    crate::tls::ensure_ring_provider();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("bitbar/0.1 (Linux; Wayland)")
-        .build()
-        .map_err(|_| SearchError("could not initialize HTTP client".into()))?;
+    let client = innertube_client()?;
     let mut request = client
         .post(url)
         .header("Content-Type", "application/json")

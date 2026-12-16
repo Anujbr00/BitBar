@@ -537,3 +537,81 @@ fn bar_renders_plain_pango_and_json_for_any_bar() {
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+#[test]
+fn all_settings_and_queue_features_persist_and_round_trip() {
+    let fixture = Fixture::new();
+    let _daemon = fixture.start_daemon();
+
+    // Theme, quality, EQ presets & bands, volume, autoplay, shuffle, repeat
+    for (cmd, query, value) in [
+        ("theme-set", "light", None),
+        ("quality-set", "high", None),
+        ("eq-set", "vocal", None),
+        ("autoplay-set", "off", None),
+        ("mpris-volume", "", Some(75.0)),
+        ("shuffle-set", "on", None),
+        ("repeat-set", "on", None),
+    ] {
+        fixture.call(json!({"cmd": cmd, "query": query, "value": value}));
+    }
+    fixture.call(json!({"cmd": "eq-band", "index": 2, "value": -5}));
+
+    let st = fixture.call(json!({"cmd": "status"}))["status"].clone();
+    assert_eq!(st["theme"], "light");
+    assert_eq!(st["quality"], "high");
+    assert_eq!(st["eq_preset"], "custom");
+    assert_eq!(st["eq_gains"][2], -5);
+    assert_eq!(st["autoplay"], false);
+    assert_eq!(st["volume"], 75.0);
+    assert_eq!(st["shuffle"], true);
+    assert_eq!(st["repeat"], true);
+
+    // Toggle back via CLI + socket
+    fixture.output(&["autoplay", "on"]);
+    fixture.call(json!({"cmd": "shuffle"}));
+    fixture.call(json!({"cmd": "repeat"}));
+    let st2 = fixture.call(json!({"cmd": "status"}))["status"].clone();
+    assert_eq!(st2["autoplay"], true);
+    assert_eq!(st2["shuffle"], false);
+    assert_eq!(st2["repeat"], false);
+
+    // Settings CLI output reflects persisted values
+    let settings_out = String::from_utf8(fixture.output(&["settings"]).stdout).unwrap();
+    assert!(settings_out.contains("Theme: light"));
+    assert!(settings_out.contains("Quality: high"));
+    assert!(settings_out.contains("Volume: 75%"));
+    assert!(settings_out.contains("Autoplay: on"));
+
+    // Queue enqueue, queue CLI list, playlist save/list/remove, and stop
+    fixture.call(json!({"cmd": "enqueue-selection", "tracks": [{"video_id": "v1", "title": "Track One", "artist": "Artist A", "duration": 180}]}));
+    fixture.call(json!({"cmd": "enqueue-selection", "tracks": [{"video_id": "v2", "title": "Track Two", "artist": "Artist B", "duration": 210}]}));
+    let queue_out = String::from_utf8(fixture.output(&["queue"]).stdout).unwrap();
+    assert!(queue_out.contains("Track One — Artist A"));
+    assert!(queue_out.contains("Track Two — Artist B"));
+
+    fixture.output(&["playlist", "save", "TestMix"]);
+    let pls_out = String::from_utf8(fixture.output(&["playlist", "list"]).stdout).unwrap();
+    assert!(pls_out.contains("TestMix (2 tracks)"));
+    fixture.output(&["playlist", "remove", "TestMix"]);
+    assert_eq!(
+        String::from_utf8(fixture.output(&["playlist", "list"]).stdout).unwrap(),
+        "No saved playlists\n"
+    );
+
+    // Addon list when empty and bar --always
+    assert_eq!(
+        String::from_utf8(fixture.output(&["addon", "list"]).stdout).unwrap(),
+        "No add-ons configured\n"
+    );
+    assert_eq!(
+        String::from_utf8(fixture.output(&["bar", "--always"]).stdout).unwrap(),
+        "♪ BitBar\n"
+    );
+
+    fixture.output(&["stop"]);
+    assert_eq!(
+        String::from_utf8(fixture.output(&["queue"]).stdout).unwrap(),
+        "Queue is empty\n"
+    );
+}

@@ -41,7 +41,12 @@ impl NativePlayer {
         let config = supported.config();
         let sample_rate = config.sample_rate.0;
         let channels = config.channels as usize;
-        let samples = Arc::new(resample_interleaved(&decoded, input_rate, input_channels, sample_rate, channels)?);
+        let raw_samples = if input_rate == sample_rate && input_channels == channels {
+            decoded
+        } else {
+            resample_interleaved(&decoded, input_rate, input_channels, sample_rate, channels)?
+        };
+        let samples = Arc::new(raw_samples);
         if samples.is_empty() { return Err("decoded audio is too short for the output format".into()); }
         let cursor = Arc::new(AtomicUsize::new(0));
         // Keep the callback silent until the daemon accepts this worker's startup handshake.
@@ -135,10 +140,45 @@ enum AudioCommand {
     Stop,
 }
 
+#[derive(Clone)]
+struct AtomicSnapshot {
+    total_samples: usize,
+    sample_rate: u32,
+    channels: usize,
+    cursor: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
+}
+
+impl AtomicSnapshot {
+    fn from_player(player: &NativePlayer) -> Self {
+        Self {
+            total_samples: player.samples.len(),
+            sample_rate: player.sample_rate,
+            channels: player.channels,
+            cursor: Arc::clone(&player.cursor),
+            paused: Arc::clone(&player.paused),
+            volume: Arc::clone(&player.volume),
+        }
+    }
+
+    fn read(&self) -> super::mpv::PlaybackState {
+        let sample_position = self.cursor.load(Ordering::Relaxed).min(self.total_samples);
+        let samples_per_second = self.sample_rate as usize * self.channels;
+        super::mpv::PlaybackState {
+            position: if samples_per_second == 0 { 0.0 } else { sample_position as f64 / samples_per_second as f64 },
+            duration: if samples_per_second == 0 { 0.0 } else { self.total_samples as f64 / samples_per_second as f64 },
+            paused: self.paused.load(Ordering::Relaxed),
+            idle: sample_position >= self.total_samples,
+            volume: f32::from_bits(self.volume.load(Ordering::Relaxed)) as f64 * 100.0,
+        }
+    }
+}
+
 /// Sendable handle; the non-Send CPAL stream stays on the thread that created it.
 pub struct NativeAudioHandle {
     commands: std::sync::mpsc::Sender<AudioCommand>,
-    state: Arc<std::sync::RwLock<super::mpv::PlaybackState>>,
+    snapshot: AtomicSnapshot,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -153,47 +193,37 @@ impl NativeAudioHandle {
 
     fn start_mode(path: std::path::PathBuf, volume: u8, gains: [i8; 5], initial_paused: bool) -> Result<Self, String> {
         let (commands, receiver) = std::sync::mpsc::channel();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
-        let state = Arc::new(std::sync::RwLock::new(super::mpv::PlaybackState::default()));
-        let worker_state = Arc::clone(&state);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<AtomicSnapshot, String>>(0);
         let worker = std::thread::spawn(move || {
             let player = match NativePlayer::open(&path, volume, gains) {
                 Ok(player) => player,
                 Err(error) => { let _ = ready_tx.send(Err(error)); return; }
             };
-            if let Ok(mut state) = worker_state.write() { *state = player.state(); }
-            if ready_tx.send(Ok(())).is_err() { return; }
             if !initial_paused {
                 player.set_paused(false);
             }
-            if let Ok(mut state) = worker_state.write() { *state = player.state(); }
-            loop {
-                let stop = match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(AudioCommand::Toggle) => { player.toggle(); false }
-                    Ok(AudioCommand::Pause(paused)) => { player.set_paused(paused); false }
-                    Ok(AudioCommand::Volume(volume)) => { player.set_volume(volume); false }
-                    Ok(AudioCommand::SeekRelative(seconds)) => { player.seek_relative(seconds); false }
-                    Ok(AudioCommand::SeekAbsolute(seconds)) => { player.seek_absolute(seconds); false }
-                    Ok(AudioCommand::SeekTo(seconds, paused, ack)) => {
+            if ready_tx.send(Ok(AtomicSnapshot::from_player(&player))).is_err() { return; }
+            while let Ok(command) = receiver.recv() {
+                match command {
+                    AudioCommand::Toggle => { player.toggle(); }
+                    AudioCommand::Pause(paused) => { player.set_paused(paused); }
+                    AudioCommand::Volume(volume) => { player.set_volume(volume); }
+                    AudioCommand::SeekRelative(seconds) => { player.seek_relative(seconds); }
+                    AudioCommand::SeekAbsolute(seconds) => { player.seek_absolute(seconds); }
+                    AudioCommand::SeekTo(seconds, paused, ack) => {
                         player.seek_to(seconds, paused);
-                        if let Ok(mut state) = worker_state.write() { *state = player.state(); }
                         let _ = ack.send(());
-                        false
                     }
-                    Ok(AudioCommand::Eq(gains)) => {
+                    AudioCommand::Eq(gains) => {
                         if let Ok(mut filter) = player.eq.lock() { filter.set_gains(gains); }
-                        false
                     }
-                    Ok(AudioCommand::Stop) => { player.stop(); true }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { player.stop(); true }
-                };
-                if let Ok(mut state) = worker_state.write() { *state = player.state(); }
-                if stop { break; }
+                    AudioCommand::Stop => { player.stop(); return; }
+                }
             }
+            player.stop();
         });
         match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
-            Ok(Ok(())) => Ok(Self { commands, state, worker: Some(worker) }),
+            Ok(Ok(snapshot)) => Ok(Self { commands, snapshot, worker: Some(worker) }),
             Ok(Err(error)) => { let _ = worker.join(); Err(error) }
             Err(_) => Err("native audio initialization timed out".into()),
         }
@@ -213,7 +243,7 @@ impl NativeAudioHandle {
     pub fn set_eq(&self, gains: [i8; 5]) -> Result<(), String> { self.send(AudioCommand::Eq(gains)) }
 
     pub fn state(&self) -> super::mpv::PlaybackState {
-        self.state.read().map(|state| state.clone()).unwrap_or_default()
+        self.snapshot.read()
     }
 
     fn send(&self, command: AudioCommand) -> Result<(), String> {
@@ -314,6 +344,7 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, u32, usize), String> {
         }
     }
     if sample_rate == 0 || channels == 0 { return Err("Symphonia found no decoded audio format".into()); }
+    samples.shrink_to_fit();
     Ok((samples, sample_rate, channels))
 }
 

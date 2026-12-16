@@ -255,6 +255,9 @@ fn tooltip(status: &Status) -> String {
             .unwrap_or_else(|| format!(" {}", status.queue_length));
         lines.push(format!("Queue{position}"));
     }
+    if !status.pipeline.is_empty() {
+        lines.push(format!("Source: {}", status.pipeline));
+    }
     for (index, track) in status.up_next.iter().take(3).enumerate() {
         lines.push(format!(
             "{}: {}",
@@ -293,6 +296,7 @@ fn json_output(status: &Status, options: Options) -> Value {
         "up_next": status.up_next.iter().map(|track| track.label()).collect::<Vec<_>>(),
         "next_track": status.next_track.as_ref().map(|track| track.label()),
         "audio_backend": status.audio_backend,
+        "pipeline": status.pipeline,
     })
 }
 
@@ -344,6 +348,7 @@ mod tests {
             logged_in: false,
             login_storage: String::new(),
             autoplay: true,
+            pipeline: String::new(),
         }
     }
 

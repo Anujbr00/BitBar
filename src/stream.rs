@@ -51,21 +51,38 @@ struct ResolvedStream {
     visitor: Option<String>,
 }
 
+fn stream_client() -> Result<&'static Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::tls::ensure_ring_provider();
+        Client::builder().timeout(Duration::from_secs(120)).build()
+            .map_err(|_| "could not initialize the stream client".to_owned())
+    }).as_ref().map_err(Clone::clone)
+}
+
+fn resolver_client() -> Result<&'static Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::tls::ensure_ring_provider();
+        Client::builder().timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none()).build()
+            .map_err(|_| "could not initialize the YouTube player client".to_owned())
+    }).as_ref().map_err(Clone::clone)
+}
+
 pub fn download_track(track: &Track, directory: &Path) -> Result<PathBuf, String> {
     validate_video_id(&track.video_id)?;
     prepare_directory(directory)?;
-    crate::tls::ensure_ring_provider();
-    let client = Client::builder().timeout(Duration::from_secs(120)).build()
-        .map_err(|_| "could not initialize the stream client".to_owned())?;
-    let resolver = Client::builder().timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none()).build()
-        .map_err(|_| "could not initialize the YouTube player client".to_owned())?;
+    let client = stream_client()?;
+    let resolver = resolver_client()?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
     let quality = crate::settings::Settings::load().quality;
-    for profile in NATIVE_PROFILES {
-        if let Ok(Some(stream)) = resolve_native(&resolver, &track.video_id, profile, &quality) {
-            if let Ok(path) = download_native(&client, &stream, directory, &track.video_id) {
-                return Ok(path);
+    if crate::auth::status().logged_in {
+        for profile in NATIVE_PROFILES {
+            if let Ok(Some(stream)) = resolve_native(&resolver, &track.video_id, profile, &quality) {
+                if let Ok(path) = download_native(&client, &stream, directory, &track.video_id) {
+                    return Ok(path);
+                }
             }
         }
     }
@@ -82,9 +99,7 @@ pub fn download_addon_url(raw_url: &str, directory: &Path, identity: &str) -> Re
         return Err("manifest streams are handed directly to the MPV fallback".into());
     }
     prepare_directory(directory)?;
-    crate::tls::ensure_ring_provider();
-    let client = Client::builder().timeout(Duration::from_secs(120)).build()
-        .map_err(|_| "could not initialize the add-on stream client".to_owned())?;
+    let client = stream_client()?;
     let mut response = client.get(url).header("Accept", "*/*")
         .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36")
         .send().map_err(|_| "could not download the configured add-on stream".to_owned())?;
@@ -232,10 +247,17 @@ fn download_ytdlp(watch_url: &str, directory: &Path, video: &str, quality: &str)
     };
     let prefix = file_key(video, "ytdlp");
     let template = directory.join(format!("{prefix}.%(ext)s"));
+    let cache_dir = directory.join(".ytdlp-cache");
+    let _ = fs::create_dir_all(&cache_dir);
+    let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
     let output = Command::new("yt-dlp")
-        .args(["--no-config", "--no-cache-dir", "--no-playlist", "--no-warnings", "--quiet", "--no-progress",
+        .args(["--no-config", "--no-playlist", "--no-warnings", "--quiet", "--no-progress",
             "--socket-timeout", "20", "--retries", "1", "--fragment-retries", "1",
-            "--js-runtimes", "quickjs,node", "-f", format, "--output"])
+            "--concurrent-fragments", "8",
+            "--extractor-args", "youtube:player_client=visionos,default",
+            "--js-runtimes", "deno,quickjs,node", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["-f", format, "--output"])
         .arg(template)
         .args(["--print", "after_move:filepath"])
         .arg(watch_url)

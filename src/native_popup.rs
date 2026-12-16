@@ -136,6 +136,7 @@ enum PaletteCompletion {
     Accounts(Vec<account_library::Account>),
     AccountTracks(account_library::Listing<Track>),
     PlayingAccountPlaylist,
+    Cover(String, Option<Vec<u8>>),
 }
 
 impl PopupMode {
@@ -219,8 +220,6 @@ impl Drop for MiniControl {
 fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
     let initial_status = fetch_status();
     let mini_control = if mode == PopupMode::Mini { Some(MiniControl::bind()?) } else { None };
-    let initial_cover = initial_status.as_ref().and_then(|status| status.track.as_ref())
-        .and_then(|track| load_covers(std::slice::from_ref(track)).into_iter().next().flatten());
     let connection = Connection::connect_to_env().map_err(|_| "Wayland display connection is unavailable".to_owned())?;
     let (globals, mut event_queue) = registry_queue_init(&connection).map_err(|_| "could not read Wayland globals".to_owned())?;
     let qh = event_queue.handle();
@@ -271,7 +270,7 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
     layer.set_size(width, height);
     layer.commit();
 
-    let pool = SlotPool::new((WIDTH * MAX_HEIGHT * 4 * 4) as usize, &shm)
+    let pool = SlotPool::new((width * height * 4 * 2).max(width * 256 * 4) as usize, &shm)
         .map_err(|_| "could not allocate the popup drawing buffer".to_owned())?;
     let initial_message = if mode == PopupMode::Mini || initial_status.as_ref().is_some_and(|s| s.track.is_some()) {
         String::new()
@@ -317,22 +316,33 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
         eq_band: None,
         settings: Settings::load(),
         results: Vec::new(),
-        covers: initial_cover.into_iter().map(Some).collect(),
+        covers: Vec::new(),
         status: initial_status,
         last_status_poll: Instant::now(),
         selected: 0,
         message: initial_message,
         outcome: None,
     };
+    if let Some(track) = app.status.as_ref().and_then(|s| s.track.as_ref()).cloned() {
+        let cached = cached_cover(&track.thumbnail);
+        if let Some(cover) = cached {
+            app.covers = vec![Some(cover)];
+        } else if !track.thumbnail.is_empty() {
+            app.start_cover_job(&track);
+        }
+    }
     while !app.exit {
-        if mode == PopupMode::Search && app.palette_job.is_none() {
+        let needs_poll = mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some();
+        if !needs_poll {
             event_queue.blocking_dispatch(&mut app).map_err(|_| "Wayland event loop failed".to_owned())?;
             continue;
         }
         event_queue.dispatch_pending(&mut app).map_err(|_| "Wayland event loop failed".to_owned())?;
-        if mode == PopupMode::Mini && app.last_status_poll.elapsed() >= Duration::from_millis(500) { app.refresh_status(&qh); }
+        if (mode == PopupMode::Mini || app.showing_home_queue()) && app.last_status_poll.elapsed() >= Duration::from_millis(500) {
+            app.refresh_status(&qh);
+        }
         if app.finish_palette_job() { app.redraw(&qh); }
-        if mode == PopupMode::Search && app.palette_job.is_none() { continue; }
+        if !(mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some()) { continue; }
         let _ = connection.flush();
         let Some(read_guard) = event_queue.prepare_read() else { continue; };
         let mut poll_fds = [
@@ -380,22 +390,41 @@ fn load_font(family: &str) -> Option<Font> {
     Font::from_bytes(bytes, FontSettings::default()).ok()
 }
 
+fn cover_client() -> Option<&'static Client> {
+    static CLIENT: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::tls::ensure_ring_provider();
+        Client::builder().connect_timeout(Duration::from_secs(1)).timeout(Duration::from_secs(3))
+            .user_agent("bitbar/0.1")
+            .build().ok()
+    }).as_ref()
+}
+
+fn cover_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_cover(url: &str) -> Option<Vec<u8>> {
+    if url.is_empty() { return None; }
+    cover_cache().lock().ok()?.get(url).cloned()
+}
+
 fn load_covers(tracks: &[Track]) -> Vec<Option<Vec<u8>>> {
-    crate::tls::ensure_ring_provider();
-    let client = match Client::builder().connect_timeout(Duration::from_secs(1)).timeout(Duration::from_secs(3))
-        .user_agent("bitbar/0.1")
-        .build() {
-        Ok(client) => client,
-        Err(_) => return vec![None; tracks.len()],
-    };
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = tracks.iter().map(|track| {
-            let client = client.clone();
-            let url = track.thumbnail.clone();
-            scope.spawn(move || fetch_cover(&client, &url))
-        }).collect();
-        jobs.into_iter().map(|job| job.join().ok().flatten()).collect()
-    })
+    // Only the top card renders cover art; fetch at most one cover and cache it.
+    let Some(first) = tracks.first() else { return Vec::new(); };
+    if let Some(hit) = cached_cover(&first.thumbnail) {
+        return vec![Some(hit)];
+    }
+    let Some(client) = cover_client() else { return vec![None]; };
+    let loaded = fetch_cover(client, &first.thumbnail);
+    if let Some(bytes) = &loaded {
+        if let Ok(mut cache) = cover_cache().lock() {
+            if cache.len() >= 32 { cache.clear(); }
+            cache.insert(first.thumbnail.clone(), bytes.clone());
+        }
+    }
+    vec![loaded]
 }
 
 fn fetch_cover(client: &Client, url: &str) -> Option<Vec<u8>> {
@@ -543,12 +572,35 @@ impl Spotlight {
         let status = fetch_status();
         let old_video = self.status.as_ref().and_then(|status| status.track.as_ref()).map(|track| track.video_id.clone());
         let new_video = status.as_ref().and_then(|status| status.track.as_ref()).map(|track| track.video_id.clone());
-        if old_video != new_video {
-            self.covers = status.as_ref().and_then(|status| status.track.as_ref())
-                .map(|track| load_covers(std::slice::from_ref(track))).unwrap_or_default();
+        if old_video != new_video && self.results.is_empty() {
+            if let Some(track) = status.as_ref().and_then(|s| s.track.as_ref()) {
+                if let Some(hit) = cached_cover(&track.thumbnail) {
+                    self.covers = vec![Some(hit)];
+                } else {
+                    self.covers.clear();
+                    self.start_cover_job(track);
+                }
+            } else {
+                self.covers.clear();
+            }
         }
         self.status = status;
         self.redraw(qh);
+    }
+
+    fn start_cover_job(&mut self, track: &Track) {
+        if self.palette_job.is_some() || !track.thumbnail.starts_with("https://") { return; }
+        let url = track.thumbnail.clone();
+        self.start_palette_job(move || {
+            let loaded = cover_client().and_then(|client| fetch_cover(client, &url));
+            if let Some(bytes) = &loaded {
+                if let Ok(mut cache) = cover_cache().lock() {
+                    if cache.len() >= 32 { cache.clear(); }
+                    cache.insert(url.clone(), bytes.clone());
+                }
+            }
+            Ok(PaletteCompletion::Cover(url, loaded))
+        });
     }
 
     fn mini_command(&mut self, command: &str, value: Option<f64>, qh: &QueueHandle<Self>) {
@@ -891,7 +943,7 @@ impl Spotlight {
         self.palette_view = frame.page;
         self.page_filter = frame.filter;
         self.palette_items = match frame.page {
-            PaletteView::Settings | PaletteView::Theme | PaletteView::Quality | PaletteView::Playlists | PaletteView::Addons | PaletteView::Login => self.page_rows(frame.page),
+            PaletteView::Settings | PaletteView::Theme | PaletteView::Quality | PaletteView::Playlists | PaletteView::Queue | PaletteView::Addons | PaletteView::Login => self.page_rows(frame.page),
             _ => frame.rows,
         };
         let count = if frame.page == PaletteView::Commands { self.matching_commands().len() } else { self.matching_rows().len() };
@@ -1113,6 +1165,15 @@ impl Spotlight {
                 else { "ENTER PLAY   ↑↓ SELECT   ESC BACK".into() }
             }
             Ok(PaletteCompletion::PlayingAccountPlaylist) => "Playing YouTube Music playlist".into(),
+            Ok(PaletteCompletion::Cover(url, loaded)) => {
+                let current_matches = self.status.as_ref()
+                    .and_then(|s| s.track.as_ref())
+                    .is_some_and(|t| t.thumbnail == url);
+                if current_matches && self.results.is_empty() {
+                    self.covers = loaded.into_iter().map(Some).collect();
+                }
+                return true;
+            }
             Err(error) => error,
         };
         true
@@ -1249,8 +1310,12 @@ impl Spotlight {
         self.selected = 0;
         if self.query.is_empty() {
             self.status = fetch_status();
-            if let Some(track) = self.status.as_ref().and_then(|s| s.track.as_ref()) {
-                self.covers = load_covers(std::slice::from_ref(track));
+            if let Some(track) = self.status.as_ref().and_then(|s| s.track.as_ref()).cloned() {
+                if let Some(hit) = cached_cover(&track.thumbnail) {
+                    self.covers = vec![Some(hit)];
+                } else {
+                    self.start_cover_job(&track);
+                }
             }
             self.message = if self.status.as_ref().is_some_and(|s| s.track.is_some()) {
                 String::new()
@@ -1523,7 +1588,13 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
 
     let top_label_y = INPUT_HEIGHT as i32 + 15;
     let top_label = if showing_home {
-        if status.is_some_and(|s| s.paused) { "Now playing · paused" } else { "Now playing" }
+        if status.is_some_and(|s| !s.playing && !s.pipeline.is_empty()) {
+            "Now playing · loading"
+        } else if status.is_some_and(|s| s.paused) {
+            "Now playing · paused"
+        } else {
+            "Now playing"
+        }
     } else {
         "Top result"
     };
@@ -1548,7 +1619,10 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
     stroke_rounded(canvas, width, height, art_x, art_y, art_size, art_size, px(4), px(1).max(1), theme.border);
     let top_text_x = card_x + px(66);
     draw_text(canvas, width, height, ui_font, &top.title, top_text_x, card_y + px(27), 13.5 * scale, theme.text, card_w - px(130));
-    let top_subtitle = if showing_home && !top.quality.is_empty() {
+    let pipeline = status.map(|s| s.pipeline.as_str()).unwrap_or("");
+    let top_subtitle = if showing_home && !pipeline.is_empty() {
+        if top.artist.is_empty() { pipeline.to_owned() } else { format!("{} · {}", top.artist, pipeline) }
+    } else if showing_home && !top.quality.is_empty() {
         if top.artist.is_empty() { top.quality.clone() } else { format!("{} · {}", top.artist, top.quality) }
     } else if top.album.is_empty() {
         top.artist.clone()
@@ -1777,8 +1851,17 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
     let error = if !message.is_empty() { Some(message) }
         else { status.filter(|status| !status.playing && !status.audio_backend_reason.is_empty())
             .map(|status| status.audio_backend_reason.as_str()) };
-    draw_text(canvas, width, height, ui_font, error.unwrap_or(album), px(82), px(62), 10.0 * scale,
-        if error.is_some() { theme.error } else { theme.text_muted }, px(logical_width as i32 - 112));
+    let pipeline_line = status.map(|s| s.pipeline.as_str()).filter(|p| !p.is_empty());
+    let detail_line = error.or(pipeline_line).unwrap_or(album);
+    let detail_color = if error.is_some() {
+        theme.error
+    } else if pipeline_line.is_some_and(|p| p.contains('…') || p.contains("flac") || p.contains("HiRes")) {
+        theme.accent
+    } else {
+        theme.text_muted
+    };
+    draw_text(canvas, width, height, ui_font, detail_line, px(82), px(62), 10.0 * scale,
+        detail_color, px(logical_width as i32 - 112));
     draw_icon(canvas, width, height, px(logical_width as i32 - 24), px(8), px(14), Icon::Close, theme.text_dim);
 
     let duration = status.map(|status| status.duration.max(0.0)).unwrap_or(0.0);
