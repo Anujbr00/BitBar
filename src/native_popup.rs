@@ -406,6 +406,9 @@ fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(O
     let namespace = if mode == PopupMode::Mini { "bitbar-mini" } else { "bitbar-popup" };
     let bar_edge = if mode == PopupMode::Mini { Some(mini_bar_edge()) } else { None };
     let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(namespace), None);
+    if mini_options.anchor_x.is_some() || mini_options.anchor_y.is_some() {
+        layer.set_exclusive_zone(-1);
+    }
     let (anchor, margins) = match bar_edge {
         Some(edge) => mini_margins(edge, width as i32, mini_options),
         None => (Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (96, 0, 0, 0)),

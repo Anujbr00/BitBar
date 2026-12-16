@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "bitbar"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "cpal",
  "fontdue",
