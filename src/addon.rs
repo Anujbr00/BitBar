@@ -84,6 +84,10 @@ pub fn summaries() -> Vec<AddonSummary> {
     raw_load_from(&addons_path()).iter().map(summary_from).collect()
 }
 
+pub fn has_addons() -> bool {
+    !load_addons(&addons_path()).is_empty()
+}
+
 pub fn add_from_url(url: &str) -> Result<AddonSummary, String> {
     let trimmed = url.trim();
     let mut parsed = Url::parse(trimmed).map_err(|_| "the add-on URL is invalid".to_owned())?;

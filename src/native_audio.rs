@@ -108,10 +108,14 @@ impl NativePlayer {
     }
 
     pub fn seek_absolute(&self, seconds: f64) {
+        self.seek_to(seconds, false);
+    }
+
+    pub fn seek_to(&self, seconds: f64, paused: bool) {
         let samples_per_second = self.sample_rate as usize * self.channels;
         let target = (seconds.max(0.0) * samples_per_second as f64) as usize;
         self.cursor.store(target.min(self.samples.len()), Ordering::Relaxed);
-        self.paused.store(false, Ordering::Relaxed);
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -126,6 +130,7 @@ enum AudioCommand {
     Volume(f64),
     SeekRelative(f64),
     SeekAbsolute(f64),
+    SeekTo(f64, bool),
     Eq([i8; 5]),
     Stop,
 }
@@ -139,6 +144,14 @@ pub struct NativeAudioHandle {
 
 impl NativeAudioHandle {
     pub fn start(path: std::path::PathBuf, volume: u8, gains: [i8; 5]) -> Result<Self, String> {
+        Self::start_mode(path, volume, gains, false)
+    }
+
+    pub fn start_paused(path: std::path::PathBuf, volume: u8, gains: [i8; 5]) -> Result<Self, String> {
+        Self::start_mode(path, volume, gains, true)
+    }
+
+    fn start_mode(path: std::path::PathBuf, volume: u8, gains: [i8; 5], initial_paused: bool) -> Result<Self, String> {
         let (commands, receiver) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let state = Arc::new(std::sync::RwLock::new(super::mpv::PlaybackState::default()));
@@ -150,7 +163,9 @@ impl NativeAudioHandle {
             };
             if let Ok(mut state) = worker_state.write() { *state = player.state(); }
             if ready_tx.send(Ok(())).is_err() { return; }
-            player.set_paused(false);
+            if !initial_paused {
+                player.set_paused(false);
+            }
             if let Ok(mut state) = worker_state.write() { *state = player.state(); }
             loop {
                 let stop = match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -159,6 +174,7 @@ impl NativeAudioHandle {
                     Ok(AudioCommand::Volume(volume)) => { player.set_volume(volume); false }
                     Ok(AudioCommand::SeekRelative(seconds)) => { player.seek_relative(seconds); false }
                     Ok(AudioCommand::SeekAbsolute(seconds)) => { player.seek_absolute(seconds); false }
+                    Ok(AudioCommand::SeekTo(seconds, paused)) => { player.seek_to(seconds, paused); false }
                     Ok(AudioCommand::Eq(gains)) => {
                         if let Ok(mut filter) = player.eq.lock() { filter.set_gains(gains); }
                         false
@@ -176,6 +192,10 @@ impl NativeAudioHandle {
             Ok(Err(error)) => { let _ = worker.join(); Err(error) }
             Err(_) => Err("native audio initialization timed out".into()),
         }
+    }
+
+    pub fn seek_to(&self, seconds: f64, paused: bool) -> Result<(), String> {
+        self.send(AudioCommand::SeekTo(seconds, paused))
     }
 
     pub fn set_eq(&self, gains: [i8; 5]) -> Result<(), String> { self.send(AudioCommand::Eq(gains)) }

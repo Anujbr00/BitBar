@@ -27,6 +27,7 @@ use std::fs;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -46,7 +47,7 @@ const MINI_BASE_HEIGHT: u32 = 184;
 const MINI_QUEUE_ROW_HEIGHT: u32 = 26;
 const MINI_QUEUE_START: u32 = 184;
 const MINI_MAX_QUEUE_ROWS: usize = 4;
-const MINI_BAR_GAP: i32 = 36;
+const MINI_BAR_GAP: i32 = 66;
 const SONG_ROW_HEIGHT: u32 = 32;
 const TOP_CARD_HEIGHT: u32 = 64;
 const SECTION_HEIGHT: u32 = 20;
@@ -70,7 +71,7 @@ enum PopupMode { Search, Mini }
 #[derive(Clone, Copy)]
 struct CommandEntry { name: &'static str, description: &'static str, badge: &'static str }
 
-const COMMANDS: [CommandEntry; 7] = [
+const COMMANDS: [CommandEntry; 8] = [
     CommandEntry { name: "/login", description: "Optional YouTube Music sign-in", badge: "optional" },
     CommandEntry { name: "/quality", description: "Choose audio quality", badge: "auto" },
     CommandEntry { name: "/eq", description: "Five-band equalizer", badge: "Flat" },
@@ -78,6 +79,7 @@ const COMMANDS: [CommandEntry; 7] = [
     CommandEntry { name: "/addons", description: "Manage configured add-ons", badge: "manage" },
     CommandEntry { name: "/theme", description: "Light or dark appearance", badge: "dark" },
     CommandEntry { name: "/settings", description: "Playback and interface settings", badge: "open" },
+    CommandEntry { name: "/mini", description: "Open floating mini-player", badge: "open" },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,6 +161,19 @@ pub fn run_mini() -> Result<(), String> {
     run_mode(PopupMode::Mini).map(|_| ())
 }
 
+fn spawn_mini() -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|_| "could not locate the bitbar executable".to_owned())?;
+    std::process::Command::new(executable)
+        .arg("mini")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "could not open the mini-player".to_owned())?;
+    Ok(())
+}
+
 fn mini_control_path() -> Result<PathBuf, String> { Ok(daemon::runtime_dir()?.join("mini.sock")) }
 
 fn toggle_existing_mini() -> Result<bool, String> {
@@ -230,8 +245,9 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
     let bar_edge = if mode == PopupMode::Mini { Some(mini_bar_edge()) } else { None };
     let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(namespace), None);
     let anchor = match bar_edge {
-        Some(BarEdge::Bottom) => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-        _ => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        Some(BarEdge::Bottom) => Anchor::BOTTOM,
+        Some(BarEdge::Top) => Anchor::TOP,
+        None => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
     };
     layer.set_anchor(anchor);
     match bar_edge {
@@ -495,6 +511,12 @@ impl Spotlight {
     }
 
     fn mini_command_at(&mut self, command: &str, value: Option<f64>, index: usize, qh: &QueueHandle<Self>) {
+        if let Err(error) = daemon::start_if_needed() {
+            self.message = error;
+            self.drag_target = None;
+            self.redraw(qh);
+            return;
+        }
         self.message = match daemon::send(&daemon::Request {
             cmd: command.into(), query: String::new(), value, tracks: Vec::new(), index,
         }) {
@@ -600,9 +622,14 @@ impl Spotlight {
             self.redraw(qh);
             return;
         }
+        let (tracks, selected) = if command == "play-selection" && self.settings.autoplay {
+            (vec![track.clone()], 0)
+        } else {
+            (self.results.clone(), self.selected)
+        };
         let response = daemon::send(&daemon::Request {
             cmd: command.into(), query: self.query.clone(), value: None,
-            tracks: self.results.clone(), index: self.selected,
+            tracks, index: selected,
         });
         match response {
             Ok(response) if response.ok => {
@@ -704,6 +731,11 @@ impl Spotlight {
             "/login" if args.is_empty() => Ok(self.open_page(PaletteView::Login)),
             "/login" => Err("Use /login to open setup or /login logout to sign out".into()),
             "/settings" => Ok(self.open_page(PaletteView::Settings)),
+            "/mini" => {
+                spawn_mini()?;
+                self.exit = true;
+                Ok("Opening mini-player".into())
+            }
             _ => Err("Unknown palette action".into()),
         }
     }
@@ -720,6 +752,7 @@ impl Spotlight {
                 Row::new("/quality", &self.settings.quality, Action::Page(PaletteView::Quality)),
                 Row::new("/eq", self.settings.preset_label(), Action::Page(PaletteView::Eq)),
                 Row::new("/volume", format!("{}%", self.settings.volume), Action::Prompt(Field::Volume)),
+                Row::new("/autoplay", if self.settings.autoplay { "on" } else { "off" }, Action::ToggleAutoplay),
                 Row::new("/playlist", "Local and account playlists", Action::Page(PaletteView::Playlists)),
                 Row::new("/addon", "Sources & priorities", Action::Page(PaletteView::Addons)),
                 Row::new("/login", "Optional YouTube login", Action::Page(PaletteView::Login)),
@@ -808,6 +841,11 @@ impl Spotlight {
                 self.send_palette("quality-set", value, None, 0)?;
                 self.palette_items = self.page_rows(PaletteView::Quality);
                 Ok(format!("Quality: {value} (next track)"))
+            }
+            Action::ToggleAutoplay => {
+                self.send_palette("autoplay-set", "toggle", None, 0)?;
+                self.palette_items = self.page_rows(PaletteView::Settings);
+                Ok(format!("Autoplay: {}", if self.settings.autoplay { "on" } else { "off" }))
             }
             Action::Prompt(field) => Ok(self.prompt(field)),
             Action::Addon(name) => {
@@ -1160,6 +1198,9 @@ impl Spotlight {
             _ => {
                 if self.modifiers.ctrl && event.keysym == Keysym::a {
                     self.query.clear(); self.results.clear(); self.covers.clear(); self.searched_query.clear(); self.selected = 0;
+                } else if self.modifiers.ctrl && event.keysym == Keysym::m {
+                    if let Err(error) = spawn_mini() { self.message = error; }
+                    else { self.exit = true; }
                 } else if !self.modifiers.ctrl && !self.modifiers.alt {
                     if let Some(text) = event.utf8.filter(|text| !text.chars().any(char::is_control)) {
                         if text == "/" && self.query.is_empty() {
@@ -1736,7 +1777,7 @@ mod mini_player_tests {
     #[test]
     fn slash_palette_contains_and_filters_the_specified_commands() {
         let all: Vec<_> = filtered_commands("").into_iter().map(|index| COMMANDS[index].name).collect();
-        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings"]);
+        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings", "/mini"]);
         let eq: Vec<_> = filtered_commands("eq").into_iter().map(|index| COMMANDS[index].name).collect();
         assert_eq!(eq, ["/eq"]);
         let playlist = "playlist play Road trip";

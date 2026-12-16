@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::track::Track;
 
 const SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+const NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const SONGS_FILTER: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 pub(crate) const CLIENT_CONTEXT: &str = "1.20241201.01.00";
 
@@ -19,11 +20,7 @@ impl std::fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 
-pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err(SearchError("search query is empty".into()));
-    }
+fn post_innertube(url: &str, body: &Value, label: &str) -> Result<Value, SearchError> {
     crate::tls::ensure_ring_provider();
     let client = Client::builder()
         .timeout(Duration::from_secs(20))
@@ -31,6 +28,30 @@ pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError
         .user_agent("bitbar/0.1 (Linux; Wayland)")
         .build()
         .map_err(|_| SearchError("could not initialize HTTP client".into()))?;
+    let mut request = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://music.youtube.com")
+        .json(body);
+    if let Some(cookie) = crate::auth::cookie_header() {
+        request = request.header("Cookie", cookie);
+    }
+    let response = request
+        .send()
+        .map_err(|_| SearchError(format!("YouTube Music {label} request failed")))?;
+    if !response.status().is_success() {
+        return Err(SearchError(format!("YouTube Music {label} returned HTTP {}", response.status().as_u16())));
+    }
+    response
+        .json()
+        .map_err(|_| SearchError(format!("YouTube Music returned invalid {label} data")))
+}
+
+pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(SearchError("search query is empty".into()));
+    }
     let body = json!({
         "context": { "client": {
             "clientName": "WEB_REMIX",
@@ -41,23 +62,7 @@ pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError
         "query": query,
         "params": SONGS_FILTER
     });
-    let mut request = client
-        .post(SEARCH_URL)
-        .header("Content-Type", "application/json")
-        .header("Origin", "https://music.youtube.com")
-        .json(&body);
-    if let Some(cookie) = crate::auth::cookie_header() {
-        request = request.header("Cookie", cookie);
-    }
-    let response = request
-        .send()
-        .map_err(|_| SearchError("YouTube Music search request failed".into()))?;
-    if !response.status().is_success() {
-        return Err(SearchError(format!("YouTube Music search returned HTTP {}", response.status().as_u16())));
-    }
-    let data: Value = response
-        .json()
-        .map_err(|_| SearchError("YouTube Music returned invalid search data".into()))?;
+    let data = post_innertube(SEARCH_URL, &body, "search")?;
     let mut items = Vec::new();
     collect_items(&data, &mut items);
     let mut tracks = Vec::new();
@@ -74,24 +79,113 @@ pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError
     Ok(tracks)
 }
 
-fn collect_items<'a>(node: &'a Value, found: &mut Vec<&'a Value>) {
+pub fn similar_songs(video_id: &str, limit: usize) -> Result<Vec<Track>, SearchError> {
+    let seed = video_id.trim();
+    if seed.is_empty() {
+        return Err(SearchError("video id is empty".into()));
+    }
+    let body = json!({
+        "context": { "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": CLIENT_CONTEXT,
+            "hl": "en",
+            "gl": "US"
+        }},
+        "videoId": seed,
+        "playlistId": format!("RDAMVM{seed}"),
+        "isAudioOnly": true,
+        "enablePersistentPlaylistPanel": true
+    });
+    let data = post_innertube(NEXT_URL, &body, "radio")?;
+    let mut items = Vec::new();
+    collect_keyed_items(&data, "playlistPanelVideoRenderer", &mut items);
+    let mut tracks = Vec::new();
+    for item in items {
+        let Some(track) = parse_panel_item(item) else { continue; };
+        if track.video_id == seed || tracks.iter().any(|existing: &Track| existing.video_id == track.video_id) {
+            continue;
+        }
+        tracks.push(track);
+        if tracks.len() >= limit.max(1) {
+            break;
+        }
+    }
+    Ok(tracks)
+}
+
+fn collect_keyed_items<'a>(node: &'a Value, key: &str, found: &mut Vec<&'a Value>) {
     match node {
         Value::Object(map) => {
-            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+            if let Some(item) = map.get(key) {
                 found.push(item);
                 return;
             }
             for value in map.values() {
-                collect_items(value, found);
+                collect_keyed_items(value, key, found);
             }
         }
         Value::Array(items) => {
             for value in items {
-                collect_items(value, found);
+                collect_keyed_items(value, key, found);
             }
         }
         _ => {}
     }
+}
+
+fn collect_items<'a>(node: &'a Value, found: &mut Vec<&'a Value>) {
+    collect_keyed_items(node, "musicResponsiveListItemRenderer", found);
+}
+
+fn runs_text(value: Option<&Value>) -> String {
+    value
+        .and_then(|v| v.get("runs"))
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|run| run.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_panel_item(item: &Value) -> Option<Track> {
+    let video_id = item.get("videoId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+    let title = runs_text(item.get("title")).trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let byline = {
+        let long = runs_text(item.get("longBylineText"));
+        if long.trim().is_empty() { runs_text(item.get("shortBylineText")) } else { long }
+    };
+    let mut names = Vec::new();
+    for part in byline.split('•').map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_noise(part) && !is_type_label(part) && parse_duration(part).is_none() {
+            names.push(part.to_owned());
+        }
+    }
+    let duration = parse_duration(&runs_text(item.get("lengthText")));
+    let thumbnail = item
+        .pointer("/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|list| list.last())
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some(Track {
+        video_id,
+        title,
+        artist: names.first().cloned().unwrap_or_default(),
+        album: names.get(1).cloned().unwrap_or_default(),
+        duration,
+        source: "ytmusic".into(),
+        quality: String::new(),
+        thumbnail,
+        playback_url: None,
+    })
 }
 
 pub(crate) fn parse_item(item: &Value) -> Option<Track> {
@@ -205,6 +299,7 @@ fn is_noise(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.ends_with(" plays")
         || lower.ends_with(" views")
+        || lower.ends_with(" likes")
         || (text.len() == 4 && text.chars().all(|c| c.is_ascii_digit()))
 }
 
@@ -248,5 +343,24 @@ mod tests {
     #[test]
     fn rejects_empty_query_before_network() {
         assert!(search_songs("  ", 8).is_err());
+        assert!(similar_songs("  ", 8).is_err());
+    }
+
+    #[test]
+    fn parses_radio_panel_track_and_strips_noise() {
+        let panel = json!({
+            "videoId": "next456",
+            "title": {"runs": [{"text": "Just the Way You Are"}]},
+            "longBylineText": {"runs": [{"text": "Bruno Mars"}, {"text": " • "}, {"text": "2.2B views"}, {"text": " • "}, {"text": "9.4M likes"}]},
+            "lengthText": {"runs": [{"text": "3:57"}]},
+            "thumbnail": {"thumbnails": [{"url": "https://img.example/small.jpg"}, {"url": "https://img.example/large.jpg"}]}
+        });
+        let track = parse_panel_item(&panel).unwrap();
+        assert_eq!(track.video_id, "next456");
+        assert_eq!(track.title, "Just the Way You Are");
+        assert_eq!(track.artist, "Bruno Mars");
+        assert_eq!(track.album, "");
+        assert_eq!(track.duration, Some(237));
+        assert_eq!(track.thumbnail, "https://img.example/large.jpg");
     }
 }

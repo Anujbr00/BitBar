@@ -33,6 +33,8 @@ pub struct Settings {
     pub eq_custom: [i8; 5],
     #[serde(default = "default_volume")]
     pub volume: u8,
+    #[serde(default = "default_autoplay")]
+    pub autoplay: bool,
 }
 
 fn default_theme() -> String { "dark".into() }
@@ -40,6 +42,7 @@ fn default_quality() -> String { "auto".into() }
 fn default_eq_preset() -> String { "flat".into() }
 fn default_eq_gains() -> [i8; 5] { PRESET_GAINS[3] }
 fn default_volume() -> u8 { 100 }
+fn default_autoplay() -> bool { true }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -50,6 +53,7 @@ impl Default for Settings {
             eq_gains: [0; 5],
             eq_custom: default_eq_gains(),
             volume: default_volume(),
+            autoplay: default_autoplay(),
         }
     }
 }
@@ -149,6 +153,17 @@ impl Settings {
         self.eq_preset = "custom".into();
         Ok(())
     }
+
+    pub fn set_autoplay(&mut self, value: &str) -> Result<bool, String> {
+        let next = match value.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => true,
+            "off" | "false" | "0" => false,
+            "toggle" | "" => !self.autoplay,
+            _ => return Err("autoplay must be on, off or toggle".into()),
+        };
+        self.autoplay = next;
+        Ok(next)
+    }
 }
 
 fn config_dir() -> PathBuf {
@@ -179,6 +194,7 @@ mod tests {
         assert_eq!(settings.eq_preset, "flat");
         assert_eq!(settings.eq_gains, [0; 5]);
         assert_eq!(settings.preset_label(), "Flat");
+        assert!(settings.autoplay);
     }
 
     #[test]

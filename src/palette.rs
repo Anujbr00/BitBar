@@ -41,6 +41,7 @@ pub enum Action {
     Page(Page),
     Theme(&'static str),
     Quality(&'static str),
+    ToggleAutoplay,
     Playlist(String),
     Play(String),
     AccountLibrary,

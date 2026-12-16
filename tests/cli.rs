@@ -436,6 +436,15 @@ fn bar_is_silent_when_idle_and_does_not_start_a_daemon() {
     let fixture = Fixture::new();
     assert!(fixture.output(&["bar"]).stdout.is_empty());
     assert!(fixture.output(&["bar", "--format", "json"]).stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(fixture.output(&["bar", "--always"]).stdout).unwrap(),
+        "♪ BitBar\n"
+    );
+    let always_json: Value =
+        serde_json::from_slice(&fixture.output(&["bar", "--format", "json", "--always"]).stdout)
+            .unwrap();
+    assert_eq!(always_json["class"], "idle");
+    assert_eq!(always_json["playing"], false);
     assert!(!fixture.0.join("bitchord").exists());
     let invalid = fixture
         .command(&["bar", "--format", "bogus"])

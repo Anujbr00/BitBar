@@ -25,6 +25,7 @@ pub struct Options {
     pub format: Format,
     pub icons: Icons,
     pub progress: bool,
+    pub always: bool,
 }
 
 impl Default for Options {
@@ -33,6 +34,7 @@ impl Default for Options {
             format: Format::Plain,
             icons: Icons::Unicode,
             progress: false,
+            always: false,
         }
     }
 }
@@ -64,13 +66,40 @@ impl Icons {
 /// can run this every second without showing an empty module.
 pub fn render(status: &Status, options: Options) -> Option<String> {
     if !status.playing {
-        return None;
+        return options.always.then(|| render_idle(options));
     }
     Some(match options.format {
         Format::Plain => plain(status, options),
         Format::Pango => pango(status, options),
         Format::Json => json_output(status, options).to_string(),
     })
+}
+
+fn idle_glyph(icons: Icons) -> &'static str {
+    match icons {
+        Icons::None => "",
+        Icons::Ascii => ">",
+        Icons::Nerd => "󰎈",
+        Icons::Unicode => "♪",
+    }
+}
+
+fn render_idle(options: Options) -> String {
+    let glyph = idle_glyph(options.icons);
+    match options.format {
+        Format::Plain => line(glyph, "BitBar"),
+        Format::Pango => line(glyph, "<b>BitBar</b>"),
+        Format::Json => json!({
+            "text": line(glyph, "BitBar"),
+            "tooltip": "BitBar — idle",
+            "class": "idle",
+            "alt": "idle",
+            "icon": "music",
+            "playing": false,
+            "paused": false,
+        })
+        .to_string(),
+    }
 }
 
 fn icon(paused: bool, icons: Icons) -> &'static str {
@@ -313,6 +342,7 @@ mod tests {
             eq_gains: [0; 5],
             logged_in: false,
             login_storage: String::new(),
+            autoplay: true,
         }
     }
 
@@ -321,12 +351,14 @@ mod tests {
         let mut idle = status();
         idle.playing = false;
         assert_eq!(render(&idle, Options::default()), None);
+        let always = Options { always: true, ..Options::default() };
+        assert_eq!(render(&idle, always).as_deref(), Some("♪ BitBar"));
     }
 
     #[test]
     fn plain_text_supports_any_bar_and_icon_styles() {
         let status = status();
-        let options = |icons, progress| Options { format: Format::Plain, icons, progress };
+        let options = |icons, progress| Options { format: Format::Plain, icons, progress, always: false };
         assert_eq!(
             render(&status, options(Icons::Unicode, false)).unwrap(),
             "▶ An Artist — A <Song> & \"More\""
@@ -354,7 +386,7 @@ mod tests {
 
     #[test]
     fn pango_markup_is_escaped_and_keeps_the_progress_bar() {
-        let options = Options { format: Format::Pango, icons: Icons::Unicode, progress: true };
+        let options = Options { format: Format::Pango, icons: Icons::Unicode, progress: true, always: false };
         assert_eq!(
             render(&status(), options).unwrap(),
             "▶ <b>An Artist — A &lt;Song&gt; &amp; &quot;More&quot;</b> ███░░░░░░░ 0:50/3:20"
@@ -363,7 +395,7 @@ mod tests {
 
     #[test]
     fn json_output_carries_waybar_fields_and_bounded_tooltip() {
-        let options = Options { format: Format::Json, icons: Icons::Unicode, progress: false };
+        let options = Options { format: Format::Json, icons: Icons::Unicode, progress: false, always: false };
         let rendered = render(&status(), options).unwrap();
         assert!(!rendered.contains("secret-token"));
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
@@ -389,7 +421,7 @@ mod tests {
     fn progress_is_omitted_without_a_known_duration() {
         let mut status = status();
         status.duration = 0.0;
-        let options = Options { format: Format::Plain, icons: Icons::Unicode, progress: true };
+        let options = Options { format: Format::Plain, icons: Icons::Unicode, progress: true, always: false };
         assert_eq!(
             render(&status, options).unwrap(),
             "▶ An Artist — A <Song> & \"More\""
