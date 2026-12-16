@@ -27,6 +27,29 @@ pub struct Request {
     pub index: usize,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioPipelineInfo {
+    pub source: String,
+    pub format: String,
+    pub bit_depth: String,
+    pub sample_rate_in: u32,
+    pub bitrate_kbps: Option<u32>,
+    pub pcm_kbps: Option<u32>,
+    pub channels_in: u8,
+    pub decoder_name: String,
+    pub decoder_format: String,
+    pub sample_rate_out: u32,
+    pub channels_out: u8,
+    pub resampler_type: String,
+    pub resampler_quality: String,
+    pub dsp_format: String,
+    pub buffer_info: String,
+    pub output_api: String,
+    pub device_name: String,
+    pub transport: String,
+    pub output_format: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub text: String,
@@ -67,6 +90,8 @@ pub struct Status {
     pub autoplay: bool,
     #[serde(default)]
     pub pipeline: String,
+    #[serde(default)]
+    pub audio_pipeline: Option<AudioPipelineInfo>,
 }
 
 fn default_true() -> bool { true }
@@ -93,6 +118,13 @@ enum AudioBackend {
 impl AudioBackend {
     fn name(&self) -> &'static str {
         match self { Self::Native(_) => "Symphonia + CPAL", Self::Mpv(_) => "MPV fallback" }
+    }
+
+    fn pipeline_info(&self) -> Option<AudioPipelineInfo> {
+        match self {
+            Self::Native(player) => Some(player.pipeline_info()),
+            Self::Mpv(player) => player.cached_pipeline_info(),
+        }
     }
 
     fn state(&mut self) -> Result<PlaybackState, String> {
@@ -633,6 +665,10 @@ impl DaemonState {
         if self.player.is_none() { playback.volume = self.volume as f64; }
         let playing = track.is_some() && !playback.idle;
         let text = track.as_ref().map(|track| if track.artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.artist, track.title) }).unwrap_or_default();
+        let mut audio_pipeline = self.player.as_ref().and_then(AudioBackend::pipeline_info);
+        if let (Some(info), Some(t)) = (audio_pipeline.as_mut(), track.as_ref()) {
+            info.source = pipeline_label_for(t);
+        }
         Ok(Status {
             text,
             class: if !playing { "idle".into() } else if playback.paused { "paused".into() } else { "playing".into() },
@@ -659,6 +695,7 @@ impl DaemonState {
             login_storage: self.login_storage.clone(),
             autoplay: self.settings.autoplay,
             pipeline: self.pipeline.clone(),
+            audio_pipeline,
         })
     }
 }

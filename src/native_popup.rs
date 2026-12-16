@@ -44,10 +44,18 @@ const INPUT_HEIGHT: u32 = 42;
 const FOOTER_HEIGHT: u32 = 30;
 const MAX_ROWS: usize = 8;
 const MINI_WIDTH: u32 = 360;
-const MINI_BASE_HEIGHT: u32 = 184;
+const MINI_BASE_HEIGHT: u32 = 190;
+const MINI_TABS_Y: i32 = 160;
+const MINI_TAB_H: i32 = 22;
+const MINI_DRAWER_Y: u32 = 190;
 const MINI_QUEUE_ROW_HEIGHT: u32 = 26;
-const MINI_QUEUE_START: u32 = 184;
+const MINI_QUEUE_START: u32 = 212;
 const MINI_MAX_QUEUE_ROWS: usize = 4;
+const MINI_MAX_PLAYLIST_ROWS: usize = 5;
+const MINI_PIPELINE_HEADER_H: i32 = 20;
+const MINI_PIPELINE_COLLAPSED_H: i32 = 22;
+const MINI_PIPELINE_EXPANDED_H: i32 = 86;
+const MINI_PIPELINE_TOTAL_H: u32 = (MINI_PIPELINE_HEADER_H + 4 * MINI_PIPELINE_COLLAPSED_H + MINI_PIPELINE_EXPANDED_H + 6) as u32;
 const MINI_BAR_GAP: i32 = 66;
 const SONG_ROW_HEIGHT: u32 = 32;
 const TOP_CARD_HEIGHT: u32 = 64;
@@ -90,6 +98,52 @@ enum BarEdge { Top, Bottom }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MiniDrag { Scrub, Volume }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiniPanel { Collapsed, Queue, Playlists, Pipeline }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiniTab { Queue, Playlists, Pipeline, Autoplay }
+
+impl MiniTab {
+    const ALL: [Self; 4] = [Self::Queue, Self::Playlists, Self::Pipeline, Self::Autoplay];
+
+    fn rect(self) -> (i32, i32, i32, i32) {
+        let y = MINI_TABS_Y + 4;
+        match self {
+            Self::Queue => (10, y, 88, MINI_TAB_H),
+            Self::Playlists => (104, y, 88, MINI_TAB_H),
+            Self::Pipeline => (198, y, 88, MINI_TAB_H),
+            Self::Autoplay => (292, y, 58, MINI_TAB_H),
+        }
+    }
+}
+
+fn mini_tab_at(x: f64, y: f64) -> Option<MiniTab> {
+    MiniTab::ALL.into_iter().find(|tab| {
+        let (rx, ry, rw, rh) = tab.rect();
+        (f64::from(rx)..=f64::from(rx + rw)).contains(&x)
+            && (f64::from(ry)..=f64::from(ry + rh)).contains(&y)
+    })
+}
+
+fn mini_pipeline_stage_rects(expanded: usize) -> [(usize, i32, i32); 5] {
+    let mut out = [(0, 0, 0); 5];
+    let mut y = MINI_DRAWER_Y as i32 + MINI_PIPELINE_HEADER_H;
+    for stage in 0..5 {
+        let h = if stage == expanded { MINI_PIPELINE_EXPANDED_H } else { MINI_PIPELINE_COLLAPSED_H };
+        out[stage] = (stage, y, h);
+        y += h;
+    }
+    out
+}
+
+fn mini_pipeline_stage_at(x: f64, y: f64, expanded: usize) -> Option<usize> {
+    if !(10.0..=f64::from(MINI_WIDTH - 10)).contains(&x) { return None; }
+    mini_pipeline_stage_rects(expanded).into_iter().find_map(|(stage, sy, sh)| {
+        (f64::from(sy)..f64::from(sy + sh)).contains(&y).then_some(stage)
+    })
+}
 
 const MINI_TRANSPORT_Y: i32 = 102;
 const MINI_TRANSPORT_SIZE: i32 = 34;
@@ -139,11 +193,13 @@ enum PaletteCompletion {
     AccountTracks(account_library::Listing<Track>),
     PlayingAccountPlaylist,
     Cover(String, Option<Vec<u8>>),
+    MiniAccountPlaylists(Vec<account_library::Playlist>),
+    MiniPlayTracks(Vec<Track>),
 }
 
 impl PopupMode {
     fn width(self) -> u32 { if self == Self::Mini { MINI_WIDTH } else { WIDTH } }
-    fn height(self) -> u32 { if self == Self::Mini { MINI_BASE_HEIGHT + MINI_QUEUE_ROW_HEIGHT + 2 } else { INPUT_HEIGHT + FOOTER_HEIGHT + 28 } }
+    fn height(self) -> u32 { if self == Self::Mini { MINI_QUEUE_START + MINI_QUEUE_ROW_HEIGHT + 6 } else { INPUT_HEIGHT + FOOTER_HEIGHT + 28 } }
 }
 
 fn mini_bar_edge() -> BarEdge {
@@ -153,9 +209,19 @@ fn mini_bar_edge() -> BarEdge {
     if bottom { BarEdge::Bottom } else { BarEdge::Top }
 }
 
-fn mini_window_height(status: Option<&daemon::Status>) -> u32 {
-    let rows = status.map(|status| status.up_next.len().min(MINI_MAX_QUEUE_ROWS)).unwrap_or(0).max(1) as u32;
-    MINI_BASE_HEIGHT + rows * MINI_QUEUE_ROW_HEIGHT + 2
+fn mini_window_height(panel: MiniPanel, status: Option<&daemon::Status>, playlist_rows: usize) -> u32 {
+    match panel {
+        MiniPanel::Collapsed => MINI_BASE_HEIGHT + 4,
+        MiniPanel::Queue => {
+            let rows = status.map(|status| status.up_next.len().min(MINI_MAX_QUEUE_ROWS)).unwrap_or(0).max(1) as u32;
+            MINI_QUEUE_START + rows * MINI_QUEUE_ROW_HEIGHT + 6
+        }
+        MiniPanel::Playlists => {
+            let rows = playlist_rows.min(MINI_MAX_PLAYLIST_ROWS).max(1) as u32;
+            MINI_QUEUE_START + rows * MINI_QUEUE_ROW_HEIGHT + 6
+        }
+        MiniPanel::Pipeline => MINI_DRAWER_Y + MINI_PIPELINE_TOTAL_H,
+    }
 }
 
 pub fn run() -> Result<Option<String>, String> { run_mode(PopupMode::Search) }
@@ -284,7 +350,7 @@ fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), 
 
     let width = mode.width();
     let height = if mode == PopupMode::Mini {
-        mini_window_height(initial_status.as_ref())
+        mini_window_height(MiniPanel::Queue, initial_status.as_ref(), 1)
     } else {
         let home_count = home_tracks(initial_status.as_ref()).len().min(MAX_ROWS) as u32;
         if home_count == 0 {
@@ -348,6 +414,11 @@ fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), 
         drag_target: None,
         drag_value: 0.0,
         mini_hover: None,
+        mini_panel: MiniPanel::Queue,
+        mini_pipeline_stage: 0,
+        mini_playlists: Vec::new(),
+        mini_account_playlists: Vec::new(),
+        mini_playlists_loaded: false,
         modifiers: Modifiers::default(),
         font,
         mono_font,
@@ -521,6 +592,11 @@ struct Spotlight {
     drag_target: Option<MiniDrag>,
     drag_value: f64,
     mini_hover: Option<MiniButton>,
+    mini_panel: MiniPanel,
+    mini_pipeline_stage: usize,
+    mini_playlists: Vec<playlist::Playlist>,
+    mini_account_playlists: Vec<account_library::Playlist>,
+    mini_playlists_loaded: bool,
     modifiers: Modifiers,
     font: Font,
     mono_font: Font,
@@ -580,7 +656,9 @@ impl Spotlight {
     }
 
     fn desired_height(&self) -> u32 {
-        if self.mode == PopupMode::Mini { return mini_window_height(self.status.as_ref()); }
+        if self.mode == PopupMode::Mini {
+            return mini_window_height(self.mini_panel, self.status.as_ref(), self.mini_playlist_rows_len());
+        }
         if self.command_palette {
             let content = if self.palette_input.is_some() { 52 } else { match self.palette_view {
                 PaletteView::Commands => self.matching_commands().len().max(1) as u32 * COMMAND_ROW_HEIGHT,
@@ -617,7 +695,18 @@ impl Spotlight {
         let accent = ui::accent_from_cover(cover.map(Vec::as_slice));
         let theme = if self.settings.theme == "light" { Theme::light(accent) } else { Theme::dark(accent) };
         if self.mode == PopupMode::Mini {
-            render_mini(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, self.status.as_ref(), cover, self.drag_target, self.drag_value, self.mini_hover, &self.message);
+            render_mini(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, MiniRender {
+                status: self.status.as_ref(),
+                cover,
+                drag_target: self.drag_target,
+                drag_value: self.drag_value,
+                hover: self.mini_hover,
+                message: &self.message,
+                panel: self.mini_panel,
+                pipeline_stage: self.mini_pipeline_stage,
+                playlists: &self.mini_playlists,
+                account_playlists: &self.mini_account_playlists,
+            });
         } else if self.command_palette {
             render_commands(canvas, buffer_width, buffer_height, self.width, self.height, scale, &theme, PaletteRender {
                 ui_font: &self.font, mono_font: &self.mono_font, query: &self.command_query,
@@ -672,11 +761,27 @@ impl Spotlight {
         });
     }
 
-    fn mini_command(&mut self, command: &str, value: Option<f64>, qh: &QueueHandle<Self>) {
-        self.mini_command_at(command, value, 0, qh);
+    fn mini_playlist_rows_len(&self) -> usize {
+        self.mini_playlists.len() + self.mini_account_playlists.len()
     }
 
-    fn mini_command_at(&mut self, command: &str, value: Option<f64>, index: usize, qh: &QueueHandle<Self>) {
+    fn load_mini_playlists(&mut self) {
+        self.mini_playlists = playlist::list();
+        self.mini_playlists_loaded = true;
+        if crate::auth::status().logged_in && self.mini_account_playlists.is_empty() && self.palette_job.is_none() {
+            self.start_palette_job(|| account_library::playlists().map(|listing| PaletteCompletion::MiniAccountPlaylists(listing.items)));
+        }
+    }
+
+    fn toggle_mini_panel(&mut self, target: MiniPanel, qh: &QueueHandle<Self>) {
+        self.mini_panel = if self.mini_panel == target { MiniPanel::Collapsed } else { target };
+        if self.mini_panel == MiniPanel::Playlists && !self.mini_playlists_loaded {
+            self.load_mini_playlists();
+        }
+        self.redraw(qh);
+    }
+
+    fn mini_request(&mut self, cmd: &str, query: &str, value: Option<f64>, tracks: Vec<Track>, index: usize, qh: &QueueHandle<Self>) {
         if let Err(error) = daemon::start_if_needed() {
             self.message = error;
             self.drag_target = None;
@@ -684,7 +789,7 @@ impl Spotlight {
             return;
         }
         self.message = match daemon::send(&daemon::Request {
-            cmd: command.into(), query: String::new(), value, tracks: Vec::new(), index,
+            cmd: cmd.into(), query: query.into(), value, tracks, index,
         }) {
             Ok(response) if response.ok => String::new(),
             Ok(response) => response.error.unwrap_or_else(|| "Playback command failed".into()),
@@ -692,6 +797,14 @@ impl Spotlight {
         };
         self.drag_target = None;
         self.refresh_status(qh);
+    }
+
+    fn mini_command(&mut self, command: &str, value: Option<f64>, qh: &QueueHandle<Self>) {
+        self.mini_request(command, "", value, Vec::new(), 0, qh);
+    }
+
+    fn mini_command_at(&mut self, command: &str, value: Option<f64>, index: usize, qh: &QueueHandle<Self>) {
+        self.mini_request(command, "", value, Vec::new(), index, qh);
     }
 
     fn click_mini(&mut self, x: f64, y: f64, qh: &QueueHandle<Self>) {
@@ -705,14 +818,42 @@ impl Spotlight {
         } else if (136.0..=160.0).contains(&y) && x >= f64::from(MINI_VOLUME_LEFT) && x <= self.width as f64 - f64::from(MINI_VOLUME_RIGHT) {
             self.drag_target = Some(MiniDrag::Volume);
             self.update_mini_drag(x, false, qh);
-        } else if y >= MINI_QUEUE_START as f64 {
+        } else if let Some(tab) = mini_tab_at(x, y) {
+            match tab {
+                MiniTab::Queue => self.toggle_mini_panel(MiniPanel::Queue, qh),
+                MiniTab::Playlists => self.toggle_mini_panel(MiniPanel::Playlists, qh),
+                MiniTab::Pipeline => self.toggle_mini_panel(MiniPanel::Pipeline, qh),
+                MiniTab::Autoplay => self.mini_request("autoplay-set", "toggle", None, Vec::new(), 0, qh),
+            }
+        } else if self.mini_panel == MiniPanel::Queue && y >= MINI_QUEUE_START as f64 {
             let row = ((y - MINI_QUEUE_START as f64) / MINI_QUEUE_ROW_HEIGHT as f64) as usize;
             if let Some(status) = self.status.as_ref() {
-                if row < status.up_next.len() {
+                if row < status.up_next.len().min(MINI_MAX_QUEUE_ROWS) {
                     if let Some(index) = daemon::upcoming_index(status.queue_index, status.queue_length, status.repeat, row) {
                         self.mini_command_at("queue-select", None, index, qh);
                     }
                 }
+            }
+        } else if self.mini_panel == MiniPanel::Playlists && y >= MINI_QUEUE_START as f64 {
+            let row = ((y - MINI_QUEUE_START as f64) / MINI_QUEUE_ROW_HEIGHT as f64) as usize;
+            let local_len = self.mini_playlists.len();
+            if row < local_len {
+                let name = self.mini_playlists[row].name.clone();
+                self.mini_panel = MiniPanel::Queue;
+                self.mini_request("playlist-open", &name, None, Vec::new(), 0, qh);
+            } else if let Some(acct) = self.mini_account_playlists.get(row - local_len) {
+                let id = acct.id.clone();
+                self.message = format!("Loading {}…", acct.title);
+                self.start_palette_job(move || {
+                    let listing = account_library::tracks(&id)?;
+                    Ok(PaletteCompletion::MiniPlayTracks(listing.items))
+                });
+                self.redraw(qh);
+            }
+        } else if self.mini_panel == MiniPanel::Pipeline {
+            if let Some(stage) = mini_pipeline_stage_at(x, y, self.mini_pipeline_stage) {
+                self.mini_pipeline_stage = stage;
+                self.redraw(qh);
             }
         }
     }
@@ -1360,6 +1501,27 @@ impl Spotlight {
                 }
                 return true;
             }
+            Ok(PaletteCompletion::MiniAccountPlaylists(list)) => {
+                self.mini_account_playlists = list;
+                self.message.clear();
+                return true;
+            }
+            Ok(PaletteCompletion::MiniPlayTracks(tracks)) => {
+                if tracks.is_empty() {
+                    return true;
+                }
+                self.mini_panel = MiniPanel::Queue;
+                if let Err(err) = daemon::start_if_needed() {
+                    self.message = err;
+                } else {
+                    let _ = daemon::send(&daemon::Request {
+                        cmd: "play-selection".into(), query: String::new(), value: None, tracks, index: 0,
+                    });
+                    self.status = fetch_status();
+                }
+                self.message.clear();
+                return true;
+            }
             Err(error) => error,
         };
         true
@@ -1543,14 +1705,37 @@ impl Spotlight {
                 Keysym::space => self.mini_command("toggle", None, qh),
                 Keysym::Left => self.mini_command("prev", None, qh),
                 Keysym::Right => self.mini_command("next", None, qh),
+                Keysym::q | Keysym::Q => self.toggle_mini_panel(MiniPanel::Queue, qh),
+                Keysym::l | Keysym::L => self.toggle_mini_panel(MiniPanel::Playlists, qh),
+                Keysym::p | Keysym::P => self.toggle_mini_panel(MiniPanel::Pipeline, qh),
+                Keysym::a | Keysym::A => self.mini_request("autoplay-set", "toggle", None, Vec::new(), 0, qh),
+                Keysym::Tab if self.mini_panel == MiniPanel::Pipeline => {
+                    self.mini_pipeline_stage = (self.mini_pipeline_stage + 1) % 5;
+                    self.redraw(qh);
+                }
                 Keysym::Up => {
-                    let volume = self.status.as_ref().map(|status| status.volume).unwrap_or(100.0);
-                    self.mini_command("mpris-volume", Some((volume + 5.0).min(130.0)), qh);
+                    if self.mini_panel == MiniPanel::Pipeline {
+                        self.mini_pipeline_stage = self.mini_pipeline_stage.saturating_sub(1);
+                        self.redraw(qh);
+                    } else {
+                        let volume = self.status.as_ref().map(|status| status.volume).unwrap_or(100.0);
+                        self.mini_command("mpris-volume", Some((volume + 5.0).min(130.0)), qh);
+                    }
                 }
                 Keysym::Down => {
-                    let volume = self.status.as_ref().map(|status| status.volume).unwrap_or(100.0);
-                    self.mini_command("mpris-volume", Some((volume - 5.0).max(0.0)), qh);
+                    if self.mini_panel == MiniPanel::Pipeline {
+                        self.mini_pipeline_stage = (self.mini_pipeline_stage + 1).min(4);
+                        self.redraw(qh);
+                    } else {
+                        let volume = self.status.as_ref().map(|status| status.volume).unwrap_or(100.0);
+                        self.mini_command("mpris-volume", Some((volume - 5.0).max(0.0)), qh);
+                    }
                 }
+                Keysym::_1 => { self.mini_panel = MiniPanel::Pipeline; self.mini_pipeline_stage = 0; self.redraw(qh); }
+                Keysym::_2 => { self.mini_panel = MiniPanel::Pipeline; self.mini_pipeline_stage = 1; self.redraw(qh); }
+                Keysym::_3 => { self.mini_panel = MiniPanel::Pipeline; self.mini_pipeline_stage = 2; self.redraw(qh); }
+                Keysym::_4 => { self.mini_panel = MiniPanel::Pipeline; self.mini_pipeline_stage = 3; self.redraw(qh); }
+                Keysym::_5 => { self.mini_panel = MiniPanel::Pipeline; self.mini_pipeline_stage = 4; self.redraw(qh); }
                 _ => {}
             }
             return;
@@ -2124,7 +2309,139 @@ fn filtered_commands(query: &str) -> Vec<usize> {
     }).collect()
 }
 
-fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, status: Option<&daemon::Status>, cover: Option<&Vec<u8>>, drag_target: Option<MiniDrag>, drag_value: f64, hover: Option<MiniButton>, message: &str) {
+struct MiniRender<'a> {
+    status: Option<&'a daemon::Status>,
+    cover: Option<&'a Vec<u8>>,
+    drag_target: Option<MiniDrag>,
+    drag_value: f64,
+    hover: Option<MiniButton>,
+    message: &'a str,
+    panel: MiniPanel,
+    pipeline_stage: usize,
+    playlists: &'a [playlist::Playlist],
+    account_playlists: &'a [account_library::Playlist],
+}
+
+fn channel_label(count: u8) -> &'static str {
+    match count {
+        1 => "Mono",
+        2 => "Stereo",
+        _ => "Multi-ch",
+    }
+}
+
+fn khz_label(hz: u32) -> String {
+    if hz == 0 { "—".into() } else { format!("{:.1} kHz", f64::from(hz) / 1000.0) }
+}
+
+fn bit_exact_label(status: &daemon::Status, info: &daemon::AudioPipelineInfo) -> String {
+    if info.resampler_quality != "Passthrough" {
+        "No — resampled".into()
+    } else if status.eq_gains != [0; 5] {
+        "No — equalizer".into()
+    } else if (status.volume - 100.0).abs() > 0.5 {
+        "No — volume".into()
+    } else if info.transport == "MPV" {
+        "No — mixed path".into()
+    } else {
+        "Yes — passthrough".into()
+    }
+}
+
+fn pipeline_stage_summary(status: Option<&daemon::Status>, stage: usize) -> (&'static str, String) {
+    let Some(status) = status else {
+        return match stage {
+            0 => ("TRACK INFO", "Idle".into()),
+            1 => ("DECODER", "—".into()),
+            2 => ("RESAMPLER", "—".into()),
+            3 => ("DSP", "EQ Flat".into()),
+            _ => ("OUTPUT", "Default".into()),
+        };
+    };
+    let Some(info) = status.audio_pipeline.as_ref() else {
+        let eq = if status.eq_preset.is_empty() { "Flat" } else { status.eq_preset.as_str() };
+        return match stage {
+            0 => ("TRACK INFO", if status.pipeline.is_empty() { "Waiting for stream".into() } else { status.pipeline.clone() }),
+            1 => ("DECODER", status.audio_backend.clone()),
+            2 => ("RESAMPLER", "Pending".into()),
+            3 => ("DSP", format!("Float32 · EQ {eq}")),
+            _ => ("OUTPUT", "System output".into()),
+        };
+    };
+    match stage {
+        0 => ("TRACK INFO", format!("{} {} · {}", info.format, info.bit_depth, khz_label(info.sample_rate_in))),
+        1 => ("DECODER", format!("{} · {}", info.decoder_name, info.decoder_format)),
+        2 => ("RESAMPLER", format!("{} -> {} · {}", khz_label(info.sample_rate_in), khz_label(info.sample_rate_out), info.resampler_quality)),
+        3 => {
+            let eq = if status.eq_preset.is_empty() { "Flat" } else { status.eq_preset.as_str() };
+            let exact = if bit_exact_label(status, info).starts_with("Yes") { "Bit-exact" } else { "Mixed" };
+            ("DSP", format!("{} · EQ {eq} · {exact}", info.dsp_format))
+        }
+        _ => ("OUTPUT", format!("{} · {}", info.transport, info.device_name)),
+    }
+}
+
+fn pipeline_stage_pairs(status: Option<&daemon::Status>, stage: usize) -> Vec<(&'static str, String)> {
+    let Some(status) = status else {
+        return vec![("State", "Start a track to inspect signal path".into())];
+    };
+    let Some(info) = status.audio_pipeline.as_ref() else {
+        return vec![
+            ("Backend", status.audio_backend.clone()),
+            ("Pipeline", if status.pipeline.is_empty() { "Idle".into() } else { status.pipeline.clone() }),
+        ];
+    };
+    let eq = if status.eq_preset.is_empty() { "Flat" } else { status.eq_preset.as_str() };
+    let bitrate = info.bitrate_kbps.map(|k| format!("{k} kbps")).unwrap_or_else(|| "—".into());
+    let pcm_rate = info.pcm_kbps.map(|k| format!("{k} kbps")).unwrap_or_else(|| "—".into());
+    match stage {
+        0 => vec![
+            ("Source", if info.source.is_empty() { "YouTube Music".into() } else { info.source.clone() }),
+            ("Format", info.format.clone()),
+            ("Bit Depth", info.bit_depth.clone()),
+            ("Rate", khz_label(info.sample_rate_in)),
+            ("Bitrate", bitrate),
+            ("PCM Rate", pcm_rate),
+            ("Channels", channel_label(info.channels_in).into()),
+            ("Status", if status.paused { "Paused".into() } else { "Playing".into() }),
+        ],
+        1 => vec![
+            ("Decoder", info.decoder_name.clone()),
+            ("Backend", status.audio_backend.clone()),
+            ("Format", info.decoder_format.clone()),
+            ("Bit Depth", info.bit_depth.clone()),
+            ("Channels", channel_label(info.channels_in).into()),
+            ("Rate", khz_label(info.sample_rate_in)),
+        ],
+        2 => vec![
+            ("I/O Rate", format!("{} -> {}", khz_label(info.sample_rate_in), khz_label(info.sample_rate_out))),
+            ("Type", info.resampler_type.clone()),
+            ("Quality", info.resampler_quality.clone()),
+            ("Channels", format!("{}ch -> {}ch", info.channels_in, info.channels_out)),
+        ],
+        3 => vec![
+            ("PCM", info.dsp_format.clone()),
+            ("Rate", khz_label(info.sample_rate_out)),
+            ("Gain", if (status.volume - 100.0).abs() <= 0.5 { "Off (100%)".into() } else { format!("{:.0}%", status.volume) }),
+            ("EQ", eq.into()),
+            ("Buffers", info.buffer_info.clone()),
+            ("API", info.output_api.clone()),
+            ("Bit-exact", bit_exact_label(status, info)),
+            ("Channels", channel_label(info.channels_out).into()),
+        ],
+        _ => vec![
+            ("Device", info.device_name.clone()),
+            ("Transport", info.transport.clone()),
+            ("Output", info.output_format.clone()),
+            ("API", info.output_api.clone()),
+            ("Volume", format!("{:.0}%", status.volume)),
+            ("Direct", if bit_exact_label(status, info).starts_with("Yes") { "Passthrough".into() } else { "Mixed Path".into() }),
+        ],
+    }
+}
+
+fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, app: MiniRender<'_>) {
+    let MiniRender { status, cover, drag_target, drag_value, hover, message, panel, pipeline_stage, playlists, account_playlists } = app;
     let width = buffer_width as usize;
     let height = buffer_height as usize;
     let scale = scale_120.max(1) as f32 / 120.0;
@@ -2146,7 +2463,7 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
     }
     stroke_rounded(canvas, width, height, art_x, art_y, art_size, art_size, px(8), px(1).max(1), theme.border);
     let title = track.map(|track| track.title.as_str()).unwrap_or("Nothing playing");
-    let artist = track.map(|track| track.artist.as_str()).unwrap_or("Start playback to see your queue");
+    let artist = track.map(|track| track.artist.as_str()).unwrap_or("Start playback or pick a playlist");
     let album = track.map(|track| if track.album.is_empty() { "Single" } else { track.album.as_str() }).unwrap_or("");
     draw_text(canvas, width, height, ui_font, title, px(82), px(29), 15.0 * scale, theme.text, px(logical_width as i32 - 112));
     draw_text(canvas, width, height, ui_font, artist, px(82), px(46), 11.0 * scale, theme.text_dim, px(logical_width as i32 - 112));
@@ -2218,28 +2535,128 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
     fill_rect(canvas, width, height, (volume_x + volume_filled - px(1)).clamp(volume_x, volume_x + volume_width - px(2)), px(143), px(2), px(10), theme.text);
     draw_text(canvas, width, height, mono_font, &format!("{volume:.0}%"), px(logical_width as i32 - 42), px(151), 8.0 * scale, theme.text_dim, px(36));
 
-    fill_rect(canvas, width, height, px(1), px(160), px(logical_width as i32 - 2), px(1).max(1), theme.border);
-    let queue_heading = if status.is_some_and(|s| s.autoplay && !s.repeat) { "Up next · autoplay" } else { "Up next" };
-    draw_text(canvas, width, height, ui_font, queue_heading, px(12), px(176), 10.0 * scale, theme.text_dim, px(140));
-    if let Some(status) = status {
-        draw_text(canvas, width, height, mono_font, &format!("{} queued", status.up_next.len()), px(logical_width as i32 - 74), px(176), 8.0 * scale, theme.text_muted, px(60));
-        if status.up_next.is_empty() {
-            draw_text(canvas, width, height, ui_font, "Queue is empty", px(12), px(MINI_QUEUE_START as i32 + 17), 10.0 * scale, theme.text_muted, px(logical_width as i32 - 24));
-        } else {
-            for (row, next) in status.up_next.iter().take(MINI_MAX_QUEUE_ROWS).enumerate() {
-                let y = MINI_QUEUE_START as i32 + row as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
-                let number = row + 1;
-                draw_text(canvas, width, height, mono_font, &format!("{number}"), px(12), px(y + 17), 9.0 * scale, theme.text_muted, px(18));
-                let label = if next.artist.is_empty() { next.title.clone() } else { format!("{} — {}", next.title, next.artist) };
-                draw_text(canvas, width, height, ui_font, &label, px(36), px(y + 17), 10.0 * scale, theme.text, px(logical_width as i32 - 92));
-                draw_text(canvas, width, height, mono_font, &next.display_duration(), px(logical_width as i32 - 50), px(y + 17), 8.0 * scale, theme.text_muted, px(38));
-                if row + 1 < status.up_next.len().min(MINI_MAX_QUEUE_ROWS) { fill_rect(canvas, width, height, px(36), px(y + MINI_QUEUE_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 52), px(1).max(1), theme.border); }
+    // Action tabs: Queue toggle | Playlists | Audio Pipeline | Autoplay toggle
+    fill_rect(canvas, width, height, px(1), px(MINI_TABS_Y), px(logical_width as i32 - 2), px(1).max(1), theme.border);
+    let q_count = status.map(|s| s.up_next.len()).unwrap_or(0);
+    let autoplay_on = status.is_some_and(|s| s.autoplay);
+    for tab in MiniTab::ALL {
+        let (tx, ty, tw, th) = tab.rect();
+        let (label, active) = match tab {
+            MiniTab::Queue => (format!("Queue ({q_count})"), panel == MiniPanel::Queue),
+            MiniTab::Playlists => ("Playlists".into(), panel == MiniPanel::Playlists),
+            MiniTab::Pipeline => ("Pipeline".into(), panel == MiniPanel::Pipeline),
+            MiniTab::Autoplay => (if autoplay_on { "Auto ●" } else { "Auto ○" }.into(), autoplay_on),
+        };
+        if active {
+            fill_rounded(canvas, width, height, px(tx), px(ty), px(tw), px(th), px(4), theme.selected);
+        }
+        stroke_rounded(canvas, width, height, px(tx), px(ty), px(tw), px(th), px(4), px(1).max(1), if active { theme.accent } else { theme.border });
+        let text_col = if active { theme.accent } else { theme.text_dim };
+        let lw = text_width(mono_font, &label, 7.5 * scale) as i32;
+        let lx = px(tx) + ((px(tw) - lw).max(0) / 2);
+        draw_text(canvas, width, height, mono_font, &label, lx, px(ty + 15), 7.5 * scale, text_col, px(tw - 6));
+    }
+
+    match panel {
+        MiniPanel::Collapsed => {}
+        MiniPanel::Queue => {
+            fill_rect(canvas, width, height, px(1), px(MINI_DRAWER_Y as i32), px(logical_width as i32 - 2), px(1).max(1), theme.border);
+            let heading = if status.is_some_and(|s| s.autoplay && !s.repeat) { "Up next · autoplay" } else { "Up next" };
+            draw_text(canvas, width, height, ui_font, heading, px(12), px(MINI_DRAWER_Y as i32 + 15), 9.5 * scale, theme.text_dim, px(180));
+            if let Some(status) = status {
+                draw_text(canvas, width, height, mono_font, &format!("{} queued", status.up_next.len()), px(logical_width as i32 - 74), px(MINI_DRAWER_Y as i32 + 15), 8.0 * scale, theme.text_muted, px(62));
+                if status.up_next.is_empty() {
+                    draw_text(canvas, width, height, ui_font, "Queue is empty", px(12), px(MINI_QUEUE_START as i32 + 17), 10.0 * scale, theme.text_muted, px(logical_width as i32 - 24));
+                } else {
+                    for (row, next) in status.up_next.iter().take(MINI_MAX_QUEUE_ROWS).enumerate() {
+                        let y = MINI_QUEUE_START as i32 + row as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
+                        draw_text(canvas, width, height, mono_font, &format!("{}", row + 1), px(12), px(y + 17), 9.0 * scale, theme.text_muted, px(18));
+                        let label = if next.artist.is_empty() { next.title.clone() } else { format!("{} — {}", next.title, next.artist) };
+                        draw_text(canvas, width, height, ui_font, &label, px(36), px(y + 17), 10.0 * scale, theme.text, px(logical_width as i32 - 92));
+                        draw_text(canvas, width, height, mono_font, &next.display_duration(), px(logical_width as i32 - 50), px(y + 17), 8.0 * scale, theme.text_muted, px(38));
+                        if row + 1 < status.up_next.len().min(MINI_MAX_QUEUE_ROWS) { fill_rect(canvas, width, height, px(36), px(y + MINI_QUEUE_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 52), px(1).max(1), theme.border); }
+                    }
+                }
+            } else {
+                draw_text(canvas, width, height, ui_font, "Queue is empty", px(12), px(MINI_QUEUE_START as i32 + 17), 10.0 * scale, theme.text_muted, px(logical_width as i32 - 24));
             }
         }
-    } else {
-        draw_text(canvas, width, height, ui_font, "Queue is empty", px(12), px(MINI_QUEUE_START as i32 + 17), 10.0 * scale, theme.text_muted, px(logical_width as i32 - 24));
+        MiniPanel::Playlists => {
+            fill_rect(canvas, width, height, px(1), px(MINI_DRAWER_Y as i32), px(logical_width as i32 - 2), px(1).max(1), theme.border);
+            let total_rows = playlists.len() + account_playlists.len();
+            draw_text(canvas, width, height, ui_font, "Playlists · Click to play", px(12), px(MINI_DRAWER_Y as i32 + 15), 9.5 * scale, theme.text_dim, px(210));
+            draw_text(canvas, width, height, mono_font, &format!("{total_rows} total"), px(logical_width as i32 - 68), px(MINI_DRAWER_Y as i32 + 15), 8.0 * scale, theme.text_muted, px(56));
+            if total_rows == 0 {
+                draw_text(canvas, width, height, ui_font, "No saved playlists yet · save via /playlist", px(12), px(MINI_QUEUE_START as i32 + 17), 9.5 * scale, theme.text_muted, px(logical_width as i32 - 24));
+            } else {
+                let mut shown = 0usize;
+                for item in playlists.iter().take(MINI_MAX_PLAYLIST_ROWS) {
+                    let y = MINI_QUEUE_START as i32 + shown as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
+                    draw_icon(canvas, width, height, px(12), px(y + 6), px(12), Icon::Play, theme.accent);
+                    draw_text(canvas, width, height, ui_font, &item.name, px(32), px(y + 17), 10.0 * scale, theme.text, px(logical_width as i32 - 104));
+                    draw_text(canvas, width, height, mono_font, &format!("{} tracks", item.tracks.len()), px(logical_width as i32 - 68), px(y + 17), 8.0 * scale, theme.text_muted, px(56));
+                    if shown + 1 < total_rows.min(MINI_MAX_PLAYLIST_ROWS) { fill_rect(canvas, width, height, px(32), px(y + MINI_QUEUE_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 44), px(1).max(1), theme.border); }
+                    shown += 1;
+                }
+                for item in account_playlists.iter().take(MINI_MAX_PLAYLIST_ROWS.saturating_sub(shown)) {
+                    let y = MINI_QUEUE_START as i32 + shown as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
+                    draw_icon(canvas, width, height, px(12), px(y + 6), px(12), Icon::Play, theme.text_dim);
+                    draw_text(canvas, width, height, ui_font, &item.title, px(32), px(y + 17), 10.0 * scale, theme.text, px(logical_width as i32 - 110));
+                    draw_text(canvas, width, height, mono_font, "YTM", px(logical_width as i32 - 42), px(y + 17), 8.0 * scale, theme.text_muted, px(30));
+                    if shown + 1 < total_rows.min(MINI_MAX_PLAYLIST_ROWS) { fill_rect(canvas, width, height, px(32), px(y + MINI_QUEUE_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 44), px(1).max(1), theme.border); }
+                    shown += 1;
+                }
+            }
+        }
+        MiniPanel::Pipeline => {
+            fill_rect(canvas, width, height, px(1), px(MINI_DRAWER_Y as i32), px(logical_width as i32 - 2), px(1).max(1), theme.border);
+            draw_text(canvas, width, height, ui_font, "Audio Pipeline", px(12), px(MINI_DRAWER_Y as i32 + 14), 9.5 * scale, theme.text, px(140));
+            draw_text(canvas, width, height, mono_font, "1-5 / Click stage", px(logical_width as i32 - 116), px(MINI_DRAWER_Y as i32 + 14), 7.5 * scale, theme.text_muted, px(104));
+
+            let rects = mini_pipeline_stage_rects(pipeline_stage);
+            let rail_x = px(20);
+            let first_cy = px(rects[0].1 + 11);
+            let last_cy = px(rects[4].1 + 11);
+            fill_rect(canvas, width, height, rail_x, first_cy, px(1).max(1), last_cy - first_cy, theme.border_strong);
+            let active_cy = px(rects[pipeline_stage.min(4)].1 + 11);
+            if active_cy > first_cy {
+                fill_rect(canvas, width, height, rail_x, first_cy, px(1).max(1), active_cy - first_cy, theme.accent);
+            }
+
+            for (stage, sy, sh) in rects {
+                let expanded = stage == pipeline_stage;
+                let (title_lbl, summary) = pipeline_stage_summary(status, stage);
+                let node_cy = sy + 11;
+                fill_rounded(canvas, width, height, px(16), px(node_cy - 5), px(10), px(10), px(5), if expanded { theme.accent } else { theme.elevated });
+                stroke_rounded(canvas, width, height, px(16), px(node_cy - 5), px(10), px(10), px(5), px(1).max(1), if expanded { theme.accent } else { theme.border_strong });
+
+                if expanded {
+                    fill_rounded(canvas, width, height, px(34), px(sy + 1), px(logical_width as i32 - 44), px(sh - 2), px(5), theme.elevated);
+                    stroke_rounded(canvas, width, height, px(34), px(sy + 1), px(logical_width as i32 - 44), px(sh - 2), px(5), px(1).max(1), theme.border_strong);
+                    draw_text(canvas, width, height, mono_font, title_lbl, px(42), px(sy + 14), 7.5 * scale, theme.accent, px(110));
+                    draw_text(canvas, width, height, mono_font, &summary, px(120), px(sy + 14), 7.5 * scale, theme.text_dim, px(logical_width as i32 - 134));
+                    let pairs = pipeline_stage_pairs(status, stage);
+                    for (idx, (k, v)) in pairs.iter().take(8).enumerate() {
+                        let row = idx / 2;
+                        let col = idx % 2;
+                        let col_x = if col == 0 { 42 } else { 198 };
+                        let col_w = if col == 0 { 150 } else { 148 };
+                        let ry = sy + 30 + row as i32 * 15;
+                        let line = format!("{k}: {v}");
+                        draw_text(canvas, width, height, ui_font, &line, px(col_x), ry_px(ry, scale), 8.2 * scale, theme.text, px(col_w));
+                    }
+                } else {
+                    draw_text(canvas, width, height, mono_font, title_lbl, px(36), px(sy + 14), 7.5 * scale, theme.text_dim, px(84));
+                    draw_text(canvas, width, height, ui_font, &summary, px(120), px(sy + 14), 8.8 * scale, theme.text, px(logical_width as i32 - 132));
+                }
+            }
+        }
     }
     let _ = logical_height;
+}
+
+fn ry_px(value: i32, scale: f32) -> i32 {
+    (value as f32 * scale).round() as i32
 }
 
 fn mini_play_label(status: Option<&daemon::Status>) -> &'static str {
@@ -2249,6 +2666,23 @@ fn mini_play_label(status: Option<&daemon::Status>) -> &'static str {
 #[cfg(test)]
 mod mini_player_tests {
     use super::{COMMANDS, MAX_ROWS, MINI_WIDTH, MINI_TRANSPORT_Y, MINI_TRANSPORT_SIZE, MiniButton, SONGS_START, SONG_ROW_HEIGHT, TOP_RESULT_Y, WIDTH, command_parts, filtered_commands, format_clock, mini_button_at, mini_play_label, palette_input_label, scaled_dimension, search_result_at};
+
+    #[test]
+    fn mini_tabs_and_pipeline_stages_stay_compact_and_clickable() {
+        use super::{MiniPanel, MiniTab, mini_pipeline_stage_at, mini_pipeline_stage_rects, mini_tab_at, mini_window_height};
+        for tab in MiniTab::ALL {
+            let (rx, ry, rw, rh) = tab.rect();
+            assert_eq!(mini_tab_at(f64::from(rx + rw / 2), f64::from(ry + rh / 2)), Some(tab));
+        }
+        let h = mini_window_height(MiniPanel::Pipeline, None, 0);
+        assert!(h <= 400, "compact pipeline mini-player exceeded 400px: {h}");
+        for expanded in 0..5 {
+            let rects = mini_pipeline_stage_rects(expanded);
+            for (stage, sy, sh) in rects {
+                assert_eq!(mini_pipeline_stage_at(40.0, f64::from(sy + sh / 2), expanded), Some(stage));
+            }
+        }
+    }
 
     #[test]
     fn mini_transport_clicks_follow_the_centered_drawn_buttons() {

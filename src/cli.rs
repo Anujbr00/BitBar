@@ -295,6 +295,7 @@ fn idle_status() -> daemon::Status {
         eq_preset: String::new(), eq_gains: [0; 5], logged_in: false, login_storage: String::new(),
         autoplay: true,
         pipeline: String::new(),
+        audio_pipeline: None,
     }
 }
 
@@ -374,6 +375,7 @@ fn status(as_json: bool) -> Result<(), String> {
             "audio_backend": status.audio_backend,
             "audio_backend_reason": status.audio_backend_reason,
             "pipeline": status.pipeline,
+            "audio_pipeline": status.audio_pipeline,
         });
         println!("{}", serde_json::to_string(&output).map_err(|_| "could not encode status JSON")?);
     } else if status.playing || !status.pipeline.is_empty() {

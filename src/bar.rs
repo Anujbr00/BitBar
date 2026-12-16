@@ -349,6 +349,7 @@ mod tests {
             login_storage: String::new(),
             autoplay: true,
             pipeline: String::new(),
+            audio_pipeline: None,
         }
     }
 

@@ -15,6 +15,7 @@ pub struct Mpv {
     request_id: u64,
     loaded: bool,
     end: Option<PlaybackEnd>,
+    pipeline: Option<crate::daemon::AudioPipelineInfo>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +77,7 @@ impl Mpv {
         stream.set_read_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket".to_owned())?;
         stream.set_write_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket".to_owned())?;
         let reader_stream = stream.try_clone().map_err(|_| "could not open mpv socket reader".to_owned())?;
-        Ok(Self { child, writer: stream, reader: BufReader::new(reader_stream), socket_path, request_id: 0, loaded: false, end: None })
+        Ok(Self { child, writer: stream, reader: BufReader::new(reader_stream), socket_path, request_id: 0, loaded: false, end: None, pipeline: None })
     }
 
     fn command(&mut self, parts: Vec<Value>) -> Result<Value, String> {
@@ -127,6 +128,7 @@ impl Mpv {
         }
         self.reader.get_ref().set_read_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket")?;
         if !self.loaded || self.end == Some(PlaybackEnd::Failed) { return Err("mpv could not open the audio stream".into()); }
+        self.pipeline = Some(self.collect_pipeline_info());
         Ok(())
     }
 
@@ -166,6 +168,7 @@ impl Mpv {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        self.pipeline = None;
         self.command(vec![json!("stop")])?;
         Ok(())
     }
@@ -195,6 +198,56 @@ impl Mpv {
             idle: self.property("idle-active").and_then(|value| value.as_bool()).unwrap_or(true),
             volume: self.property("volume").and_then(|value| value.as_f64()).unwrap_or(100.0),
         })
+    }
+
+    pub fn cached_pipeline_info(&self) -> Option<crate::daemon::AudioPipelineInfo> {
+        self.pipeline.clone()
+    }
+
+    fn collect_pipeline_info(&mut self) -> crate::daemon::AudioPipelineInfo {
+        let codec = self.property("audio-codec-name").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "opus".into());
+        let rate_in = self.property("audio-params/samplerate").and_then(|v| v.as_u64()).unwrap_or(48_000) as u32;
+        let ch_in = self.property("audio-params/channel-count").and_then(|v| v.as_u64()).unwrap_or(2) as u8;
+        let fmt_in = self.property("audio-params/format").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "floatp".into());
+        let bitrate_kbps = self.property("audio-bitrate").and_then(|v| v.as_f64()).map(|b| (b / 1000.0).round() as u32).filter(|k| *k > 0);
+        let rate_out = self.property("ao-params/samplerate").and_then(|v| v.as_u64()).unwrap_or(u64::from(rate_in)) as u32;
+        let ch_out = self.property("ao-params/channel-count").and_then(|v| v.as_u64()).unwrap_or(u64::from(ch_in)) as u8;
+        let fmt_out = self.property("ao-params/format").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| fmt_in.clone());
+        let ao = self.property("current-ao").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "pipewire".into());
+        let device = self.property("audio-device").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "auto".into());
+        let passthrough = rate_in == rate_out && ch_in == ch_out;
+        let bits = match fmt_in.as_str() {
+            "s16" | "s16p" => ("16-bit", 16u32),
+            "s24" | "s32" | "s32p" => ("24/32-bit", 24u32),
+            _ => ("Float32", 32u32),
+        };
+        let pcm_kbps = (u64::from(rate_in) * u64::from(bits.1) * u64::from(ch_in.max(1)) / 1000) as u32;
+        let out_fmt_label = match fmt_out.as_str() {
+            "s16" | "s16p" => "PCM16",
+            "s32" | "s32p" => "PCM32",
+            _ => "Float32",
+        };
+        crate::daemon::AudioPipelineInfo {
+            source: String::new(),
+            format: codec.to_ascii_uppercase(),
+            bit_depth: bits.0.into(),
+            sample_rate_in: rate_in,
+            bitrate_kbps,
+            pcm_kbps: Some(pcm_kbps),
+            channels_in: ch_in,
+            decoder_name: format!("MPV ({codec})"),
+            decoder_format: format!("{} PCM", bits.0),
+            sample_rate_out: rate_out,
+            channels_out: ch_out,
+            resampler_type: if passthrough { "None".into() } else { "SwResample".into() },
+            resampler_quality: if passthrough { "Passthrough".into() } else { "Resampled".into() },
+            dsp_format: "Float32".into(),
+            buffer_info: "MPV ao-buffer".into(),
+            output_api: format!("MPV ({ao})"),
+            device_name: device,
+            transport: "MPV".into(),
+            output_format: format!("{out_fmt_label} / {:.1} kHz", f64::from(rate_out) / 1000.0),
+        }
     }
 }
 
