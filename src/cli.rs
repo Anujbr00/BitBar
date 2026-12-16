@@ -47,6 +47,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "addon" => addon_command(&args[1..]),
         "settings" => settings_command(),
         "doctor" => crate::doctor::run(),
+        "update" => update_command(&args[1..]),
         other => Err(format!("unknown command: {other}\nRun `bitbar --help` for usage.")),
     }
 }
@@ -385,8 +386,52 @@ fn status(as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn update_command(args: &[String]) -> Result<(), String> {
+    use crate::updater::{self, UpdateProgress};
+    let check_only = args.iter().any(|a| a == "--check");
+    if check_only {
+        match updater::check_for_update()? {
+            Some(info) => println!("Update available: {} (current v{})", info.tag, updater::current_version()),
+            None => println!("BitBar v{} is up to date", updater::current_version()),
+        }
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || updater::run_self_update(&tx));
+    let mut ready_exe = None;
+    for ev in rx {
+        match ev {
+            UpdateProgress::Stage(stage) => println!("{stage}"),
+            UpdateProgress::Download { downloaded, total } => {
+                if let Some(total) = total.filter(|t| *t > 0) {
+                    let pct = ((downloaded as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0);
+                    eprint!("\r  {:.1} / {:.1} MB ({pct:.0}%)", downloaded as f64 / 1_048_576.0, total as f64 / 1_048_576.0);
+                    if downloaded >= total { eprintln!(); }
+                }
+            }
+            UpdateProgress::ReadyToRestart { info, exe_path } => {
+                println!("Updated BitBar to {}", info.tag);
+                ready_exe = Some(exe_path);
+                break;
+            }
+            UpdateProgress::UpToDate(ver) => {
+                println!("BitBar v{ver} is already up to date");
+                return Ok(());
+            }
+            UpdateProgress::Failed(err) => return Err(err),
+        }
+    }
+    if let Some(exe) = ready_exe {
+        if crate::daemon_lifecycle::stop_for_update()? {
+            crate::daemon_lifecycle::start_ready_exe(&exe)?;
+            println!("Restarted BitBar daemon on the new build");
+        }
+    }
+    Ok(())
+}
+
 fn print_help() {
-    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
+    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar update [--check] Check GitHub for updates or self-update cleanly\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
 }
 
 #[cfg(test)]

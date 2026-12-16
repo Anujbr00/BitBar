@@ -165,10 +165,43 @@ pub fn stop_idle() -> Result<bool, String> {
     Ok(true)
 }
 
+pub fn stop_for_update() -> Result<bool, String> {
+    if connect()?.is_none() {
+        return Ok(false);
+    }
+    if let Ok(stopped) = stop_idle() {
+        return Ok(stopped);
+    }
+    if let Some(stream) = connect()? {
+        let _ = stream.set_read_timeout(Some(DEADLINE));
+        let _ = stream.set_write_timeout(Some(DEADLINE));
+        let _ = daemon::exchange(
+            stream,
+            &Request {
+                cmd: "stop".into(),
+                query: String::new(),
+                value: None,
+                tracks: Vec::new(),
+                index: 0,
+            },
+        );
+    }
+    stop_idle()
+}
+
 /// Starts a detached daemon and unblocks only once it answers a status request, so a restart
 /// never reports success while a half-started process still holds the runtime lock.
 pub fn start_ready() -> Result<(), String> {
     daemon::start_if_needed()?;
+    wait_ready()
+}
+
+pub fn start_ready_exe(exe: &Path) -> Result<(), String> {
+    daemon::start_exe_if_needed(exe)?;
+    wait_ready()
+}
+
+fn wait_ready() -> Result<(), String> {
     let deadline = Instant::now() + DEADLINE;
     loop {
         let Some(stream) = connect()? else {

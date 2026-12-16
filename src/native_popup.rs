@@ -3,7 +3,8 @@
 
 use crate::daemon;
 use crate::search;
-use crate::{account_library, addon, palette::{self, Action, Field, Frame, Input, Page as PaletteView, Remove, Row}, playlist, settings::{self, Settings}};
+use crate::updater::{self, ReleaseInfo, UpdateProgress};
+use crate::{account_library, addon, daemon_lifecycle, palette::{self, Action, Field, Frame, Input, Page as PaletteView, Remove, Row}, playlist, settings::{self, Settings}};
 use crate::track::Track;
 use crate::ui::{self, Icon, Theme, draw_cover, draw_icon, draw_text, fill_rect, fill_rounded, format_clock, initials, scaled_dimension, stroke_rounded, text_width};
 use fontdue::{Font, FontSettings};
@@ -71,7 +72,7 @@ enum PopupMode { Search, Mini }
 #[derive(Clone, Copy)]
 struct CommandEntry { name: &'static str, description: &'static str, badge: &'static str }
 
-const COMMANDS: [CommandEntry; 9] = [
+const COMMANDS: [CommandEntry; 10] = [
     CommandEntry { name: "/login", description: "Optional YouTube Music sign-in", badge: "optional" },
     CommandEntry { name: "/quality", description: "Choose audio quality", badge: "auto" },
     CommandEntry { name: "/eq", description: "Five-band equalizer", badge: "Flat" },
@@ -81,6 +82,7 @@ const COMMANDS: [CommandEntry; 9] = [
     CommandEntry { name: "/settings", description: "Playback and interface settings", badge: "open" },
     CommandEntry { name: "/queue", description: "View current & autoplay queue", badge: "open" },
     CommandEntry { name: "/mini", description: "Open floating mini-player", badge: "open" },
+    CommandEntry { name: "/update", description: "Check & install BitBar updates", badge: "check" },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,8 +219,54 @@ impl Drop for MiniControl {
     fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
 }
 
+#[derive(Clone, Default)]
+struct UpdateUiState {
+    stage: String,
+    downloaded: u64,
+    total: Option<u64>,
+    ready_exe: Option<PathBuf>,
+    ready_tag: String,
+    up_to_date: bool,
+    error: Option<String>,
+}
+
+impl UpdateUiState {
+    fn restart_exe_if_ready(&self) -> Option<PathBuf> {
+        self.ready_exe.clone()
+    }
+}
+
+fn update_pill_label(info: &ReleaseInfo) -> String {
+    format!("{} · /update", info.tag)
+}
+
+fn update_pill_width(mono_font: &Font, label: &str, scale: f32) -> i32 {
+    text_width(mono_font, label, 8.5 * scale) as i32 + (14.0 * scale).round() as i32
+}
+
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
+    let (outcome, restart_exe) = run_mode_inner(mode)?;
+    if let Some(exe_path) = restart_exe {
+        let error = Command::new(&exe_path).arg("popup").exec();
+        return Err(format!("Updated BitBar, but could not restart popup: {error}"));
+    }
+    Ok(outcome)
+}
+
+fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), String> {
     let initial_status = fetch_status();
+    let available_update = if mode == PopupMode::Search { updater::cached_update() } else { None };
+    let update_check_rx = if mode == PopupMode::Search {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(updater::check_for_update().ok().flatten()); });
+        Some(rx)
+    } else {
+        None
+    };
     let mini_control = if mode == PopupMode::Mini { Some(MiniControl::bind()?) } else { None };
     let connection = Connection::connect_to_env().map_err(|_| "Wayland display connection is unavailable".to_owned())?;
     let (globals, mut event_queue) = registry_queue_init(&connection).map_err(|_| "could not read Wayland globals".to_owned())?;
@@ -322,6 +370,11 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
         selected: 0,
         message: initial_message,
         outcome: None,
+        available_update,
+        update_check_rx,
+        update_progress_rx: None,
+        update_state: None,
+        restart_on_exit: None,
     };
     if let Some(track) = app.status.as_ref().and_then(|s| s.track.as_ref()).cloned() {
         let cached = cached_cover(&track.thumbnail);
@@ -332,7 +385,8 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
         }
     }
     while !app.exit {
-        let needs_poll = mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some();
+        let fast_poll = app.update_check_rx.is_some() || app.update_progress_rx.is_some();
+        let needs_poll = mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some() || fast_poll;
         if !needs_poll {
             event_queue.blocking_dispatch(&mut app).map_err(|_| "Wayland event loop failed".to_owned())?;
             continue;
@@ -341,8 +395,12 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
         if (mode == PopupMode::Mini || app.showing_home_queue()) && app.last_status_poll.elapsed() >= Duration::from_millis(500) {
             app.refresh_status(&qh);
         }
-        if app.finish_palette_job() { app.redraw(&qh); }
-        if !(mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some()) { continue; }
+        let mut updated = app.finish_palette_job();
+        if app.poll_update_check() { updated = true; }
+        if app.poll_update_progress() { updated = true; }
+        if updated { app.redraw(&qh); }
+        let fast_poll = app.update_check_rx.is_some() || app.update_progress_rx.is_some();
+        if !(mode == PopupMode::Mini || app.showing_home_queue() || app.palette_job.is_some() || fast_poll) { continue; }
         let _ = connection.flush();
         let Some(read_guard) = event_queue.prepare_read() else { continue; };
         let mut poll_fds = [
@@ -354,7 +412,8 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
             },
         ];
         let fd_count = if app.mini_control.is_some() { 2 } else { 1 };
-        let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), fd_count, 250) };
+        let timeout_ms = if fast_poll { 80 } else { 250 };
+        let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), fd_count, timeout_ms) };
         if ready < 0 {
             let error = std::io::Error::last_os_error();
             drop(read_guard);
@@ -375,7 +434,7 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
             drop(read_guard);
         }
     }
-    Ok(app.outcome)
+    Ok((app.outcome, app.restart_on_exit))
 }
 
 fn fetch_status() -> Option<daemon::Status> {
@@ -483,6 +542,11 @@ struct Spotlight {
     selected: usize,
     message: String,
     outcome: Option<String>,
+    available_update: Option<ReleaseInfo>,
+    update_check_rx: Option<std::sync::mpsc::Receiver<Option<ReleaseInfo>>>,
+    update_progress_rx: Option<std::sync::mpsc::Receiver<UpdateProgress>>,
+    update_state: Option<UpdateUiState>,
+    restart_on_exit: Option<PathBuf>,
 }
 
 fn home_tracks(status: Option<&daemon::Status>) -> Vec<Track> {
@@ -519,6 +583,7 @@ impl Spotlight {
             let content = if self.palette_input.is_some() { 52 } else { match self.palette_view {
                 PaletteView::Commands => self.matching_commands().len().max(1) as u32 * COMMAND_ROW_HEIGHT,
                 PaletteView::Eq => COMMAND_ROW_HEIGHT + 134,
+                PaletteView::Update => COMMAND_ROW_HEIGHT + 72,
                 _ => self.matching_rows().len().clamp(1, COMMANDS.len()) as u32 * COMMAND_ROW_HEIGHT,
             }};
             return (INPUT_HEIGHT + content + FOOTER_HEIGHT + 2).min(MAX_HEIGHT);
@@ -556,9 +621,10 @@ impl Spotlight {
                 selected: self.command_selected, message: &self.message, settings: &self.settings,
                 view: self.palette_view, items: &self.palette_items, eq_band: self.eq_band,
                 filter: self.page_filter.as_deref(), input: self.palette_input.as_ref(),
+                available_update: self.available_update.as_ref(), update_state: self.update_state.as_ref(),
             });
         } else {
-            render(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, &self.query, &self.results, self.status.as_ref(), &self.covers, self.selected, &self.message);
+            render(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, &self.query, &self.results, self.status.as_ref(), &self.covers, self.selected, &self.message, self.available_update.as_ref());
         }
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, buffer_width as i32, buffer_height as i32);
@@ -855,6 +921,10 @@ impl Spotlight {
                 self.exit = true;
                 Ok("Opening mini-player".into())
             }
+            "/update" => {
+                self.start_update_view();
+                Ok(String::new())
+            }
             _ => Err("Unknown palette action".into()),
         }
     }
@@ -938,7 +1008,120 @@ impl Spotlight {
         self.command_selected = 0;
     }
 
+    fn start_update_view(&mut self) {
+        if self.palette_view != PaletteView::Update {
+            self.enter_page(PaletteView::Update, Vec::new());
+        }
+        if self.update_progress_rx.is_some() {
+            return;
+        }
+        self.command_palette = true;
+        self.page_filter = None;
+        self.palette_input = None;
+        self.update_state = Some(UpdateUiState {
+            stage: "Checking GitHub for updates…".into(),
+            ..UpdateUiState::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_progress_rx = Some(rx);
+        std::thread::spawn(move || updater::run_self_update(&tx));
+    }
+
+    fn poll_update_check(&mut self) -> bool {
+        let Some(rx) = self.update_check_rx.as_ref() else { return false; };
+        let result = match rx.try_recv() {
+            Ok(found) => found,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_check_rx = None;
+                return false;
+            }
+        };
+        self.update_check_rx = None;
+        if self.available_update != result {
+            self.available_update = result;
+            return true;
+        }
+        false
+    }
+
+    fn poll_update_progress(&mut self) -> bool {
+        let Some(rx) = self.update_progress_rx.as_ref() else { return false; };
+        let mut changed = false;
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    changed = true;
+                    let state = self.update_state.get_or_insert_with(UpdateUiState::default);
+                    match event {
+                        UpdateProgress::Stage(stage) => state.stage = stage,
+                        UpdateProgress::Download { downloaded, total } => {
+                            state.downloaded = downloaded;
+                            state.total = total;
+                        }
+                        UpdateProgress::ReadyToRestart { info, exe_path } => {
+                            state.stage = format!("Installed BitBar {}", info.tag);
+                            state.ready_exe = Some(exe_path);
+                            state.ready_tag = info.tag;
+                            state.up_to_date = false;
+                            state.error = None;
+                            self.available_update = None;
+                            self.message = "Press Enter to restart BitBar & daemon".into();
+                            finished = true;
+                            break;
+                        }
+                        UpdateProgress::UpToDate(version) => {
+                            state.stage = format!("Already up to date (v{version})");
+                            state.up_to_date = true;
+                            state.ready_exe = None;
+                            state.error = None;
+                            self.available_update = None;
+                            finished = true;
+                            break;
+                        }
+                        UpdateProgress::Failed(error) => {
+                            state.stage = "Update failed".into();
+                            state.error = Some(error.clone());
+                            state.ready_exe = None;
+                            self.message = error;
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.update_progress_rx = None;
+        }
+        changed
+    }
+
+    fn restart_after_update(&mut self) -> Result<(), String> {
+        let Some(exe) = self.update_state.as_ref().and_then(|s| s.restart_exe_if_ready()) else {
+            return Ok(());
+        };
+        if daemon_lifecycle::stop_for_update()? {
+            daemon_lifecycle::start_ready_exe(&exe)?;
+        }
+        self.restart_on_exit = Some(exe);
+        self.exit = true;
+        Ok(())
+    }
+
     fn back_page(&mut self) -> bool {
+        self.update_progress_rx = None;
+        if self.palette_view != PaletteView::Update {
+            // Keep update_state only while Update view is open.
+        } else {
+            self.update_state = None;
+        }
         let Some(frame) = self.palette_history.pop() else { return false; };
         self.palette_view = frame.page;
         self.page_filter = frame.filter;
@@ -1228,6 +1411,29 @@ impl Spotlight {
             return;
         }
         if self.palette_view != PaletteView::Commands {
+            if self.palette_view == PaletteView::Update {
+                match event.keysym {
+                    Keysym::Escape => { self.back_page(); }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let ready = self.update_state.as_ref().is_some_and(|s| s.ready_exe.is_some());
+                        let failed = self.update_state.as_ref().is_some_and(|s| s.error.is_some());
+                        let up_to_date = self.update_state.as_ref().is_some_and(|s| s.up_to_date);
+                        if ready {
+                            if let Err(err) = self.restart_after_update() {
+                                self.message = err;
+                                if let Some(st) = self.update_state.as_mut() { st.error = Some(self.message.clone()); }
+                            }
+                        } else if failed {
+                            self.start_update_view();
+                        } else if up_to_date {
+                            self.back_page();
+                        }
+                    }
+                    _ => {}
+                }
+                self.redraw(qh);
+                return;
+            }
             let mut result = Ok(());
             match (self.palette_view, event.keysym) {
                 (_, Keysym::Escape) => {
@@ -1463,6 +1669,16 @@ impl PointerHandler for Spotlight {
                     self.click_palette(event.position.1, qh);
                 }
                 PointerEventKind::Press { button, .. } if button == 0x110 && self.mode == PopupMode::Search => {
+                    if self.available_update.is_some()
+                        && self.query.is_empty()
+                        && self.results.is_empty()
+                        && event.position.1 < f64::from(INPUT_HEIGHT)
+                        && event.position.0 >= f64::from(self.width.saturating_sub(150))
+                    {
+                        self.start_update_view();
+                        self.redraw(qh);
+                        continue;
+                    }
                     let count = self.visible_search_count();
                     if let Some(index) = search_result_at(self.width, event.position.0, event.position.1, count) {
                         self.selected = index;
@@ -1543,7 +1759,7 @@ fn draw_key_hints(canvas: &mut [u8], width: usize, height: usize, ui_font: &Font
     }
 }
 
-fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, query: &str, results: &[Track], status: Option<&daemon::Status>, covers: &[Option<Vec<u8>>], selected: usize, message: &str) {
+fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, query: &str, results: &[Track], status: Option<&daemon::Status>, covers: &[Option<Vec<u8>>], selected: usize, message: &str, available_update: Option<&ReleaseInfo>) {
     let width = buffer_width as usize;
     let height = buffer_height as usize;
     let scale = scale_120.max(1) as f32 / 120.0;
@@ -1554,9 +1770,20 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
     fill_rect(canvas, width, height, px(1), px(1), px(logical_width as i32 - 2), px(INPUT_HEIGHT as i32), theme.surface);
     fill_rect(canvas, width, height, px(1), px(INPUT_HEIGHT as i32), px(logical_width as i32 - 2), px(1).max(1), theme.border);
     draw_icon(canvas, width, height, px(14), px(12), px(16), Icon::Search, theme.text_dim);
+    let update_pill = if query.is_empty() && results.is_empty() { available_update.map(update_pill_label) } else { None };
+    let reserved_pill = update_pill.as_ref().map(|lbl| update_pill_width(mono_font, lbl, scale) + px(14)).unwrap_or(0);
     let input = if query.is_empty() { "Search songs…" } else { query };
     let input_color = if query.is_empty() { theme.text_dim } else { theme.text };
-    draw_text(canvas, width, height, ui_font, input, px(40), px(26), 17.0 * scale, input_color, px(logical_width as i32 - 70));
+    draw_text(canvas, width, height, ui_font, input, px(40), px(26), 17.0 * scale, input_color, px(logical_width as i32 - 70) - reserved_pill);
+    if let Some(pill) = update_pill.as_deref() {
+        let pill_w = update_pill_width(mono_font, pill, scale);
+        let pill_x = px(logical_width as i32) - pill_w - px(10);
+        let pill_y = px(10);
+        let pill_h = px(22);
+        fill_rounded(canvas, width, height, pill_x, pill_y, pill_w, pill_h, px(5), theme.selected);
+        stroke_rounded(canvas, width, height, pill_x, pill_y, pill_w, pill_h, px(5), px(1).max(1), theme.accent);
+        draw_text(canvas, width, height, mono_font, pill, pill_x + px(7), pill_y + px(14), 8.5 * scale, theme.accent, pill_w - px(10));
+    }
     if !query.is_empty() {
         let caret_x = px(40) + text_width(ui_font, input, 17.0 * scale).min(px(logical_width as i32 - 70) as f32) as i32 + px(2);
         fill_rect(canvas, width, height, caret_x, px(14), px(1).max(1), px(18), theme.accent);
@@ -1582,7 +1809,13 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
         let text = if message.is_empty() { "Type a song, artist, or album" } else { message };
         let lower = message.to_ascii_lowercase();
         let color = if lower.contains("error") || lower.contains("failed") || lower.contains("offline") { theme.error } else { theme.text_dim };
-        draw_text(canvas, width, height, ui_font, text, px(14), px(INPUT_HEIGHT as i32 + 34), 12.0 * scale, color, px(logical_width as i32 - 28));
+        if let Some(info) = available_update.filter(|_| query.is_empty() && (message.is_empty() || message == "Type a song, artist, or album")) {
+            draw_text(canvas, width, height, ui_font, text, px(14), px(INPUT_HEIGHT as i32 + 24), 12.0 * scale, color, px(logical_width as i32 - 28));
+            let notice = format!("Update available: {} (current v{}) · Run /update", info.tag, updater::current_version());
+            draw_text(canvas, width, height, ui_font, &notice, px(14), px(INPUT_HEIGHT as i32 + 46), 11.0 * scale, theme.accent, px(logical_width as i32 - 28));
+        } else {
+            draw_text(canvas, width, height, ui_font, text, px(14), px(INPUT_HEIGHT as i32 + 34), 12.0 * scale, color, px(logical_width as i32 - 28));
+        }
         return;
     }
 
@@ -1669,6 +1902,8 @@ struct PaletteRender<'a> {
     eq_band: Option<usize>,
     filter: Option<&'a str>,
     input: Option<&'a Input>,
+    available_update: Option<&'a ReleaseInfo>,
+    update_state: Option<&'a UpdateUiState>,
 }
 
 fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, theme: &Theme, app: PaletteRender<'_>) {
@@ -1699,6 +1934,49 @@ fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, log
         stroke_rounded(canvas, width, height, px(12), px(field_y), px(logical_width as i32 - 24), px(33), px(6), px(1).max(1), theme.border);
         let color = if input.value.is_empty() { theme.text_dim } else { theme.text };
         draw_text(canvas, width, height, mono_font, &input.display(), px(22), px(field_y + 22), 11.0 * scale, color, px(logical_width as i32 - 44));
+    } else if app.view == PaletteView::Update {
+        if let Some(state) = app.update_state {
+            let body_y = INPUT_HEIGHT as i32;
+            let stage_color = if state.error.is_some() { theme.error } else { theme.text };
+            draw_text(canvas, width, height, ui_font, &state.stage, px(14), px(body_y + 26), 12.0 * scale, stage_color, px(logical_width as i32 - 28));
+            let bar_x = px(14);
+            let bar_y = px(body_y + 39);
+            let bar_w = px(logical_width as i32 - 28);
+            let bar_h = px(8).max(4);
+            fill_rounded(canvas, width, height, bar_x, bar_y, bar_w, bar_h, px(4), theme.border_strong);
+            let fill_ratio = if state.ready_exe.is_some() || state.up_to_date {
+                1.0
+            } else if let Some(total) = state.total.filter(|t| *t > 0) {
+                (state.downloaded as f64 / total as f64).clamp(0.0, 1.0)
+            } else if state.downloaded > 0 {
+                0.35
+            } else if state.error.is_some() {
+                0.0
+            } else {
+                0.15
+            };
+            let fill_w = (bar_w as f64 * fill_ratio).round() as i32;
+            if fill_w > 0 {
+                let fill_color = if state.error.is_some() { theme.error } else { theme.accent };
+                fill_rounded(canvas, width, height, bar_x, bar_y, fill_w.min(bar_w), bar_h, px(4), fill_color);
+            }
+            let detail = if state.ready_exe.is_some() {
+                format!("BitBar {} ready · Press Enter to restart BitBar & daemon", state.ready_tag)
+            } else if let Some(err) = state.error.as_deref() {
+                err.to_owned()
+            } else if state.up_to_date {
+                "You are already on the latest release".into()
+            } else if let Some(total) = state.total.filter(|t| *t > 0) {
+                let pct = ((state.downloaded as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0);
+                format!("{} / {} · {pct:.0}%", format_mb(state.downloaded), format_mb(total))
+            } else if state.downloaded > 0 {
+                format!("Downloaded {}", format_mb(state.downloaded))
+            } else {
+                format!("Current version: v{}", updater::current_version())
+            };
+            let detail_color = if state.ready_exe.is_some() { theme.accent } else if state.error.is_some() { theme.error } else { theme.text_dim };
+            draw_text(canvas, width, height, mono_font, &detail, px(14), px(body_y + 72), 9.5 * scale, detail_color, px(logical_width as i32 - 28));
+        }
     } else if app.view.title().is_some() {
         let matches = palette::matching_rows(app.items, app.filter);
         let rows = COMMANDS.len();
@@ -1737,24 +2015,44 @@ fn render_commands(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, log
         draw_icon(canvas, width, height, px(14), px(y + 8), px(15), icon, if active { theme.accent } else { theme.text_dim });
         draw_text(canvas, width, height, mono_font, command.name, px(40), px(y + 20), 10.0 * scale, theme.text, px(80));
         draw_text(canvas, width, height, ui_font, command.description, px(126), px(y + 20), 10.0 * scale, theme.text_dim, px(logical_width as i32 - 200));
-        let badge = match command.name {
-            "/theme" => &app.settings.theme,
-            "/quality" => &app.settings.quality,
-            "/eq" => app.settings.preset_label(),
-            _ => command.badge,
+        let dynamic_badge;
+        let (badge, badge_accent) = match command.name {
+            "/theme" => (app.settings.theme.as_str(), false),
+            "/quality" => (app.settings.quality.as_str(), false),
+            "/eq" => (app.settings.preset_label(), false),
+            "/update" => {
+                if let Some(info) = app.available_update {
+                    (info.tag.as_str(), true)
+                } else {
+                    dynamic_badge = format!("v{}", updater::current_version());
+                    (dynamic_badge.as_str(), false)
+                }
+            }
+            _ => (command.badge, false),
         };
         let badge_width = text_width(mono_font, badge, 8.0 * scale) as i32 + px(12);
         let badge_x = px(logical_width as i32) - badge_width - px(12);
-        stroke_rounded(canvas, width, height, badge_x, px(y + 7), badge_width, px(18), px(4), px(1).max(1), theme.border);
-        draw_text(canvas, width, height, mono_font, badge, badge_x + px(6), px(y + 19), 8.0 * scale, theme.text_dim, badge_width - px(8));
+        stroke_rounded(canvas, width, height, badge_x, px(y + 7), badge_width, px(18), px(4), px(1).max(1), if badge_accent { theme.accent } else { theme.border });
+        draw_text(canvas, width, height, mono_font, badge, badge_x + px(6), px(y + 19), 8.0 * scale, if badge_accent { theme.accent } else { theme.text_dim }, badge_width - px(8));
         if row + 1 < matches.len() { fill_rect(canvas, width, height, px(40), px(y + COMMAND_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 52), px(1).max(1), theme.border); }
     }
 
     let footer_y = px(logical_height as i32 - FOOTER_HEIGHT as i32);
     fill_rect(canvas, width, height, px(1), footer_y, px(logical_width as i32 - 2), px(1).max(1), theme.border);
     fill_rect(canvas, width, height, px(1), footer_y + px(1), px(logical_width as i32 - 2), px(FOOTER_HEIGHT as i32 - 2), theme.background);
-    if message.is_empty() {
+    if message.is_empty() || app.view == PaletteView::Update {
         let actions: &[(&str, &str)] = if app.input.is_some() { &[("Save", "Enter"), ("Paste", "Ctrl+V"), ("Cancel", "Esc")] }
+            else if app.view == PaletteView::Update {
+                if app.update_state.as_ref().is_some_and(|s| s.ready_exe.is_some()) {
+                    &[("Restart", "Enter"), ("Later", "Esc")]
+                } else if app.update_state.as_ref().is_some_and(|s| s.error.is_some()) {
+                    &[("Retry", "Enter"), ("Back", "Esc")]
+                } else if app.update_state.as_ref().is_some_and(|s| s.up_to_date) {
+                    &[("Done", "Enter"), ("Back", "Esc")]
+                } else {
+                    &[("Cancel", "Esc")]
+                }
+            }
             else if app.view == PaletteView::Eq { &[("Preset", "←→"), ("Band", "Tab"), ("Gain", "↑↓"), ("Back", "Esc")] }
             else if app.view == PaletteView::Commands { &[("Open", "Enter"), ("Navigate", "↑↓"), ("Search", "Esc")] }
             else { &[("Open", "Enter"), ("Navigate", "↑↓"), ("Filter", "/"), ("Back", "Esc")] };
@@ -1992,9 +2290,11 @@ mod mini_player_tests {
     #[test]
     fn slash_palette_contains_and_filters_the_specified_commands() {
         let all: Vec<_> = filtered_commands("").into_iter().map(|index| COMMANDS[index].name).collect();
-        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings", "/queue", "/mini"]);
+        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings", "/queue", "/mini", "/update"]);
         let eq: Vec<_> = filtered_commands("eq").into_iter().map(|index| COMMANDS[index].name).collect();
         assert_eq!(eq, ["/eq"]);
+        let upd: Vec<_> = filtered_commands("update").into_iter().map(|index| COMMANDS[index].name).collect();
+        assert_eq!(upd, ["/update"]);
         let playlist = "playlist play Road trip";
         assert_eq!(command_parts(playlist), ("playlist", "play Road trip"));
         assert_eq!(filtered_commands(playlist), vec![3]);

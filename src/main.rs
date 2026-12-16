@@ -22,6 +22,7 @@ mod stream;
 mod tls;
 mod track;
 mod ui;
+mod updater;
 
 fn main() {
     tls::ensure_ring_provider();

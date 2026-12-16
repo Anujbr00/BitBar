@@ -1180,10 +1180,14 @@ pub(crate) fn exchange(mut stream: UnixStream, request: &Request) -> Result<Resp
 }
 
 pub fn start_if_needed() -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|_| "could not locate the bitbar executable")?;
+    start_exe_if_needed(&executable)
+}
+
+pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     if let Ok(path) = socket_path() {
         if UnixStream::connect(path).is_ok() { return Ok(()); }
     }
-    let executable = std::env::current_exe().map_err(|_| "could not locate the bitbar executable")?;
     std::process::Command::new(executable)
         .args(["daemon", "run"])
         .process_group(0)

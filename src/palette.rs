@@ -14,6 +14,7 @@ pub enum Page {
     Addons,
     AddonDetail,
     Login,
+    Update,
     Confirm,
 }
 
@@ -33,6 +34,7 @@ impl Page {
             Self::Addons => "/addon · Add-ons",
             Self::AddonDetail => "/addon · Actions",
             Self::Login => "/login · YouTube Music",
+            Self::Update => "/update · BitBar Update",
             Self::Confirm => "Confirm removal",
         })
     }
