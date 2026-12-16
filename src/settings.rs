@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -173,11 +173,7 @@ impl Settings {
 }
 
 fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("bitchord")
+    crate::platform::config_base_dir().join("bitchord")
 }
 
 pub fn settings_path() -> Result<PathBuf, String> {
@@ -239,6 +235,7 @@ mod tests {
         settings.set_quality("high").unwrap();
         settings.set_eq_preset("vocal").unwrap();
         settings.save_to(&path).unwrap();
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(Settings::load_from(&path), settings);
         fs::write(&path, b"{\"theme\":\"neon\",\"quality\":\"ultra\",\"eq_preset\":\"loud\",\"volume\":250}").unwrap();

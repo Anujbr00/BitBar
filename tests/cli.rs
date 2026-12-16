@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, Write};

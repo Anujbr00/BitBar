@@ -2,7 +2,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -33,11 +33,7 @@ pub struct Upgrade {
 }
 
 fn addons_path() -> PathBuf {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    config.join("bitchord").join("addons.json")
+    crate::platform::config_base_dir().join("bitchord").join("addons.json")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,6 +434,7 @@ mod tests {
             serde_json::json!({"name":"First","id":"a","base":"https://one.example/secret-one","order":0,"settings":{}}),
         ];
         raw_save_to(&path, &items).unwrap();
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let loaded = raw_load_from(&path);
         assert_eq!(loaded[0]["name"], "First");
@@ -466,7 +463,6 @@ mod tests {
     fn configured_addon_can_supply_a_matching_lossless_stream() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
         use std::thread;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -502,7 +498,7 @@ mod tests {
         }]});
         let path = config_dir.join("addons.json");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::platform::set_private_file_permissions(&path).unwrap();
 
         let wanted = track("Die With A Smile", "Lady Gaga", Some(225));
         let upgrade = try_upgrade_from(&wanted, &path).expect("mock addon should match the query");

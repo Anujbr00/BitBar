@@ -1,16 +1,76 @@
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+enum IpcStream {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    #[cfg(windows)]
+    Pipe(fs::File),
+}
+
+impl Read for IpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+            #[cfg(windows)]
+            Self::Pipe(f) => f.read(buf),
+        }
+    }
+}
+
+impl Write for IpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+            #[cfg(windows)]
+            Self::Pipe(f) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+            #[cfg(windows)]
+            Self::Pipe(f) => f.flush(),
+        }
+    }
+}
+
+impl IpcStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+            #[cfg(windows)]
+            Self::Pipe(f) => f.try_clone().map(Self::Pipe),
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+            #[cfg(windows)]
+            Self::Pipe(_) => {
+                let _ = dur;
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct Mpv {
     child: Child,
-    writer: UnixStream,
-    reader: BufReader<UnixStream>,
+    writer: IpcStream,
+    reader: BufReader<IpcStream>,
     socket_path: PathBuf,
     request_id: u64,
     loaded: bool,
@@ -43,12 +103,26 @@ impl Mpv {
 
     fn start_with_args(socket_path: &Path, volume: u8, extra: &[&str]) -> Result<Self, String> {
         let socket_path = socket_path.to_path_buf();
-        if socket_path.exists() {
-            fs::remove_file(&socket_path).map_err(|_| "could not remove stale mpv socket".to_owned())?;
-        }
-        let socket_arg = format!("--input-ipc-server={}", socket_path.display());
+        #[cfg(unix)]
+        let ipc_target = {
+            if socket_path.exists() {
+                fs::remove_file(&socket_path).map_err(|_| "could not remove stale mpv socket".to_owned())?;
+            }
+            socket_path.to_string_lossy().into_owned()
+        };
+        #[cfg(windows)]
+        let ipc_target = {
+            let key = socket_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ipc");
+            format!("\\\\.\\pipe\\bitbar-mpv-{}-{key}", std::process::id())
+        };
+        let socket_arg = format!("--input-ipc-server={ipc_target}");
         let volume_arg = format!("--volume={}", volume.min(130));
-        let child = Command::new("mpv")
+        let mut cmd = Command::new("mpv");
+        crate::platform::configure_no_window(&mut cmd);
+        let child = cmd
             .args([
                 "--no-config", "--idle=yes", "--no-video", "--no-terminal", "--really-quiet",
                 "--msg-level=all=no",
@@ -63,7 +137,19 @@ impl Mpv {
             .map_err(|_| "mpv is not installed or could not be started".to_owned())?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
-            match UnixStream::connect(&socket_path) {
+            #[cfg(unix)]
+            let attempt = std::os::unix::net::UnixStream::connect(&ipc_target).map(|s| {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(8)));
+                IpcStream::Unix(s)
+            });
+            #[cfg(windows)]
+            let attempt = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&ipc_target)
+                .map(IpcStream::Pipe);
+            match attempt {
                 Ok(stream) => break stream,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
                 Err(_) => {
@@ -74,8 +160,6 @@ impl Mpv {
                 }
             }
         };
-        stream.set_read_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket".to_owned())?;
-        stream.set_write_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket".to_owned())?;
         let reader_stream = stream.try_clone().map_err(|_| "could not open mpv socket reader".to_owned())?;
         Ok(Self { child, writer: stream, reader: BufReader::new(reader_stream), socket_path, request_id: 0, loaded: false, end: None, pipeline: None })
     }
@@ -262,7 +346,6 @@ impl Drop for Mpv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
 
     #[test]
     fn mpv_null_output_distinguishes_file_loaded_eof_and_load_failure() {
@@ -272,7 +355,7 @@ mod tests {
         }
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("bc-mpv-{nonce}"));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        crate::platform::create_private_dir(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
         let _cleanup = Cleanup(root.clone());

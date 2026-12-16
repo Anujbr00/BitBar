@@ -3,7 +3,7 @@
 use crate::track::Track;
 use serde::{Deserialize, Serialize};
 use std::fs;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -21,11 +21,7 @@ struct PlaylistFile {
 }
 
 fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("bitchord")
+    crate::platform::data_base_dir().join("bitchord")
 }
 
 pub fn playlists_path() -> Result<PathBuf, String> {
@@ -148,6 +144,7 @@ mod tests {
         let path = temp_path("roundtrip");
         let tracks = vec![track("one"), track("two")];
         save_to(&path, &[Playlist { name: "Favorites".into(), tracks: tracks.clone() }]).unwrap();
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("private-token"));

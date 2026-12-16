@@ -1,4 +1,5 @@
 use crate::addon;
+use crate::ipc::{self, Listener, Stream};
 use crate::mpv::{Mpv, PlaybackEnd, PlaybackState};
 use crate::native_audio::NativeAudioHandle;
 use crate::{auth, playlist, search, settings, stream};
@@ -6,10 +7,6 @@ use crate::track::Track;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -765,49 +762,40 @@ impl Drop for DaemonState {
 }
 
 pub fn runtime_dir() -> Result<PathBuf, String> {
-    let root = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-        .ok_or_else(|| "XDG_RUNTIME_DIR is missing; start a user session with a runtime directory".to_owned())?;
-    Ok(root.join("bitchord"))
+    Ok(crate::platform::runtime_root_dir()?.join("bitchord"))
 }
 
 pub fn socket_path() -> Result<PathBuf, String> {
-    Ok(runtime_dir()?.join("daemon.sock"))
+    #[cfg(unix)]
+    { Ok(runtime_dir()?.join("daemon.sock")) }
+    #[cfg(windows)]
+    { Ok(runtime_dir()?.join("daemon.addr")) }
 }
 
 pub fn run() -> Result<(), String> {
     let dir = runtime_dir()?;
-    fs::create_dir_all(&dir).map_err(|_| "could not create the private daemon directory".to_owned())?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| "could not secure the daemon directory".to_owned())?;
+    crate::platform::create_private_dir(&dir)
+        .map_err(|_| "could not create the private daemon directory".to_owned())?;
     // Serialize startup, stale-socket recovery, and cleanup across concurrent CLI invocations.
-    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join("daemon.lock"))
-        .map_err(|_| "could not open the daemon lock".to_owned())?;
-    if !lock.metadata().is_ok_and(|info| info.is_file()) { return Err("daemon lock is not a regular file".into()); }
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("BitBar daemon is already running or starting".into());
-    }
-    let socket = dir.join("daemon.sock");
-    match fs::symlink_metadata(&socket) {
-        Ok(metadata) if !metadata.file_type().is_socket() => {
-            return Err("daemon socket path exists but is not a socket; check it manually".into());
-        }
-        Ok(_) => match UnixStream::connect(&socket) {
-            Ok(_) => return Err("BitBar daemon is already running".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                fs::remove_file(&socket).map_err(|_| "could not remove stale daemon socket".to_owned())?;
+    let _lock = acquire_daemon_lock(&dir)?;
+    let socket = socket_path()?;
+    let _ = ipc::check_stale_socket(&socket)?;
+    let listener = Listener::bind(&socket)
+        .map_err(|_| "could not bind the daemon socket".to_owned())?;
+    #[cfg(windows)]
+    let _pid_cleanup = {
+        struct PidCleanup(PathBuf);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("could not check the existing daemon socket".into()),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("could not inspect the existing daemon socket".into()),
-    }
-    let listener = UnixListener::bind(&socket).map_err(|_| "could not bind the daemon socket".to_owned())?;
-    struct SocketCleanup(PathBuf);
-    impl Drop for SocketCleanup { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
-    let _socket_cleanup = SocketCleanup(socket.clone());
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|_| "could not secure the daemon socket".to_owned())?;
-    listener.set_nonblocking(true).map_err(|_| "could not configure the daemon socket".to_owned())?;
+        }
+        let pid_path = dir.join("daemon.pid");
+        let _ = crate::private_file::replace(&pid_path, std::process::id().to_string().as_bytes());
+        PidCleanup(pid_path)
+    };
+    listener.set_nonblocking(true)
+        .map_err(|_| "could not configure the daemon socket".to_owned())?;
     let state = Arc::new(Mutex::new(DaemonState::new(dir)));
     let mpris_updates = crate::mpris::start(Arc::clone(&state));
     if let Ok(mut state_guard) = state.lock() {
@@ -822,22 +810,29 @@ pub fn run() -> Result<(), String> {
     });
     let exit_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     while !exit_ready.load(std::sync::atomic::Ordering::Acquire) {
-        let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-            return Err("daemon socket poll failed".into());
+        #[cfg(unix)]
+        {
+            let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                return Err("daemon socket poll failed".into());
+            }
+            if ready == 0 { continue; }
         }
-        if ready == 0 { continue; }
         loop {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok(stream) => {
                     let state = Arc::clone(&state);
                     let exit_ready = Arc::clone(&exit_ready);
                     thread::spawn(move || { let _ = serve_client(stream, state, exit_ready); });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    #[cfg(windows)]
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    break;
+                }
                 Err(_) => return Err("could not accept daemon connections".into()),
             }
         }
@@ -845,7 +840,39 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn serve_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>, exit_ready: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+fn acquire_daemon_lock(dir: &Path) -> Result<fs::File, String> {
+    let lock_path = dir.join("daemon.lock");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(lock_path)
+            .map_err(|_| "could not open the daemon lock".to_owned())?;
+        if !lock.metadata().is_ok_and(|info| info.is_file()) {
+            return Err("daemon lock is not a regular file".into());
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("BitBar daemon is already running or starting".into());
+        }
+        Ok(lock)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Exclusive share_mode(0) lock is released automatically by Windows if the process exits.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(lock_path)
+            .map_err(|_| "BitBar daemon is already running or starting".to_owned())
+    }
+}
+
+fn serve_client(mut stream: Stream, state: Arc<Mutex<DaemonState>>, exit_ready: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|_| "could not read daemon request")?);
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|_| "could not read daemon request")?;
@@ -1269,11 +1296,11 @@ where F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String> {
 
 pub fn send(request: &Request) -> Result<Response, String> {
     let path = socket_path()?;
-    let stream = UnixStream::connect(&path).map_err(|_| "daemon is not running".to_owned())?;
+    let stream = ipc::connect(&path).map_err(|_| "daemon is not running".to_owned())?;
     exchange(stream, request)
 }
 
-pub(crate) fn exchange(mut stream: UnixStream, request: &Request) -> Result<Response, String> {
+pub(crate) fn exchange(mut stream: Stream, request: &Request) -> Result<Response, String> {
     serde_json::to_writer(&mut stream, request).map_err(|_| "could not encode request".to_owned())?;
     stream.write_all(b"\n").map_err(|_| "could not send request")?;
     let mut reader = BufReader::new(stream);
@@ -1289,11 +1316,11 @@ pub fn start_if_needed() -> Result<(), String> {
 
 pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     if let Ok(path) = socket_path() {
-        if UnixStream::connect(path).is_ok() { return Ok(()); }
+        if ipc::connect(&path).is_ok() { return Ok(()); }
     }
-    std::process::Command::new(executable)
-        .args(["daemon", "run"])
-        .process_group(0)
+    let mut cmd = std::process::Command::new(executable);
+    crate::platform::configure_detached(&mut cmd);
+    cmd.args(["daemon", "run"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1302,7 +1329,7 @@ pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(path) = socket_path() {
-            if UnixStream::connect(path).is_ok() { return Ok(()); }
+            if ipc::connect(&path).is_ok() { return Ok(()); }
         }
         if std::time::Instant::now() >= deadline { return Err("background daemon did not start; run `bitbar daemon run` to see the error".into()); }
         thread::sleep(std::time::Duration::from_millis(50));

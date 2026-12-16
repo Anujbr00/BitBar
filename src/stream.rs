@@ -6,7 +6,6 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -113,7 +112,7 @@ pub fn download_addon_url(raw_url: &str, directory: &Path, identity: &str) -> Re
     let output = unique_output_path(directory, identity, "addon");
     let mut file = OpenOptions::new().write(true).create_new(true).open(&output)
         .map_err(|_| "could not create the temporary add-on audio file".to_owned())?;
-    fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).map_err(|_| "could not secure the temporary add-on audio file".to_owned())?;
+    crate::platform::set_private_file_permissions(&output).map_err(|_| "could not secure the temporary add-on audio file".to_owned())?;
     let mut total = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -132,8 +131,7 @@ pub fn download_addon_url(raw_url: &str, directory: &Path, identity: &str) -> Re
 }
 
 fn prepare_directory(directory: &Path) -> Result<(), String> {
-    fs::create_dir_all(directory).map_err(|_| "could not create the private audio directory".to_owned())?;
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|_| "could not secure the private audio directory".to_owned())
+    crate::platform::create_private_dir(directory).map_err(|_| "could not secure the private audio directory".to_owned())
 }
 
 fn validate_video_id(id: &str) -> Result<(), String> {
@@ -235,7 +233,7 @@ fn download_native(client: &Client, stream: &ResolvedStream, directory: &Path, v
         return Err("resolved audio stream was truncated".into());
     }
     file.flush().map_err(|_| "could not finish the temporary audio file".to_owned())?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| "could not secure the temporary audio file".to_owned())?;
+    crate::platform::set_private_file_permissions(&path).map_err(|_| "could not secure the temporary audio file".to_owned())?;
     Ok(path)
 }
 
@@ -248,9 +246,10 @@ fn download_ytdlp(watch_url: &str, directory: &Path, video: &str, quality: &str)
     let prefix = file_key(video, "ytdlp");
     let template = directory.join(format!("{prefix}.%(ext)s"));
     let cache_dir = directory.join(".ytdlp-cache");
-    let _ = fs::create_dir_all(&cache_dir);
-    let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
-    let output = Command::new("yt-dlp")
+    let _ = crate::platform::create_private_dir(&cache_dir);
+    let mut cmd = Command::new("yt-dlp");
+    crate::platform::configure_no_window(&mut cmd);
+    let output = cmd
         .args(["--no-config", "--no-playlist", "--no-warnings", "--quiet", "--no-progress",
             "--socket-timeout", "20", "--retries", "1", "--fragment-retries", "1",
             "--concurrent-fragments", "8",
@@ -271,7 +270,7 @@ fn download_ytdlp(watch_url: &str, directory: &Path, video: &str, quality: &str)
     }
     let reported = String::from_utf8_lossy(&output.stdout);
     if let Some(path) = reported.lines().map(str::trim).map(PathBuf::from).find(|path| path.is_file()) {
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| "could not secure the temporary audio file".to_owned())?;
+        crate::platform::set_private_file_permissions(&path).map_err(|_| "could not secure the temporary audio file".to_owned())?;
         return Ok(path);
     }
     let found = fs::read_dir(directory).ok().and_then(|entries| entries.filter_map(Result::ok)

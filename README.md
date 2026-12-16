@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Music without the app.</strong><br>
-  Keyboard-first YouTube Music for Linux/Wayland.
+  Keyboard-first YouTube Music for Linux/Wayland and Windows 10/11.
 </p>
 
 <p align="center">
@@ -54,13 +54,21 @@ BitBar is built for the small, frequent moments: skip a track while you are read
 
 ## Install
 
-### One line
+### One line (Linux/Wayland)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Anujbr00/BitBar/main/install.sh | sh
 ```
 
 > **Prebuilt requirements:** Linux x86_64 with glibc 2.39+ and the `libasound` and `libxkbcommon` runtime libraries. The installer checks that the binary runs; on older systems it falls back to a source build.
+
+### One line (Windows 10/11)
+
+```powershell
+irm https://raw.githubusercontent.com/Anujbr00/BitBar/main/install.ps1 | iex
+```
+
+`install.ps1` downloads `bitbar-windows-x86_64.exe`, verifies `SHA256SUMS`, installs to `%LOCALAPPDATA%\Programs\BitBar\bitbar.exe`, adds it to your user `PATH`, registers Start Menu shortcuts, and starts the system tray host (`Alt+M` opens search, left-clicking the tray icon toggles the mini-player). Pass `-FromSource .` inside a checkout to build locally with MSVC Rust.
 
 ### From a checkout
 
@@ -280,16 +288,14 @@ Full desktop clients for Spotify and YouTube Music on Linux (`Spotify` / `ytmdes
 
 ## Platform support
 
-Linux/Wayland is supported today. Prebuilt alpha binaries are available for Linux x86_64 (modern glibc); other architectures and older systems build from source. Windows and macOS support is planned for later; there are no Windows or macOS builds yet.
+- **Linux / Wayland (x86_64)**: Full native layer-shell popup, bar integration, MPRIS, Liquid Glass compositor blur, and Symphonia + CPAL (ALSA/PipeWire) audio (`mpv` fallback).
+- **Windows 10 / 11 (x86_64)**: Native Win32 layered Spotlight search popup, floating taskbar-anchored mini-player, system tray icon + `Alt+M` global hotkey (`bitbar tray`), Windows 11 rounded corners + Acrylic blur for Liquid Glass, WASAPI playback via Symphonia + CPAL, native Win32 clipboard import, and verified `.exe` self-update (`bitbar update` / `/update`).
+- **macOS**: Planned for later.
 
 ## Requirements
 
-- Linux with a Wayland compositor that supports `wlr-layer-shell` for the native popup and mini-player (Hyprland, Sway, and other wlroots-based compositors).
-- Rust stable, `pkg-config`, ALSA, and libxkbcommon development headers to build.
-- `mpv` and `yt-dlp` for the fallback audio path and stream resolution.
-- `fuzzel` for the search-only fallback.
-- `playerctl` and `secret-tool` are optional.
-- GNOME/Mutter does not expose `wlr-layer-shell`; the bar line and MPRIS still work, but the native popup and mini-player need a layer-shell compositor.
+- **Linux/Wayland**: compositor with `wlr-layer-shell` (Hyprland, Sway, etc.), `libasound`, `libxkbcommon`, plus optional `yt-dlp`, `mpv`, `playerctl`, `secret-tool`, `fuzzel`.
+- **Windows 10/11**: 64-bit Windows with WASAPI audio (`yt-dlp` optional fallback for streams that require JS player extraction; MSVC Rust toolchain only if building from source).
 
 ## Updating and removing
 

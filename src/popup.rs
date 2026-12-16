@@ -1,11 +1,17 @@
 //! Two-stage search popup using fuzzel's dmenu mode.
 
+#[cfg(unix)]
 use crate::daemon::{self, Request};
+#[cfg(unix)]
 use crate::search;
+#[cfg(any(unix, test))]
 use crate::track::Track;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 const FUZZEL_STYLE_ARGS: &[&str] = &[
     "--font=JetBrains Mono:size=11",
     "--background-color=1e2024ff",
@@ -26,16 +32,27 @@ const FUZZEL_STYLE_ARGS: &[&str] = &[
 ];
 
 pub fn run() -> Result<(), String> {
-    match crate::native_popup::run() {
-        Ok(Some(message)) => { println!("{message}"); Ok(()) }
-        Ok(None) => Ok(()),
-        Err(error) => {
-            eprintln!("Native Wayland popup unavailable ({error}); opening Fuzzel fallback.");
-            run_fuzzel()
+    #[cfg(unix)]
+    {
+        match crate::native_popup::run() {
+            Ok(Some(message)) => { println!("{message}"); Ok(()) }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                eprintln!("Native Wayland popup unavailable ({error}); opening Fuzzel fallback.");
+                run_fuzzel()
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        match crate::win_popup::run()? {
+            Some(message) => { println!("{message}"); Ok(()) }
+            None => Ok(()),
         }
     }
 }
 
+#[cfg(unix)]
 fn run_fuzzel() -> Result<(), String> {
     let query = prompt_query()?;
     if query.is_empty() { return Ok(()); }
@@ -65,6 +82,7 @@ fn run_fuzzel() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn prompt_query() -> Result<String, String> {
     let output = Command::new("fuzzel")
         .args([
@@ -89,6 +107,7 @@ fn prompt_query() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+#[cfg(unix)]
 fn choose_track(tracks: &[Track]) -> Result<Option<usize>, String> {
     let mut child = Command::new("fuzzel")
         .args([
@@ -125,6 +144,7 @@ fn choose_track(tracks: &[Track]) -> Result<Option<usize>, String> {
     Ok(selected.filter(|index| *index < tracks.len()))
 }
 
+#[cfg(any(unix, test))]
 fn format_track(track: &Track) -> String {
     let clean = |value: &str| value.replace(['\n', '\r', '\t'], " ").trim().to_owned();
     let title = clean(&track.title);

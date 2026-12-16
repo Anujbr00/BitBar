@@ -4,15 +4,16 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MUSIC_URL: &str = "https://music.youtube.com/";
+#[cfg(unix)]
 const SERVICE: &str = "bitchord";
+#[cfg(unix)]
 const ACCOUNT: &str = "youtube-music-cookie";
 pub const MAX_COOKIE_LEN: usize = 8192;
 
@@ -42,7 +43,10 @@ const BROWSERS: &[Browser] = &[
     Browser {
         id: "default",
         label: "Default browser",
+        #[cfg(unix)]
         executables: &["xdg-open"],
+        #[cfg(windows)]
+        executables: &["cmd"],
     },
     Browser {
         id: "firefox",
@@ -57,7 +61,7 @@ const BROWSERS: &[Browser] = &[
     Browser {
         id: "chrome",
         label: "Google Chrome",
-        executables: &["google-chrome-stable", "google-chrome"],
+        executables: &["google-chrome-stable", "google-chrome", "chrome"],
     },
     Browser {
         id: "brave",
@@ -66,21 +70,12 @@ const BROWSERS: &[Browser] = &[
     },
 ];
 
-fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            fs::metadata(dir.join(tool))
-                .is_ok_and(|info| info.is_file() && info.mode() & 0o111 != 0)
-        })
-    })
-}
-
 fn browser_executable(browser: Browser) -> Option<&'static str> {
     browser
         .executables
         .iter()
         .copied()
-        .find(|name| on_path(name))
+        .find(|name| crate::platform::on_path(name))
 }
 
 pub fn browsers() -> Vec<Browser> {
@@ -99,8 +94,17 @@ pub fn open_music(id: &str) -> Result<(), String> {
         .ok_or_else(|| "unknown browser; run `bitbar login browsers`".to_owned())?;
     let executable = browser_executable(browser)
         .ok_or_else(|| format!("{} is not available on PATH", browser.label))?;
-    let mut child = Command::new(executable)
-        .arg(MUSIC_URL)
+    let mut cmd = Command::new(executable);
+    #[cfg(windows)]
+    if executable == "cmd" {
+        cmd.args(["/C", "start", "", MUSIC_URL]);
+    } else {
+        cmd.arg(MUSIC_URL);
+    }
+    #[cfg(not(windows))]
+    cmd.arg(MUSIC_URL);
+    crate::platform::configure_no_window(&mut cmd);
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -170,7 +174,10 @@ pub fn import_browser(id: &str) -> Result<LoginStatus, String> {
 }
 
 pub fn clipboard_available() -> bool {
-    on_path("wl-paste")
+    #[cfg(unix)]
+    { crate::platform::on_path("wl-paste") }
+    #[cfg(windows)]
+    { true }
 }
 
 pub fn import_cookie(input: impl Read) -> Result<LoginStatus, String> {
@@ -243,7 +250,7 @@ fn sync_daemon() {
     let Ok(path) = crate::daemon::socket_path() else {
         return;
     };
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) else {
+    let Ok(mut stream) = crate::ipc::connect(&path) else {
         return;
     };
     if stream
@@ -271,10 +278,12 @@ pub fn validate_cookie(raw: &str) -> Result<String, String> {
     Ok(cookie.to_owned())
 }
 
+#[cfg(unix)]
 fn keyring_enabled() -> bool {
     !std::env::var("BITCHORD_KEYRING").is_ok_and(|value| value.eq_ignore_ascii_case("off"))
 }
 
+#[cfg(unix)]
 fn keyring_store(cookie: &str) -> bool {
     if !keyring_enabled() {
         return false;
@@ -306,6 +315,12 @@ fn keyring_store(cookie: &str) -> bool {
     child.wait().is_ok_and(|status| status.success())
 }
 
+#[cfg(not(unix))]
+fn keyring_store(_cookie: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn keyring_lookup() -> Option<String> {
     if !keyring_enabled() {
         return None;
@@ -322,6 +337,12 @@ fn keyring_lookup() -> Option<String> {
     validate_cookie(&value).ok()
 }
 
+#[cfg(not(unix))]
+fn keyring_lookup() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 fn keyring_clear() -> Result<(), String> {
     if !keyring_enabled() {
         return Ok(());
@@ -355,12 +376,13 @@ fn keyring_clear() -> Result<(), String> {
     }
 }
 
+#[cfg(not(unix))]
+fn keyring_clear() -> Result<(), String> {
+    Ok(())
+}
+
 fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("bitchord")
+    crate::platform::config_base_dir().join("bitchord")
 }
 
 fn fallback_path() -> Result<PathBuf, String> {
@@ -502,6 +524,7 @@ mod tests {
         let path = temp_path("roundtrip");
         let cookie = "SID=top-secret-cookie";
         write_fallback(&path, cookie).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

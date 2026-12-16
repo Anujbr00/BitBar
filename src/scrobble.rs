@@ -66,11 +66,7 @@ fn http_client() -> &'static Client {
 }
 
 pub fn config_path() -> PathBuf {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    config.join("bitchord").join("resonance.json")
+    crate::platform::config_base_dir().join("bitchord").join("resonance.json")
 }
 
 fn load_config_from(path: &Path) -> Option<ResonanceConfig> {
@@ -484,6 +480,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn sample_track() -> Track {
@@ -563,8 +560,11 @@ mod tests {
             token: "secret-api-key-999".into(),
         };
         save_config_to(&cfg_path, &cfg).unwrap();
-        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let st = status_from(&cfg_path);
         assert!(st.configured);

@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod imp {
 use crate::daemon::{self, DaemonState, Request, Status};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
@@ -388,4 +390,19 @@ mod tests {
         assert!(debug.contains("music.youtube.com/watch?v=song/with-private-stream"));
         assert!(!debug.contains("signed-secret"));
     }
+}
+}
+
+#[cfg(unix)]
+pub(crate) use imp::{start, track_path};
+
+#[cfg(windows)]
+pub fn start(_state: std::sync::Arc<std::sync::Mutex<crate::daemon::DaemonState>>) -> std::sync::mpsc::SyncSender<()> {
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    tx
+}
+
+#[cfg(windows)]
+pub(crate) fn track_path(video_id: &str) -> String {
+    format!("/org/bitbar/track/{video_id}")
 }

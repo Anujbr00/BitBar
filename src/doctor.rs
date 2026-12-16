@@ -1,27 +1,57 @@
-use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use wayland_client::{
-    globals::{registry_queue_init, GlobalListContents},
-    protocol::wl_registry,
-    Connection, Dispatch, QueueHandle,
-};
-
-struct RegistryProbe;
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RegistryProbe {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
+#[cfg(unix)]
 pub fn run() -> Result<(), String> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::{Path, PathBuf};
+    use wayland_client::{
+        globals::{registry_queue_init, GlobalListContents},
+        protocol::wl_registry,
+        Connection, Dispatch, QueueHandle,
+    };
+
+    struct RegistryProbe;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RegistryProbe {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn runtime_is_private(path: &Path) -> bool {
+        path.is_absolute()
+            && fs::metadata(path).is_ok_and(|info| {
+                info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0
+            })
+    }
+
+    fn native_wayland() -> Result<(), &'static str> {
+        let connection = Connection::connect_to_env().map_err(|_| "display unavailable")?;
+        let (globals, _queue) = registry_queue_init::<RegistryProbe>(&connection)
+            .map_err(|_| "could not read the compositor registry")?;
+        let ready = globals.contents().with_list(|globals| {
+            [
+                "wl_compositor",
+                "wl_shm",
+                "zwlr_layer_shell_v1",
+                "wp_viewporter",
+                "wp_fractional_scale_manager_v1",
+            ]
+            .into_iter()
+            .all(|name| globals.iter().any(|global| global.interface == name))
+        });
+        if ready {
+            Ok(())
+        } else {
+            Err("compositor is missing layer-shell, viewporter, or fractional-scale support")
+        }
+    }
+
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let private_runtime = runtime.as_deref().is_some_and(runtime_is_private);
     println!(
@@ -60,7 +90,7 @@ pub fn run() -> Result<(), String> {
     ] {
         println!(
             "{tool}: {} ({role})",
-            if on_path(tool) { "found" } else { "not found" }
+            if crate::platform::on_path(tool) { "found" } else { "not found" }
         );
     }
     let bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty())
@@ -79,40 +109,39 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn runtime_is_private(path: &Path) -> bool {
-    path.is_absolute()
-        && fs::metadata(path).is_ok_and(|info| {
-            info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0
-        })
-}
+#[cfg(windows)]
+pub fn run() -> Result<(), String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
 
-fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            fs::metadata(dir.join(tool))
-                .is_ok_and(|info| info.is_file() && info.mode() & 0o111 != 0)
-        })
-    })
-}
-
-fn native_wayland() -> Result<(), &'static str> {
-    let connection = Connection::connect_to_env().map_err(|_| "display unavailable")?;
-    let (globals, _queue) = registry_queue_init::<RegistryProbe>(&connection)
-        .map_err(|_| "could not read the compositor registry")?;
-    let ready = globals.contents().with_list(|globals| {
-        [
-            "wl_compositor",
-            "wl_shm",
-            "zwlr_layer_shell_v1",
-            "wp_viewporter",
-            "wp_fractional_scale_manager_v1",
-        ]
-        .into_iter()
-        .all(|name| globals.iter().any(|global| global.interface == name))
-    });
-    if ready {
-        Ok(())
-    } else {
-        Err("compositor is missing layer-shell, viewporter, or fractional-scale support")
+    let runtime = crate::platform::runtime_root_dir();
+    println!(
+        "Runtime directory: {}",
+        match &runtime {
+            Ok(path) => format!("ready ({})", path.display()),
+            Err(err) => err.clone(),
+        }
+    );
+    println!(
+        "BitBar daemon: {}",
+        crate::daemon_lifecycle::summary().unwrap_or_else(|e| e)
+    );
+    let host = cpal::default_host();
+    let audio = match host.default_output_device() {
+        Some(dev) => format!("ready ({})", dev.name().unwrap_or_else(|_| "WASAPI".into())),
+        None => "no default audio output device".into(),
+    };
+    println!("WASAPI audio output: {audio}");
+    println!("Native Windows surfaces: ready (Win32 layered UI)");
+    for (tool, role) in [
+        ("yt-dlp", "fallback stream resolution"),
+        ("mpv", "optional fallback audio"),
+        ("deno", "optional YouTube JS runtime"),
+        ("python", "optional browser login import"),
+    ] {
+        println!(
+            "{tool}: {} ({role})",
+            if crate::platform::on_path(tool) { "found" } else { "not found" }
+        );
     }
+    runtime.map(|_| ())
 }

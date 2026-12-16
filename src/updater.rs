@@ -2,11 +2,10 @@
 
 use crate::private_file;
 use reqwest::blocking::Client;
-use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc::Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -88,10 +87,8 @@ fn format_release(tag: &str) -> Option<ReleaseInfo> {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("bitchord-spotlight").join("update-check.json"))
+    crate::platform::cache_base_dir()
+        .map(|base| base.join("bitchord-spotlight").join("update-check.json"))
 }
 
 fn now_secs() -> u64 {
@@ -241,20 +238,31 @@ pub fn parse_sha256sums(body: &str, asset: &str) -> Option<String> {
 fn asset_name() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("bitbar-linux-x86_64"),
-        (os, arch) => Err(format!("No prebuilt release binary for {os}/{arch}; run install.sh")),
+        ("windows", "x86_64") => Ok("bitbar-windows-x86_64.exe"),
+        (os, arch) => Err(format!("No prebuilt release binary for {os}/{arch}; run install script")),
     }
 }
 
 /// Resolves the clean current executable path before replacing it (Linux appends ` (deleted)`
-/// to `/proc/self/exe` after an atomic rename over the running binary).
+/// to `/proc/self/exe`; Windows canonicalize adds `\\?\`).
 pub fn current_exe_clean() -> Result<PathBuf, String> {
     let path = std::env::current_exe().map_err(|_| "Could not locate the BitBar executable path".to_owned())?;
     let canonical = fs::canonicalize(&path).unwrap_or(path);
     let raw = canonical.to_string_lossy();
-    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
-        Ok(PathBuf::from(stripped))
-    } else {
-        Ok(canonical)
+    let trimmed = raw
+        .strip_suffix(" (deleted)")
+        .unwrap_or(&raw);
+    #[cfg(windows)]
+    let trimmed = trimmed.strip_prefix("\\\\?\\").unwrap_or(trimmed);
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Clean up leftover `.exe.old` backup created during Windows self-update replacement.
+pub fn cleanup_old_binary() {
+    #[cfg(windows)]
+    if let Ok(exe) = current_exe_clean() {
+        let old = exe.with_extension("exe.old");
+        let _ = fs::remove_file(old);
     }
 }
 
@@ -349,7 +357,7 @@ fn perform_self_update(exe_path: &Path, tx: &Sender<UpdateProgress>) -> Result<(
     let total = bin_resp.content_length();
     let _ = tx.send(UpdateProgress::Download { downloaded: 0, total });
 
-    let mut hasher = Context::new(&SHA256);
+    let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     let mut downloaded = 0u64;
     let mut last_notify = Instant::now();
@@ -376,13 +384,19 @@ fn perform_self_update(exe_path: &Path, tx: &Sender<UpdateProgress>) -> Result<(
     let _ = tx.send(UpdateProgress::Download { downloaded, total: total.or(Some(downloaded)) });
 
     let _ = tx.send(UpdateProgress::Stage("Verifying SHA-256 checksum…".into()));
-    let actual_hash = hex_lower(hasher.finish().as_ref());
+    let actual_hash = hex_lower(&hasher.finalize());
     if actual_hash != expected_hash {
         return Err("SHA-256 checksum mismatch; aborted update".into());
     }
 
-    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+    crate::platform::set_executable_permissions(&staged)
         .map_err(|e| format!("Could not mark updated binary executable: {e}"))?;
+    #[cfg(windows)]
+    if exe_path.exists() {
+        let backup = exe_path.with_extension("exe.old");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(exe_path, &backup);
+    }
     fs::rename(&staged, exe_path)
         .map_err(|e| format!("Could not replace {}: {e}", exe_path.display()))?;
     guard.1 = true;
@@ -434,16 +448,16 @@ mod tests {
     fn local_http_self_update_verifies_sha256_and_replaces_target() {
         let _guard = ENV_LOCK.lock().unwrap();
         let payload = b"#!/bin/sh\necho bitbar-new-build\n".to_vec();
-        let mut ctx = Context::new(&SHA256);
-        ctx.update(&payload);
-        let digest = hex_lower(ctx.finish().as_ref());
-        let sums = format!("{digest}  bitbar-linux-x86_64\n");
+        let expected_asset = asset_name().unwrap();
+        let digest = hex_lower(&Sha256::digest(&payload));
+        let sums = format!("{digest}  {expected_asset}\n");
         let latest_json = r#"{"tag_name":"v9.9.9"}"#.to_owned();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_payload = payload.clone();
         let srv_sums = sums.clone();
+        let srv_asset_path = format!("/{expected_asset}");
         let server = std::thread::spawn(move || {
             for _ in 0..4 {
                 let Ok((mut stream, _)) = listener.accept() else { break; };
@@ -455,7 +469,7 @@ mod tests {
                     ("200 OK", "application/json", latest_json.as_bytes())
                 } else if path == "/SHA256SUMS" {
                     ("200 OK", "text/plain", srv_sums.as_bytes())
-                } else if path == "/bitbar-linux-x86_64" {
+                } else if path == srv_asset_path {
                     ("200 OK", "application/octet-stream", &srv_payload)
                 } else {
                     ("404 Not Found", "text/plain", b"not found")
