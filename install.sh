@@ -1,9 +1,9 @@
 #!/bin/sh
 # BitBar installer for Linux/Wayland.
 #
-# Builds from a checkout or the GitHub source archive, installs one binary, and
-# prints paste-ready integration hints. It never runs sudo, edits compositor or
-# bar configuration, or starts a service.
+# Installs the prebuilt GitHub release binary for Linux x86_64 when available,
+# falling back to a source build. It never runs sudo, edits compositor or bar
+# configuration, or starts a service.
 set -eu
 
 repo=${BITBAR_REPO:-Anujbr00/BitBar}
@@ -12,6 +12,8 @@ bin_dir=${BITBAR_BIN_DIR:-}
 source_dir=
 local_binary=
 offline=false
+prebuilt=true
+ref_set=false
 legacy_alias=true
 show_hints=true
 uninstall=false
@@ -25,10 +27,10 @@ usage() {
 Usage: sh install.sh [options]
 
   --bin-dir DIR        install to DIR (default: ~/.local/bin)
-  --from-source DIR    build from a local checkout
+  --from-source DIR    build from a local checkout instead of downloading
   --local-binary PATH  install an already-built binary (offline)
-  --ref REF            source ref to build (default: main)
-  --offline            pass --offline to Cargo
+  --ref REF            source ref to build (disables the prebuilt download)
+  --offline            pass --offline to Cargo; build from source
   --no-legacy-alias    do not touch an existing bitchord-spotlight path
   --no-bar-patch       accepted for compatibility; BitBar never edits bar configs
   --uninstall          remove the installed binaries
@@ -38,8 +40,10 @@ Usage: sh install.sh [options]
 
 Environment:
   BITBAR_BIN_DIR, BITBAR_REF, BITBAR_REPO, BITBAR_TARBALL_URL
+  BITBAR_RELEASE_URL   base URL for prebuilt assets
+  BITBAR_PREBUILT=0    skip the prebuilt binary and build from source
   BITBAR_GITHUB_TOKEN or GITHUB_TOKEN for a private source download
-  BITBAR_OFFLINE=1 for a Cargo offline build
+  BITBAR_OFFLINE=1     build from source with Cargo offline
 EOF
 }
 
@@ -86,6 +90,7 @@ parse_args() {
             --ref)
                 [ "$#" -ge 2 ] || die "--ref needs a value"
                 ref=$2
+                ref_set=true
                 shift 2
                 ;;
             --offline)
@@ -141,9 +146,10 @@ show_status() {
     else
         say "  installed: no (expected $dest)"
     fi
+    say "  release: https://github.com/$repo/releases/latest"
     say "  source: https://github.com/$repo ($ref)"
     say ""
-    say "Build tools:"
+    say "Build tools (optional with a prebuilt release):"
     for tool in cargo pkg-config cc; do
         if have "$tool"; then say "  $tool: found"; else say "  $tool: missing"; fi
     done
@@ -205,6 +211,90 @@ uninstall_bitbar() {
         say "Nothing to remove in $bin_dir"
     fi
     say "Settings, playlists, cache, and the queue were left in place."
+}
+
+download_file() {
+    if have curl; then
+        curl -fsSL --retry 2 -o "$2" "$1"
+    elif have wget; then
+        wget -qO "$2" "$1"
+    else
+        return 127
+    fi
+}
+
+try_prebuilt() {
+    [ "$prebuilt" = true ] || return 1
+    [ "$offline" = false ] || return 1
+    [ "$ref_set" = false ] || return 1
+    [ "$(uname -s 2>/dev/null || true)" = Linux ] || return 1
+    arch=$(uname -m 2>/dev/null || true)
+    case "$arch" in
+        x86_64|amd64)
+            asset=bitbar-linux-x86_64
+            ;;
+        *)
+            warn "no prebuilt binary for architecture ${arch:-unknown}; falling back to source build"
+            return 1
+            ;;
+    esac
+    if ! have curl && ! have wget; then
+        warn "curl or wget is required to download the prebuilt binary; falling back to source build"
+        return 1
+    fi
+    mkdir -p -- "${TMPDIR:-/tmp}"
+    if [ -n "$tmp" ] && [ -d "$tmp" ]; then
+        rm -rf -- "$tmp"
+    fi
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/bitbar-install.XXXXXX") || die "could not create a temporary directory"
+    base=${BITBAR_RELEASE_URL:-https://github.com/$repo/releases/latest/download}
+    base=${base%/}
+    binary_url=$base/$asset
+    checksum_url=$base/SHA256SUMS
+    say "Downloading prebuilt BitBar ($asset)…"
+    if ! download_file "$binary_url" "$tmp/bitbar"; then
+        warn "could not download the prebuilt binary; falling back to source build"
+        rm -rf -- "$tmp"
+        tmp=
+        return 1
+    fi
+    chmod 0755 -- "$tmp/bitbar" || {
+        rm -rf -- "$tmp"
+        tmp=
+        return 1
+    }
+    if download_file "$checksum_url" "$tmp/SHA256SUMS" 2>/dev/null; then
+        expected=$(awk -v a="$asset" '$2 == a || $2 == ("*" a) { print $1; exit }' "$tmp/SHA256SUMS" 2>/dev/null || true)
+        if [ -n "$expected" ]; then
+            actual=
+            if have sha256sum; then
+                actual=$(sha256sum "$tmp/bitbar" | awk '{ print $1 }')
+            elif have shasum; then
+                actual=$(shasum -a 256 "$tmp/bitbar" | awk '{ print $1 }')
+            elif have openssl; then
+                actual=$(openssl dgst -sha256 "$tmp/bitbar" | awk '{ print $NF }')
+            fi
+            if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+                warn "prebuilt checksum mismatch; falling back to source build"
+                rm -rf -- "$tmp"
+                tmp=
+                return 1
+            fi
+            if [ -z "$actual" ]; then
+                warn "no SHA-256 tool found; skipping checksum verification"
+            fi
+        fi
+    else
+        warn "could not download SHA256SUMS; skipping checksum verification"
+    fi
+    if ! "$tmp/bitbar" --version >/dev/null 2>&1; then
+        warn "prebuilt binary cannot run on this system; falling back to source build"
+        rm -rf -- "$tmp"
+        tmp=
+        return 1
+    fi
+    local_binary=$tmp/bitbar
+    return 0
 }
 
 download_source() {
@@ -395,9 +485,19 @@ main() {
     if [ "${BITBAR_OFFLINE:-}" = "1" ]; then
         offline=true
     fi
-    resolve_source
-    if [ -z "$local_binary" ]; then
+    if [ "${BITBAR_PREBUILT:-1}" = "0" ]; then
+        prebuilt=false
+    fi
+    if [ -n "$source_dir" ]; then
+        resolve_source
         build_source
+    elif [ -z "$local_binary" ]; then
+        if try_prebuilt; then
+            say "Using prebuilt $(installed_version "$local_binary")"
+        else
+            resolve_source
+            build_source
+        fi
     fi
     install_binary
 }

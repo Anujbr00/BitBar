@@ -60,17 +60,20 @@ BitBar is built for the small, frequent moments: skip a track while you are read
 curl -fsSL https://raw.githubusercontent.com/Anujbr00/BitBar/main/install.sh | sh
 ```
 
-> **Repository access:** this repository is private at the moment. The raw one-liner needs a public repository or an authenticated download. The checkout install below works now.
+This downloads the prebuilt `bitbar-linux-x86_64` release binary (about 10 MB), verifies its SHA-256, and installs it in seconds. If no prebuilt binary matches your system, the installer falls back to building from source.
+
+> **Prebuilt requirements:** Linux x86_64 with glibc 2.39+ and the `libasound` and `libxkbcommon` runtime libraries. The installer checks that the binary runs; on older systems it falls back to a source build.
 
 ### From a checkout
 
 ```sh
 git clone https://github.com/Anujbr00/BitBar.git
 cd BitBar
-sh install.sh
+sh install.sh                  # fast prebuilt install
+sh install.sh --from-source .  # build this checkout locally
 ```
 
-The installer builds the release binary, installs `~/.local/bin/bitbar`, and keeps an existing `bitchord-spotlight` binding working. It does not use `sudo`, edit compositor or bar configuration, or start a service.
+The installer installs `~/.local/bin/bitbar` and keeps an existing `bitchord-spotlight` binding working. It does not use `sudo`, edit compositor or bar configuration, or start a service.
 
 ### Manual build
 
@@ -233,7 +236,7 @@ The daemon starts on demand when you play, queue, or change a track. `bitbar sta
 
 ## Platform support
 
-Linux/Wayland is supported today. Windows and macOS support is planned for later; there are no Windows or macOS builds yet.
+Linux/Wayland is supported today. Prebuilt alpha binaries are available for Linux x86_64 (modern glibc); other architectures and older systems build from source. Windows and macOS support is planned for later; there are no Windows or macOS builds yet.
 
 ## Requirements
 
@@ -247,8 +250,11 @@ Linux/Wayland is supported today. Windows and macOS support is planned for later
 ## Updating and removing
 
 ```sh
-# update from a checkout
+# install or update from the latest prebuilt release
 sh install.sh
+
+# build and install the current checkout instead
+sh install.sh --from-source .
 
 # or install an already-built binary
 sh install.sh --local-binary target/release/bitbar
@@ -278,10 +284,10 @@ Settings and local data remain under the existing `bitchord` paths for compatibi
 sh install.sh [options]
 
   --bin-dir DIR        install to DIR (default: ~/.local/bin)
-  --from-source DIR    build from a local checkout
+  --from-source DIR    build from a local checkout instead of downloading
   --local-binary PATH  install an already-built binary (offline)
-  --ref REF            source ref to build (default: main)
-  --offline            pass --offline to Cargo
+  --ref REF            source ref to build (disables the prebuilt download)
+  --offline            pass --offline to Cargo; build from source
   --no-legacy-alias    do not touch an existing bitchord-spotlight path
   --no-bar-patch       accepted for compatibility; BitBar never edits bar configs
   --uninstall          remove the installed binaries
@@ -290,7 +296,7 @@ sh install.sh [options]
   --help
 ```
 
-The script never runs `sudo`, never changes shell startup files, and never starts a service. It prints paste-ready integration hints; it does not apply them.
+Environment: `BITBAR_RELEASE_URL` overrides the prebuilt asset base URL, and `BITBAR_PREBUILT=0` forces a source build. The script never runs `sudo`, never changes shell startup files, and never starts a service. It prints paste-ready integration hints; it does not apply them.
 
 </details>
 
