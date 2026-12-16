@@ -73,7 +73,7 @@ sh install.sh                  # fast prebuilt install
 sh install.sh --from-source .  # build this checkout locally
 ```
 
-The installer installs `~/.local/bin/bitbar` and keeps an existing `bitchord-spotlight` binding working. It does not use `sudo`, edit compositor or bar configuration, or start a service.
+The installer installs `~/.local/bin/bitbar`, keeps an existing `bitchord-spotlight` binding working, and adds a global keybind on Hyprland, KDE Plasma, or Sway when the chosen chord (`Super+M` by default) is free — or prompts for another chord if it is taken. On other shells, it prints a setup command for your selected chord. It does not use `sudo`, edit bar configuration, or start a service.
 
 ### Manual build
 
@@ -102,17 +102,25 @@ bitbar doctor
 
 ## Bind one key
 
-For Hyprland (`hyprland.conf`), add this to your user config only if `Super+M` is free:
+On **Hyprland** (`hyprland.conf` or Lua/Ryoku `user.lua`), **KDE Plasma**, and **Sway**, `install.sh` checks whether `Super+M` (or `--keybind CHORD`) is free, adds the binding automatically if it is, and asks you to pick another keybind if it is taken.
+
+On other shells and compositors, the installer prints a setup command tailored to the keybind you choose at install time.
+
+Manual examples (if you passed `--no-keybind` or want to edit it yourself):
+
+For Hyprland (`hyprland.conf`):
 
 ```ini
 bind = SUPER, M, exec, $HOME/.local/bin/bitbar popup
 ```
 
-For a Lua-based Hyprland/Ryoku config, add this to `~/.config/hypr/user.lua`:
+For a Lua-based Hyprland/Ryoku config (`~/.config/hypr/user.lua`):
 
 ```lua
 hl.bind("SUPER + M", hl.dsp.exec_cmd("$HOME/.local/bin/bitbar popup"))
 ```
+
+For KDE Plasma (System Settings → Keyboard → Shortcuts, or Plasma 6 `kwriteconfig6`), bind `Meta+M` to `~/.local/bin/bitbar popup`.
 
 For Sway:
 
@@ -120,7 +128,7 @@ For Sway:
 bindsym $mod+m exec ~/.local/bin/bitbar popup
 ```
 
-Then reload your compositor (`hyprctl reload` on Hyprland). If `Super+M` is already taken, pick another key. BitBar does not edit your compositor configuration or add this bind for you.
+Then reload your compositor (`hyprctl reload` on Hyprland).
 
 Then try it:
 
@@ -294,6 +302,8 @@ sh install.sh [options]
   --local-binary PATH  install an already-built binary (offline)
   --ref REF            source ref to build (disables the prebuilt download)
   --offline            pass --offline to Cargo; build from source
+  --keybind CHORD      compositor chord to add (default: SUPER + M)
+  --no-keybind         do not add a compositor keybind
   --no-legacy-alias    do not touch an existing bitchord-spotlight path
   --no-bar-patch       accepted for compatibility; BitBar never edits bar configs
   --uninstall          remove the installed binaries
@@ -302,7 +312,7 @@ sh install.sh [options]
   --help
 ```
 
-Environment: `BITBAR_RELEASE_URL` overrides the prebuilt asset base URL, and `BITBAR_PREBUILT=0` forces a source build. The script never runs `sudo`, never changes shell startup files, and never starts a service. It prints paste-ready integration hints; it does not apply them.
+Environment: `BITBAR_RELEASE_URL` overrides the prebuilt asset base URL, `BITBAR_PREBUILT=0` forces a source build, and `BITBAR_KEYBIND` sets the default keybind chord. The script never runs `sudo`, never changes shell startup files, never edits bar configs, and never starts a service.
 
 </details>
 

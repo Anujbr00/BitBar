@@ -2,8 +2,10 @@
 # BitBar installer for Linux/Wayland.
 #
 # Installs the prebuilt GitHub release binary for Linux x86_64 when available,
-# falling back to a source build. It never runs sudo, edits compositor or bar
-# configuration, or starts a service.
+# falling back to a source build. On Hyprland, KDE Plasma, and Sway it adds a
+# global keybind when the chosen chord is free (or prompts for another one).
+# On other shells it prints instructions for the chosen chord. It never runs
+# sudo, edits bar configuration, or starts a service.
 set -eu
 
 repo=${BITBAR_REPO:-Anujbr00/BitBar}
@@ -19,6 +21,11 @@ show_hints=true
 uninstall=false
 status_only=false
 run_doctor=false
+keybind_enabled=true
+keybind_choice=${BITBAR_KEYBIND:-}
+keybind_set=false
+keybind_status=
+keybind_shell=
 tmp=
 staged=
 
@@ -31,6 +38,8 @@ Usage: sh install.sh [options]
   --local-binary PATH  install an already-built binary (offline)
   --ref REF            source ref to build (disables the prebuilt download)
   --offline            pass --offline to Cargo; build from source
+  --keybind CHORD      compositor chord to add (default: SUPER + M)
+  --no-keybind         do not add a compositor keybind
   --no-legacy-alias    do not touch an existing bitchord-spotlight path
   --no-bar-patch       accepted for compatibility; BitBar never edits bar configs
   --uninstall          remove the installed binaries
@@ -42,6 +51,7 @@ Environment:
   BITBAR_BIN_DIR, BITBAR_REF, BITBAR_REPO, BITBAR_TARBALL_URL
   BITBAR_RELEASE_URL   base URL for prebuilt assets
   BITBAR_PREBUILT=0    skip the prebuilt binary and build from source
+  BITBAR_KEYBIND       default compositor chord, e.g. "SUPER + M"
   BITBAR_GITHUB_TOKEN or GITHUB_TOKEN for a private source download
   BITBAR_OFFLINE=1     build from source with Cargo offline
 EOF
@@ -99,6 +109,17 @@ parse_args() {
                 ;;
             --no-legacy-alias)
                 legacy_alias=false
+                shift
+                ;;
+            --keybind)
+                [ "$#" -ge 2 ] || die "--keybind needs a chord"
+                keybind_choice=$2
+                keybind_set=true
+                keybind_enabled=true
+                shift 2
+                ;;
+            --no-keybind)
+                keybind_enabled=false
                 shift
                 ;;
             --no-bar-patch)
@@ -206,6 +227,13 @@ uninstall_bitbar() {
                 removed=true
                 ;;
         esac
+    fi
+    data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+    desktop_file=$data_home/applications/bitbar-popup.desktop
+    if [ -f "$desktop_file" ] && grep -F -q 'bitbar popup' "$desktop_file" 2>/dev/null; then
+        rm -f -- "$desktop_file"
+        say "Removed $desktop_file"
+        removed=true
     fi
     if [ "$removed" = false ]; then
         say "Nothing to remove in $bin_dir"
@@ -386,6 +414,637 @@ build_source() {
     [ -f "$local_binary" ] && [ -x "$local_binary" ] || die "cargo finished but $local_binary is missing"
 }
 
+prompt_tty() {
+    answer=
+    if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+        return 1
+    fi
+    printf '%s' "$1" > /dev/tty || return 1
+    IFS= read -r answer < /dev/tty || true
+    return 0
+}
+
+normalize_keybind() {
+    kb_compact=$(printf '%s' "$1" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+    case "$kb_compact" in
+        ''|+*|*+|*++*) return 1 ;;
+    esac
+    kb_key=
+    kb_has_super=false
+    kb_has_shift=false
+    kb_has_ctrl=false
+    kb_has_alt=false
+    kb_old_ifs=$IFS
+    IFS=+
+    for kb_token in $kb_compact; do
+        case "$kb_token" in
+            SUPER)
+                if [ "$kb_has_super" = true ]; then IFS=$kb_old_ifs; return 1; fi
+                kb_has_super=true
+                ;;
+            SHIFT)
+                if [ "$kb_has_shift" = true ]; then IFS=$kb_old_ifs; return 1; fi
+                kb_has_shift=true
+                ;;
+            CTRL|CONTROL)
+                if [ "$kb_has_ctrl" = true ]; then IFS=$kb_old_ifs; return 1; fi
+                kb_has_ctrl=true
+                ;;
+            ALT)
+                if [ "$kb_has_alt" = true ]; then IFS=$kb_old_ifs; return 1; fi
+                kb_has_alt=true
+                ;;
+            *)
+                if [ -n "$kb_key" ]; then IFS=$kb_old_ifs; return 1; fi
+                case "$kb_token" in
+                    [A-Z0-9]|F[1-9]|F1[0-2]) kb_key=$kb_token ;;
+                    *) IFS=$kb_old_ifs; return 1 ;;
+                esac
+                ;;
+        esac
+    done
+    IFS=$kb_old_ifs
+    [ -n "$kb_key" ] || return 1
+    kb_display_mods=
+    kb_classic_mods=
+    kb_sway_mods=
+    kb_kde_mods=
+    kb_gnome_mods=
+    kb_niri_mods=
+    kb_river_mods=
+    kb_mask=0
+    if [ "$kb_has_super" = true ]; then
+        kb_display_mods=SUPER
+        kb_classic_mods=SUPER
+        kb_sway_mods=Mod4
+        kb_kde_mods=Meta
+        kb_gnome_mods='<Super>'
+        kb_niri_mods=Mod
+        kb_river_mods=Super
+        kb_mask=$((kb_mask + 64))
+    fi
+    if [ "$kb_has_shift" = true ]; then
+        if [ -n "$kb_display_mods" ]; then
+            kb_display_mods="$kb_display_mods + SHIFT"
+            kb_classic_mods="$kb_classic_mods SHIFT"
+            kb_sway_mods="$kb_sway_mods+Shift"
+            kb_kde_mods="$kb_kde_mods+Shift"
+            kb_gnome_mods="${kb_gnome_mods}<Shift>"
+            kb_niri_mods="$kb_niri_mods+Shift"
+            kb_river_mods="$kb_river_mods+Shift"
+        else
+            kb_display_mods=SHIFT
+            kb_classic_mods=SHIFT
+            kb_sway_mods=Shift
+            kb_kde_mods=Shift
+            kb_gnome_mods='<Shift>'
+            kb_niri_mods=Shift
+            kb_river_mods=Shift
+        fi
+        kb_mask=$((kb_mask + 1))
+    fi
+    if [ "$kb_has_ctrl" = true ]; then
+        if [ -n "$kb_display_mods" ]; then
+            kb_display_mods="$kb_display_mods + CTRL"
+            kb_classic_mods="$kb_classic_mods CTRL"
+            kb_sway_mods="$kb_sway_mods+Ctrl"
+            kb_kde_mods="$kb_kde_mods+Ctrl"
+            kb_gnome_mods="${kb_gnome_mods}<Primary>"
+            kb_niri_mods="$kb_niri_mods+Ctrl"
+            kb_river_mods="$kb_river_mods+Control"
+        else
+            kb_display_mods=CTRL
+            kb_classic_mods=CTRL
+            kb_sway_mods=Ctrl
+            kb_kde_mods=Ctrl
+            kb_gnome_mods='<Primary>'
+            kb_niri_mods=Ctrl
+            kb_river_mods=Control
+        fi
+        kb_mask=$((kb_mask + 4))
+    fi
+    if [ "$kb_has_alt" = true ]; then
+        if [ -n "$kb_display_mods" ]; then
+            kb_display_mods="$kb_display_mods + ALT"
+            kb_classic_mods="$kb_classic_mods ALT"
+            kb_sway_mods="$kb_sway_mods+Alt"
+            kb_kde_mods="$kb_kde_mods+Alt"
+            kb_gnome_mods="${kb_gnome_mods}<Alt>"
+            kb_niri_mods="$kb_niri_mods+Alt"
+            kb_river_mods="$kb_river_mods+Alt"
+        else
+            kb_display_mods=ALT
+            kb_classic_mods=ALT
+            kb_sway_mods=Alt
+            kb_kde_mods=Alt
+            kb_gnome_mods='<Alt>'
+            kb_niri_mods=Alt
+            kb_river_mods=Alt
+        fi
+        kb_mask=$((kb_mask + 8))
+    fi
+    [ -n "$kb_display_mods" ] || return 1
+    kb_display="$kb_display_mods + $kb_key"
+    kb_lower_key=$(printf '%s' "$kb_key" | tr '[:upper:]' '[:lower:]')
+    kb_sway_chord="$kb_sway_mods+$kb_lower_key"
+    kb_kde_chord="$kb_kde_mods+$kb_key"
+    case "$kb_key" in
+        F[1-9]|F1[0-2]) kb_gnome_key=$kb_key ;;
+        *) kb_gnome_key=$kb_lower_key ;;
+    esac
+    kb_gnome_chord="${kb_gnome_mods}${kb_gnome_key}"
+    kb_niri_chord="$kb_niri_mods+$kb_key"
+    kb_river_chord="$kb_river_mods $kb_key"
+    return 0
+}
+
+hypr_chord_in_use() {
+    hyprctl binds 2>/dev/null | awk -v mask="$1" -v key="$2" '
+        /^[[:space:]]*modmask:[[:space:]]*/ { m = $2 + 0 }
+        /^[[:space:]]*key:[[:space:]]*/ {
+            k = tolower($2)
+            if (m == (mask + 0) && k == tolower(key)) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+sway_chord_in_use() {
+    sway_chord_alt=$(printf '%s' "$1" | sed 's/Mod4/$mod/')
+    awk -v c1="$1" -v c2="$sway_chord_alt" '
+        tolower($1) == "bindsym" {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^--/) continue
+                t = tolower($i)
+                if (t == tolower(c1) || t == tolower(c2)) found = 1
+                break
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$2"
+}
+
+choose_hypr_keybind() {
+    kb_input=${keybind_choice:-SUPER + M}
+    while :; do
+        if normalize_keybind "$kb_input"; then
+            if ! hypr_chord_in_use "$kb_mask" "$kb_key"; then
+                return 0
+            fi
+            warn "$kb_display is already bound in Hyprland."
+        else
+            warn "invalid keybind '$kb_input'; use modifiers and one key, like SUPER + B"
+        fi
+        if [ "$keybind_set" = true ]; then
+            warn "choose another chord with --keybind CHORD or add the keybind manually"
+            return 1
+        fi
+        if ! prompt_tty "Choose another keybind (e.g. SUPER + B), or press Enter to skip: "; then
+            warn "no terminal available to choose another keybind; skipping"
+            return 1
+        fi
+        if [ -z "$answer" ]; then
+            say "Skipped keybind setup."
+            return 1
+        fi
+        kb_input=$answer
+    done
+}
+
+choose_sway_keybind() {
+    sway_config=$1
+    kb_input=${keybind_choice:-SUPER + M}
+    while :; do
+        if normalize_keybind "$kb_input"; then
+            if ! sway_chord_in_use "$kb_sway_chord" "$sway_config"; then
+                return 0
+            fi
+            warn "$kb_display appears to already be bound in Sway."
+        else
+            warn "invalid keybind '$kb_input'; use modifiers and one key, like SUPER + B"
+        fi
+        if [ "$keybind_set" = true ]; then
+            warn "choose another chord with --keybind CHORD or add the keybind manually"
+            return 1
+        fi
+        if ! prompt_tty "Choose another keybind (e.g. SUPER + B), or press Enter to skip: "; then
+            warn "no terminal available to choose another keybind; skipping"
+            return 1
+        fi
+        if [ -z "$answer" ]; then
+            say "Skipped keybind setup."
+            return 1
+        fi
+        kb_input=$answer
+    done
+}
+
+reload_hyprland() {
+    if hyprctl reload >/dev/null 2>&1; then
+        say "Reloaded Hyprland."
+    else
+        warn "keybind added, but Hyprland did not reload; run 'hyprctl reload' or log in again"
+    fi
+}
+
+kde_chord_in_use() {
+    [ -f "$2" ] || return 1
+    awk -v chord="$1" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        /^\[/ {
+            in_bitbar = ($0 ~ /bitbar-popup\.desktop/)
+            next
+        }
+        in_bitbar { next }
+        {
+            eq = index($0, "=")
+            if (eq == 0) next
+            k = substr($0, 1, eq - 1)
+            if (k == "_k_friendly_name") next
+            v = substr($0, eq + 1)
+            comma = index(v, ",")
+            active = (comma > 0) ? substr(v, 1, comma - 1) : v
+            gsub(/\\t/, "\t", active)
+            n = split(active, parts, "\t")
+            for (i = 1; i <= n; i++) {
+                p = parts[i]
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", p)
+                if (p != "" && tolower(p) != "none" && tolower(p) == tolower(chord)) {
+                    found = 1
+                }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$2"
+}
+
+choose_kde_keybind() {
+    kglobal_rc=$1
+    kb_input=${keybind_choice:-SUPER + M}
+    while :; do
+        if normalize_keybind "$kb_input"; then
+            if ! kde_chord_in_use "$kb_kde_chord" "$kglobal_rc"; then
+                return 0
+            fi
+            warn "$kb_display ($kb_kde_chord) is already bound in KDE."
+        else
+            warn "invalid keybind '$kb_input'; use modifiers and one key, like SUPER + B"
+        fi
+        if [ "$keybind_set" = true ]; then
+            warn "choose another chord with --keybind CHORD or add the keybind manually"
+            return 1
+        fi
+        if ! prompt_tty "Choose another keybind (e.g. SUPER + B), or press Enter to skip: "; then
+            warn "no terminal available to choose another keybind; skipping"
+            return 1
+        fi
+        if [ -z "$answer" ]; then
+            say "Skipped keybind setup."
+            return 1
+        fi
+        kb_input=$answer
+    done
+}
+
+reload_kde_shortcuts() {
+    if have kbuildsycoca6; then
+        kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    elif have kbuildsycoca5; then
+        kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+    fi
+    if have systemctl && systemctl --user is-active --quiet plasma-kglobalaccel.service 2>/dev/null; then
+        if systemctl --user restart plasma-kglobalaccel.service >/dev/null 2>&1; then
+            say "Reloaded KDE global shortcuts."
+            return 0
+        fi
+    fi
+    warn "shortcut added; log out and back in if KDE does not activate it immediately"
+}
+
+configure_kde_keybind() {
+    config_home=$1
+    data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+    app_dir=$data_home/applications
+    desktop_file=$app_dir/bitbar-popup.desktop
+    kglobal_rc=$config_home/kglobalshortcutsrc
+    keybind_shell=kde
+    if [ -f "$desktop_file" ] && grep -F -q 'bitbar popup' "$desktop_file" 2>/dev/null \
+        && [ -f "$kglobal_rc" ] && grep -F -q 'bitbar-popup.desktop' "$kglobal_rc" 2>/dev/null; then
+        say "BitBar keybind already configured in $kglobal_rc"
+        keybind_status=existing
+        return 0
+    fi
+    if ! have kwriteconfig6 && ! have kwriteconfig5; then
+        warn "kwriteconfig6/kwriteconfig5 not found; skipping automatic KDE keybind setup"
+        keybind_status=skipped
+        return 0
+    fi
+    if ! choose_kde_keybind "$kglobal_rc"; then
+        keybind_status=skipped
+        return 0
+    fi
+    if ! mkdir -p -- "$app_dir" "$config_home"; then
+        warn "could not create KDE config directories; skipping keybind setup"
+        keybind_status=skipped
+        return 0
+    fi
+    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Popup\nExec=%s popup\nNoDisplay=true\n' \
+        "$dest" > "$desktop_file"; then
+        warn "could not write $desktop_file; skipping keybind setup"
+        keybind_status=skipped
+        return 0
+    fi
+    if [ "${KDE_SESSION_VERSION:-}" = "5" ] && have kwriteconfig5; then
+        if ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
+            --key "_k_friendly_name" "BitBar Popup" 2>/dev/null \
+            || ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
+            --key "_launch" "${kb_kde_chord},none,Launch BitBar Popup" 2>/dev/null; then
+            warn "could not write $kglobal_rc with kwriteconfig5; skipping keybind setup"
+            keybind_status=skipped
+            return 0
+        fi
+    elif have kwriteconfig6; then
+        if ! kwriteconfig6 --file "$kglobal_rc" --group "services" --group "bitbar-popup.desktop" \
+            --key "_k_friendly_name" "BitBar Popup" 2>/dev/null \
+            || ! kwriteconfig6 --file "$kglobal_rc" --group "services" --group "bitbar-popup.desktop" \
+            --key "_launch" "${kb_kde_chord},none,Launch BitBar Popup" 2>/dev/null; then
+            warn "could not write $kglobal_rc with kwriteconfig6; skipping keybind setup"
+            keybind_status=skipped
+            return 0
+        fi
+    else
+        if ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
+            --key "_k_friendly_name" "BitBar Popup" 2>/dev/null \
+            || ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
+            --key "_launch" "${kb_kde_chord},none,Launch BitBar Popup" 2>/dev/null; then
+            warn "could not write $kglobal_rc with kwriteconfig5; skipping keybind setup"
+            keybind_status=skipped
+            return 0
+        fi
+    fi
+    say "Added BitBar keybind ($kb_display / $kb_kde_chord) in KDE ($kglobal_rc)"
+    keybind_status=added
+    reload_kde_shortcuts
+}
+
+detect_other_shell() {
+    desktop_upper=$(printf '%s %s' "${XDG_CURRENT_DESKTOP:-}" "${XDG_SESSION_DESKTOP:-}" | tr '[:lower:]' '[:upper:]')
+    case "$desktop_upper" in
+        *GNOME*) echo gnome; return 0 ;;
+        *XFCE*) echo xfce; return 0 ;;
+        *COSMIC*) echo cosmic; return 0 ;;
+    esac
+    if [ -n "${NIRI_SOCKET:-}" ] || [ -f "$config_home/niri/config.kdl" ]; then
+        echo niri
+        return 0
+    fi
+    if [ -f "$config_home/river/init" ]; then
+        echo river
+        return 0
+    fi
+    if [ -n "${I3SOCK:-}" ] || [ -f "$config_home/i3/config" ]; then
+        echo i3
+        return 0
+    fi
+    echo unknown
+}
+
+choose_fallback_keybind() {
+    kb_input=${keybind_choice:-SUPER + M}
+    if [ "$keybind_set" = true ]; then
+        if ! normalize_keybind "$kb_input"; then
+            warn "invalid keybind '$kb_input'; using SUPER + M in instructions"
+            normalize_keybind "SUPER + M"
+        fi
+        return 0
+    fi
+    while :; do
+        if prompt_tty "Automatic keybind setup is not supported for this shell. Keybind for instructions [SUPER + M]: "; then
+            if [ -n "$answer" ]; then
+                if normalize_keybind "$answer"; then
+                    return 0
+                fi
+                warn "invalid keybind '$answer'; use modifiers and one key, like SUPER + B"
+                continue
+            fi
+        fi
+        normalize_keybind "SUPER + M"
+        return 0
+    done
+}
+
+configure_hyprland_keybind() {
+    hypr_dir=$1
+    hypr_mode=$2
+    if [ "$hypr_mode" = lua ]; then
+        keybind_shell=hypr-lua
+        hypr_target=$hypr_dir/user.lua
+        if ! grep -F -q 'optional("user")' "$hypr_dir/hyprland.lua" 2>/dev/null \
+            && ! grep -F -q 'require("user")' "$hypr_dir/hyprland.lua" 2>/dev/null \
+            && ! grep -F -q "optional('user')" "$hypr_dir/hyprland.lua" 2>/dev/null \
+            && ! grep -F -q "require('user')" "$hypr_dir/hyprland.lua" 2>/dev/null; then
+            warn "hyprland.lua does not load user.lua; skipping automatic keybind setup"
+            normalize_keybind "${keybind_choice:-SUPER + M}" || normalize_keybind "SUPER + M"
+            keybind_status=skipped
+            return 0
+        fi
+    else
+        keybind_shell=hypr-conf
+        hypr_target=$hypr_dir/hyprland.conf
+    fi
+    if grep -R -F -q 'bitbar popup' "$hypr_dir" 2>/dev/null; then
+        say "BitBar keybind already configured under $hypr_dir"
+        keybind_status=existing
+        return 0
+    fi
+    if ! have hyprctl || ! hyprctl binds >/dev/null 2>&1; then
+        warn "could not query live Hyprland keybinds; skipping automatic keybind setup"
+        normalize_keybind "${keybind_choice:-SUPER + M}" || normalize_keybind "SUPER + M"
+        keybind_status=skipped
+        return 0
+    fi
+    if ! choose_hypr_keybind; then
+        normalize_keybind "${keybind_choice:-SUPER + M}" || normalize_keybind "SUPER + M"
+        keybind_status=skipped
+        return 0
+    fi
+    if [ -e "$hypr_target" ] && [ ! -f "$hypr_target" ]; then
+        warn "$hypr_target is not a regular file; skipping keybind setup"
+        keybind_status=skipped
+        return 0
+    fi
+    if [ "$hypr_mode" = lua ]; then
+        if ! printf '\n-- BitBar keybind (added by install.sh)\nhl.bind("%s", hl.dsp.exec_cmd("%s popup"))\n' \
+            "$kb_display" "$dest" >> "$hypr_target"; then
+            warn "could not write $hypr_target; skipping keybind setup"
+            keybind_status=skipped
+            return 0
+        fi
+    else
+        if ! printf '\n# BitBar keybind (added by install.sh)\nbind = %s, %s, exec, %s popup\n' \
+            "$kb_classic_mods" "$kb_key" "$dest" >> "$hypr_target"; then
+            warn "could not write $hypr_target; skipping keybind setup"
+            keybind_status=skipped
+            return 0
+        fi
+    fi
+    say "Added BitBar keybind ($kb_display) to $hypr_target"
+    keybind_status=added
+    reload_hyprland
+}
+
+configure_sway_keybind() {
+    sway_config=$1
+    keybind_shell=sway
+    if grep -F -q 'bitbar popup' "$sway_config" 2>/dev/null; then
+        say "BitBar keybind already configured in $sway_config"
+        keybind_status=existing
+        return 0
+    fi
+    if ! have swaymsg || ! swaymsg -t get_version >/dev/null 2>&1; then
+        warn "could not query live Sway session; skipping automatic keybind setup"
+        normalize_keybind "${keybind_choice:-SUPER + M}" || normalize_keybind "SUPER + M"
+        keybind_status=skipped
+        return 0
+    fi
+    if ! choose_sway_keybind "$sway_config"; then
+        normalize_keybind "${keybind_choice:-SUPER + M}" || normalize_keybind "SUPER + M"
+        keybind_status=skipped
+        return 0
+    fi
+    if [ ! -f "$sway_config" ]; then
+        warn "$sway_config is not a regular file; skipping keybind setup"
+        keybind_status=skipped
+        return 0
+    fi
+    if ! printf '\n# BitBar keybind (added by install.sh)\nbindsym %s exec %s popup\n' \
+        "$kb_sway_chord" "$dest" >> "$sway_config"; then
+        warn "could not write $sway_config; skipping keybind setup"
+        keybind_status=skipped
+        return 0
+    fi
+    say "Added BitBar keybind ($kb_display) to $sway_config"
+    keybind_status=added
+    if swaymsg reload >/dev/null 2>&1; then
+        say "Reloaded Sway."
+    else
+        warn "keybind added, but Sway did not reload; run 'swaymsg reload' or log in again"
+    fi
+}
+
+print_keybind_instructions() {
+    say ""
+    case "$keybind_shell" in
+        hypr-conf)
+            say "No keybind was added. Add this to ~/.config/hypr/hyprland.conf:"
+            say "  bind = $kb_classic_mods, $kb_key, exec, $dest popup"
+            ;;
+        hypr-lua)
+            say "No keybind was added. Add this to ~/.config/hypr/user.lua:"
+            say "  hl.bind(\"$kb_display\", hl.dsp.exec_cmd(\"$dest popup\"))"
+            ;;
+        sway)
+            say "No keybind was added. Add this to ~/.config/sway/config:"
+            say "  bindsym $kb_sway_chord exec $dest popup"
+            ;;
+        kde)
+            say "No keybind was added. In KDE System Settings -> Keyboard -> Shortcuts, bind $kb_display ($kb_kde_chord) to:"
+            say "  $dest popup"
+            ;;
+        gnome)
+            say "Run this command to bind $kb_display in GNOME:"
+            say "  d=\"/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/bitbar/\"; b=\"org.gnome.settings-daemon.plugins.media-keys\"; k=\"\$b.custom-keybinding:\$d\"; gsettings set \"\$k\" name \"BitBar\" && gsettings set \"\$k\" command \"$dest popup\" && gsettings set \"\$k\" binding \"$kb_gnome_chord\" && cur=\$(gsettings get \"\$b\" custom-keybindings); case \"\$cur\" in *\"\$d\"*) ;; \"@as []\"|\"[]\") gsettings set \"\$b\" custom-keybindings \"['\$d']\" ;; *) gsettings set \"\$b\" custom-keybindings \"\${cur%]}, '\$d']\" ;; esac"
+            ;;
+        xfce)
+            say "Run this command to bind $kb_display in XFCE:"
+            say "  xfconf-query -c xfce4-keyboard-shortcuts -p \"/commands/custom/$kb_gnome_chord\" -n -t string -s \"$dest popup\""
+            ;;
+        river)
+            say "Run this command to bind $kb_display in River (and add it to ~/.config/river/init):"
+            say "  riverctl map normal $kb_river_mods $kb_key spawn \"$dest popup\""
+            ;;
+        niri)
+            say "Add this to ~/.config/niri/config.kdl inside binds { ... } for $kb_display:"
+            say "  $kb_niri_chord { spawn \"$dest\" \"popup\"; }"
+            ;;
+        i3)
+            say "Add this to ~/.config/i3/config for $kb_display and run 'i3-msg reload':"
+            say "  bindsym $kb_sway_chord exec --no-startup-id $dest popup"
+            ;;
+        *)
+            say "Bind $kb_display in your desktop or compositor shortcut settings to run:"
+            say "  $dest popup"
+            ;;
+    esac
+}
+
+configure_keybind() {
+    if [ "$keybind_enabled" = false ]; then
+        say "Skipped keybind setup (--no-keybind)."
+        keybind_status=disabled
+        return 0
+    fi
+    config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
+    desktop_upper=$(printf '%s %s' "${XDG_CURRENT_DESKTOP:-}" "${XDG_SESSION_DESKTOP:-}" | tr '[:lower:]' '[:upper:]')
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+        if [ -f "$config_home/hypr/hyprland.lua" ]; then
+            configure_hyprland_keybind "$config_home/hypr" lua
+            return 0
+        fi
+        if [ -f "$config_home/hypr/hyprland.conf" ]; then
+            configure_hyprland_keybind "$config_home/hypr" conf
+            return 0
+        fi
+    fi
+    if [ -n "${SWAYSOCK:-}" ] && [ -f "$config_home/sway/config" ]; then
+        configure_sway_keybind "$config_home/sway/config"
+        return 0
+    fi
+    case "${KDE_FULL_SESSION:-}:$desktop_upper" in
+        true:*|*:*KDE*|*:*PLASMA*)
+            configure_kde_keybind "$config_home"
+            return 0
+            ;;
+    esac
+    case "$desktop_upper" in
+        *GNOME*|*XFCE*|*COSMIC*)
+            keybind_shell=$(detect_other_shell)
+            choose_fallback_keybind
+            say "Automatic keybind setup is not supported for this shell; printing keybind command for $kb_display."
+            keybind_status=unsupported
+            return 0
+            ;;
+    esac
+    if [ -n "${NIRI_SOCKET:-}" ] || [ -n "${I3SOCK:-}" ]; then
+        keybind_shell=$(detect_other_shell)
+        choose_fallback_keybind
+        say "Automatic keybind setup is not supported for this shell; printing keybind command for $kb_display."
+        keybind_status=unsupported
+        return 0
+    fi
+    if [ -f "$config_home/hypr/hyprland.lua" ]; then
+        configure_hyprland_keybind "$config_home/hypr" lua
+        return 0
+    fi
+    if [ -f "$config_home/hypr/hyprland.conf" ]; then
+        configure_hyprland_keybind "$config_home/hypr" conf
+        return 0
+    fi
+    if [ -f "$config_home/sway/config" ]; then
+        configure_sway_keybind "$config_home/sway/config"
+        return 0
+    fi
+    if [ -f "$config_home/kglobalshortcutsrc" ]; then
+        configure_kde_keybind "$config_home"
+        return 0
+    fi
+    keybind_shell=$(detect_other_shell)
+    choose_fallback_keybind
+    say "Automatic keybind setup is not supported for this shell; printing keybind command for $kb_display."
+    keybind_status=unsupported
+    return 0
+}
+
 install_binary() {
     need_home
     [ -f "$local_binary" ] || die "binary not found: $local_binary"
@@ -452,25 +1111,33 @@ install_binary() {
         "$dest" doctor 2>&1 || true
     fi
 
+    configure_keybind
+
     if [ "$show_hints" = true ]; then
         say ""
         say "Try it:"
         say "  bitbar popup"
         say "  bitbar bar"
         say "  bitbar mini"
+        if [ "$keybind_status" = added ] || [ "$keybind_status" = existing ]; then
+            :
+        elif [ "$keybind_status" = disabled ]; then
+            say ""
+            say "Keybind setup was skipped (--no-keybind)."
+        else
+            print_keybind_instructions
+        fi
         say ""
-        say "BitBar did not add a keybind. Add one yourself:"
-        say "  Hyprland (hyprland.conf):"
-        say "    bind = SUPER, M, exec, \$HOME/.local/bin/bitbar popup"
-        say "  Hyprland/Ryoku Lua (~/.config/hypr/user.lua):"
-        say "    hl.bind(\"SUPER + M\", hl.dsp.exec_cmd(\"\$HOME/.local/bin/bitbar popup\"))"
-        say ""
-        say "The installer did not edit your compositor or bar configuration."
+        say "The installer did not edit your bar configuration."
     fi
 }
 
 main() {
     parse_args "$@"
+    if [ -n "${BITBAR_KEYBIND:-}" ]; then
+        keybind_choice=$BITBAR_KEYBIND
+        keybind_set=true
+    fi
     if [ "$status_only" = true ] && [ "$uninstall" = true ]; then
         die "--status and --uninstall cannot be combined"
     fi
