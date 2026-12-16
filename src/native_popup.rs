@@ -224,11 +224,48 @@ fn mini_window_height(panel: MiniPanel, status: Option<&daemon::Status>, playlis
     }
 }
 
-pub fn run() -> Result<Option<String>, String> { run_mode(PopupMode::Search) }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MiniLaunchOptions {
+    pub anchor_x: Option<i32>,
+    pub anchor_y: Option<i32>,
+    pub screen_width: Option<i32>,
+}
 
-pub fn run_mini() -> Result<(), String> {
+const MINI_SCALE_NUM: u32 = 5;
+const MINI_SCALE_DEN: u32 = 4;
+
+fn mini_logical_dim(base: u32) -> u32 {
+    (base * MINI_SCALE_NUM + MINI_SCALE_DEN / 2) / MINI_SCALE_DEN
+}
+
+fn mini_base_coord(logical: f64) -> f64 {
+    logical * f64::from(MINI_SCALE_DEN) / f64::from(MINI_SCALE_NUM)
+}
+
+fn mini_margins(edge: BarEdge, window_width: i32, options: MiniLaunchOptions) -> (Anchor, (i32, i32, i32, i32)) {
+    if let Some(anchor_x) = options.anchor_x {
+        let screen_w = options.screen_width.unwrap_or(1536).max(window_width + 16);
+        let left = (anchor_x - window_width / 2).clamp(8, (screen_w - window_width - 8).max(8));
+        let gap = options.anchor_y.unwrap_or(MINI_BAR_GAP).max(0);
+        match edge {
+            BarEdge::Top => (Anchor::TOP | Anchor::LEFT, (gap, 0, 0, left)),
+            BarEdge::Bottom => (Anchor::BOTTOM | Anchor::LEFT, (0, 0, gap, left)),
+        }
+    } else {
+        match edge {
+            BarEdge::Top => (Anchor::TOP, (MINI_BAR_GAP, 0, 0, 0)),
+            BarEdge::Bottom => (Anchor::BOTTOM, (0, 0, MINI_BAR_GAP, 0)),
+        }
+    }
+}
+
+pub fn run() -> Result<Option<String>, String> {
+    run_mode(PopupMode::Search, MiniLaunchOptions::default())
+}
+
+pub fn run_mini_at(options: MiniLaunchOptions) -> Result<(), String> {
     if toggle_existing_mini()? { return Ok(()); }
-    run_mode(PopupMode::Mini).map(|_| ())
+    run_mode(PopupMode::Mini, options).map(|_| ())
 }
 
 fn spawn_mini() -> Result<(), String> {
@@ -314,8 +351,8 @@ fn format_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
-    let (outcome, restart_exe) = run_mode_inner(mode)?;
+fn run_mode(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<Option<String>, String> {
+    let (outcome, restart_exe) = run_mode_inner(mode, mini_options)?;
     if let Some(exe_path) = restart_exe {
         let error = Command::new(&exe_path).arg("popup").exec();
         return Err(format!("Updated BitBar, but could not restart popup: {error}"));
@@ -323,7 +360,7 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
     Ok(outcome)
 }
 
-fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), String> {
+fn run_mode_inner(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<(Option<String>, Option<PathBuf>), String> {
     let initial_status = fetch_status();
     let available_update = if mode == PopupMode::Search { updater::cached_update() } else { None };
     let update_check_rx = if mode == PopupMode::Search {
@@ -348,18 +385,18 @@ fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), 
         .ok_or_else(|| "could not find Inter or JetBrains Mono through fontconfig".to_owned())?;
     let mono_font = load_font("JetBrains Mono").unwrap_or_else(|| font.clone());
 
-    let width = mode.width();
-    let height = if mode == PopupMode::Mini {
-        mini_window_height(MiniPanel::Queue, initial_status.as_ref(), 1)
+    let (width, height) = if mode == PopupMode::Mini {
+        (mini_logical_dim(MINI_WIDTH), mini_logical_dim(mini_window_height(MiniPanel::Queue, initial_status.as_ref(), 1)))
     } else {
         let home_count = home_tracks(initial_status.as_ref()).len().min(MAX_ROWS) as u32;
-        if home_count == 0 {
+        let h = if home_count == 0 {
             mode.height()
         } else if home_count > 1 {
             (SONGS_START + (home_count - 1) * SONG_ROW_HEIGHT + FOOTER_HEIGHT + 2).min(MAX_HEIGHT)
         } else {
             (TOP_RESULT_Y + TOP_CARD_HEIGHT + 8 + FOOTER_HEIGHT + 2).min(MAX_HEIGHT)
-        }
+        };
+        (mode.width(), h)
     };
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
@@ -369,22 +406,18 @@ fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), 
     let namespace = if mode == PopupMode::Mini { "bitbar-mini" } else { "bitbar-popup" };
     let bar_edge = if mode == PopupMode::Mini { Some(mini_bar_edge()) } else { None };
     let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(namespace), None);
-    let anchor = match bar_edge {
-        Some(BarEdge::Bottom) => Anchor::BOTTOM,
-        Some(BarEdge::Top) => Anchor::TOP,
-        None => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+    let (anchor, margins) = match bar_edge {
+        Some(edge) => mini_margins(edge, width as i32, mini_options),
+        None => (Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (96, 0, 0, 0)),
     };
     layer.set_anchor(anchor);
-    match bar_edge {
-        Some(BarEdge::Top) => layer.set_margin(MINI_BAR_GAP, 0, 0, 0),
-        Some(BarEdge::Bottom) => layer.set_margin(0, 0, MINI_BAR_GAP, 0),
-        None => layer.set_margin(96, 0, 0, 0),
-    }
+    layer.set_margin(margins.0, margins.1, margins.2, margins.3);
     layer.set_keyboard_interactivity(if mode == PopupMode::Mini { KeyboardInteractivity::OnDemand } else { KeyboardInteractivity::Exclusive });
     layer.set_size(width, height);
     layer.commit();
 
-    let pool = SlotPool::new((width * height * 4 * 2).max(width * 256 * 4) as usize, &shm)
+    let pool_width = if mode == PopupMode::Mini { mini_logical_dim(MINI_WIDTH) } else { width };
+    let pool = SlotPool::new((pool_width * height * 4 * 2).max(pool_width * 256 * 4) as usize, &shm)
         .map_err(|_| "could not allocate the popup drawing buffer".to_owned())?;
     let initial_message = if mode == PopupMode::Mini || initial_status.as_ref().is_some_and(|s| s.track.is_some()) {
         String::new()
@@ -679,12 +712,26 @@ impl Spotlight {
 
     fn redraw(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured { return; }
-        self.height = self.desired_height();
-        self.layer.set_size(self.width, self.height);
-        self.viewport.set_destination(self.width as i32, self.height as i32);
-        let scale = self.scale_120.max(120);
-        let buffer_width = scaled_dimension(self.width, scale);
-        let buffer_height = scaled_dimension(self.height, scale);
+        let (base_w, base_h) = if self.mode == PopupMode::Mini {
+            (MINI_WIDTH, self.desired_height())
+        } else {
+            (self.width, self.desired_height())
+        };
+        let (logical_w, logical_h) = if self.mode == PopupMode::Mini {
+            (mini_logical_dim(base_w), mini_logical_dim(base_h))
+        } else {
+            (base_w, base_h)
+        };
+        self.height = logical_h;
+        self.layer.set_size(logical_w, logical_h);
+        self.viewport.set_destination(logical_w as i32, logical_h as i32);
+        let scale = if self.mode == PopupMode::Mini {
+            (self.scale_120.max(120) * MINI_SCALE_NUM) / MINI_SCALE_DEN
+        } else {
+            self.scale_120.max(120)
+        };
+        let buffer_width = scaled_dimension(base_w, scale);
+        let buffer_height = scaled_dimension(base_h, scale);
         let stride = (buffer_width * 4) as i32;
         let Ok((buffer, canvas)) = self.pool.create_buffer(buffer_width as i32, buffer_height as i32, stride, wl_shm::Format::Argb8888) else { return; };
         let cover = if self.mode == PopupMode::Mini {
@@ -695,7 +742,7 @@ impl Spotlight {
         let accent = ui::accent_from_cover(cover.map(Vec::as_slice));
         let theme = if self.settings.theme == "light" { Theme::light(accent) } else { Theme::dark(accent) };
         if self.mode == PopupMode::Mini {
-            render_mini(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, MiniRender {
+            render_mini(canvas, buffer_width, buffer_height, base_w, base_h, scale, &self.font, &self.mono_font, &theme, MiniRender {
                 status: self.status.as_ref(),
                 cover,
                 drag_target: self.drag_target,
@@ -808,14 +855,15 @@ impl Spotlight {
     }
 
     fn click_mini(&mut self, x: f64, y: f64, qh: &QueueHandle<Self>) {
-        if y < 24.0 && x >= self.width as f64 - 30.0 {
+        let base_w = MINI_WIDTH as i32;
+        if y < 24.0 && x >= f64::from(MINI_WIDTH) - 30.0 {
             self.exit = true;
-        } else if let Some(button) = mini_button_at(self.width as i32, x, y) {
+        } else if let Some(button) = mini_button_at(base_w, x, y) {
             self.mini_command(button.command(), None, qh);
-        } else if (84.0..102.0).contains(&y) && x >= f64::from(MINI_PROGRESS_GUTTER) && x <= self.width as f64 - f64::from(MINI_PROGRESS_GUTTER) {
+        } else if (84.0..102.0).contains(&y) && x >= f64::from(MINI_PROGRESS_GUTTER) && x <= f64::from(MINI_WIDTH) - f64::from(MINI_PROGRESS_GUTTER) {
             self.drag_target = Some(MiniDrag::Scrub);
             self.update_mini_drag(x, false, qh);
-        } else if (136.0..=160.0).contains(&y) && x >= f64::from(MINI_VOLUME_LEFT) && x <= self.width as f64 - f64::from(MINI_VOLUME_RIGHT) {
+        } else if (136.0..=160.0).contains(&y) && x >= f64::from(MINI_VOLUME_LEFT) && x <= f64::from(MINI_WIDTH) - f64::from(MINI_VOLUME_RIGHT) {
             self.drag_target = Some(MiniDrag::Volume);
             self.update_mini_drag(x, false, qh);
         } else if let Some(tab) = mini_tab_at(x, y) {
@@ -865,11 +913,11 @@ impl Spotlight {
                 let duration = self.status.as_ref().map(|status| status.duration).unwrap_or(0.0);
                 if duration <= 0.0 { return; }
                 let gutter = f64::from(MINI_PROGRESS_GUTTER);
-                let ratio = ((x - gutter) / (self.width as f64 - 2.0 * gutter)).clamp(0.0, 1.0);
+                let ratio = ((x - gutter) / (f64::from(MINI_WIDTH) - 2.0 * gutter)).clamp(0.0, 1.0);
                 ("mpris-set-position", ratio * duration)
             }
             MiniDrag::Volume => {
-                let ratio = ((x - f64::from(MINI_VOLUME_LEFT)) / (self.width as f64 - f64::from(MINI_VOLUME_LEFT + MINI_VOLUME_RIGHT))).clamp(0.0, 1.0);
+                let ratio = ((x - f64::from(MINI_VOLUME_LEFT)) / (f64::from(MINI_WIDTH) - f64::from(MINI_VOLUME_LEFT + MINI_VOLUME_RIGHT))).clamp(0.0, 1.0);
                 ("mpris-volume", ratio * 130.0)
             }
         };
@@ -1852,7 +1900,7 @@ impl PointerHandler for Spotlight {
             if &event.surface != self.layer.wl_surface() { continue; }
             match event.kind {
                 PointerEventKind::Press { button, .. } if button == 0x110 && self.mode == PopupMode::Mini => {
-                    self.click_mini(event.position.0, event.position.1, qh);
+                    self.click_mini(mini_base_coord(event.position.0), mini_base_coord(event.position.1), qh);
                 }
                 PointerEventKind::Press { button, .. } if button == 0x110 && self.command_palette => {
                     self.click_palette(event.position.1, qh);
@@ -1875,15 +1923,15 @@ impl PointerHandler for Spotlight {
                     }
                 }
                 PointerEventKind::Motion { .. } if self.drag_target.is_some() => {
-                    self.update_mini_drag(event.position.0, false, qh);
+                    self.update_mini_drag(mini_base_coord(event.position.0), false, qh);
                 }
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } if self.mode == PopupMode::Mini => {
-                    let hover = mini_button_at(self.width as i32, event.position.0, event.position.1);
+                    let hover = mini_button_at(MINI_WIDTH as i32, mini_base_coord(event.position.0), mini_base_coord(event.position.1));
                     if hover != self.mini_hover { self.mini_hover = hover; self.redraw(qh); }
                 }
                 PointerEventKind::Leave { .. } if self.mini_hover.take().is_some() => self.redraw(qh),
                 PointerEventKind::Release { button, .. } if button == 0x110 && self.drag_target.is_some() => {
-                    self.update_mini_drag(event.position.0, true, qh);
+                    self.update_mini_drag(mini_base_coord(event.position.0), true, qh);
                 }
                 _ => {}
             }
@@ -2676,6 +2724,15 @@ mod mini_player_tests {
         }
         let h = mini_window_height(MiniPanel::Pipeline, None, 0);
         assert!(h <= 400, "compact pipeline mini-player exceeded 400px: {h}");
+        assert_eq!(super::mini_logical_dim(360), 450);
+        assert!((super::mini_base_coord(450.0) - 360.0).abs() < 1e-6);
+        let (anchor, (top, _, _, left)) = super::mini_margins(
+            super::BarEdge::Top,
+            450,
+            super::MiniLaunchOptions { anchor_x: Some(768), anchor_y: Some(46), screen_width: Some(1536) },
+        );
+        assert_eq!((top, left), (46, 543));
+        assert!(anchor.contains(smithay_client_toolkit::shell::wlr_layer::Anchor::LEFT));
         for expanded in 0..5 {
             let rects = mini_pipeline_stage_rects(expanded);
             for (stage, sy, sh) in rects {

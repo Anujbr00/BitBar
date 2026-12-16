@@ -40,7 +40,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         }
         "queue" => queue_command(),
         "popup" => crate::popup::run(),
-        "mini" => crate::native_popup::run_mini(),
+        "mini" => mini_command(&args[1..]),
         "login" => login(&args[1..]),
         "logout" => logout(),
         "playlist" => playlist_command(&args[1..]),
@@ -314,6 +314,32 @@ fn queue_command() -> Result<(), String> {
         println!("{marker} {:>2}. {}{quality} ({})", index + 1, track.label(), track.display_duration());
     }
     Ok(())
+}
+
+fn mini_command(args: &[String]) -> Result<(), String> {
+    let mut options = crate::native_popup::MiniLaunchOptions::default();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--x" => {
+                let val = args.get(idx + 1).ok_or_else(|| "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned())?;
+                options.anchor_x = Some(val.parse::<i32>().map_err(|_| format!("invalid --x value: {val}"))?);
+                idx += 2;
+            }
+            "--y" => {
+                let val = args.get(idx + 1).ok_or_else(|| "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned())?;
+                options.anchor_y = Some(val.parse::<i32>().map_err(|_| format!("invalid --y value: {val}"))?);
+                idx += 2;
+            }
+            "--screen-w" => {
+                let val = args.get(idx + 1).ok_or_else(|| "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned())?;
+                options.screen_width = Some(val.parse::<i32>().map_err(|_| format!("invalid --screen-w value: {val}"))?);
+                idx += 2;
+            }
+            other => return Err(format!("unknown mini option: {other}")),
+        }
+    }
+    crate::native_popup::run_mini_at(options)
 }
 
 fn apply_bar_option(options: &mut crate::bar::Options, flag: &str, value: &str) -> Result<(), String> {
