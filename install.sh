@@ -459,8 +459,11 @@ install_binary() {
         say "  bitbar bar"
         say "  bitbar mini"
         say ""
-        say "Hyprland keybind (only if Super+M is free):"
-        say "  bind = SUPER, M, exec, \$HOME/.local/bin/bitbar popup"
+        say "BitBar did not add a keybind. Add one yourself:"
+        say "  Hyprland (hyprland.conf):"
+        say "    bind = SUPER, M, exec, \$HOME/.local/bin/bitbar popup"
+        say "  Hyprland/Ryoku Lua (~/.config/hypr/user.lua):"
+        say "    hl.bind(\"SUPER + M\", hl.dsp.exec_cmd(\"\$HOME/.local/bin/bitbar popup\"))"
         say ""
         say "The installer did not edit your compositor or bar configuration."
     fi

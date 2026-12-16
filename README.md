@@ -102,10 +102,16 @@ bitbar doctor
 
 ## Bind one key
 
-For Hyprland, add this to your user config only if `Super+M` is free:
+For Hyprland (`hyprland.conf`), add this to your user config only if `Super+M` is free:
 
 ```ini
 bind = SUPER, M, exec, $HOME/.local/bin/bitbar popup
+```
+
+For a Lua-based Hyprland/Ryoku config, add this to `~/.config/hypr/user.lua`:
+
+```lua
+hl.bind("SUPER + M", hl.dsp.exec_cmd("$HOME/.local/bin/bitbar popup"))
 ```
 
 For Sway:
@@ -114,7 +120,7 @@ For Sway:
 bindsym $mod+m exec ~/.local/bin/bitbar popup
 ```
 
-If `Super+M` is already taken, pick another key. BitBar does not edit your compositor configuration.
+Then reload your compositor (`hyprctl reload` on Hyprland). If `Super+M` is already taken, pick another key. BitBar does not edit your compositor configuration or add this bind for you.
 
 Then try it:
 
