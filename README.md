@@ -1,1 +1,334 @@
-# BitBar
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+    <img src="assets/wordmark-dark.svg" alt="BitBar" width="360">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Music without the app.</strong><br>
+  Keyboard-first YouTube Music for Linux/Wayland.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#keys">Keys</a> ·
+  <a href="#bar">Bar</a> ·
+  <a href="docs/shell-integration.md">Shell integration</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-8B8E94?style=flat-square"></a>
+  <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/rust-stable-CE422B?style=flat-square&logo=rust&logoColor=white"></a>
+  <a href="https://wayland.freedesktop.org/"><img alt="Wayland" src="https://img.shields.io/badge/Wayland-native-2D7D46?style=flat-square&logo=wayland&logoColor=white"></a>
+  <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-6D7077?style=flat-square">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png">
+    <img src="assets/hero-dark.png" alt="BitBar search popup, mini-player, and bar line" width="100%">
+  </picture>
+</p>
+
+## Music without the app
+
+You shouldn't have to open a heavyweight app, find a tab, or switch windows just to change a song.
+
+BitBar is a small Rust player that lives where you already are. One keybind opens a fast keyboard search. The bar shows what is playing. The mini-player handles the rest. Close the popup and the music keeps going.
+
+No Electron. No webview. No full-screen app to manage.
+
+## What it does
+
+| Surface | What it gives you | Open it with |
+| :--- | :--- | :--- |
+| **Search popup** | Type a song, artist, or album. Play with `Enter`, queue with `Shift+Enter`, and keep your hands on the keyboard. | `bitbar popup` |
+| **Bar line** | One now-playing line for Waybar, Polybar, Quickshell, i3blocks, tmux, or any command bar. Silent when idle. | `bitbar bar` |
+| **Mini-player** | Cover, title, progress, transport, volume, shuffle/repeat, and up-next in a compact floating card. | `bitbar mini` |
+| **MPRIS** | Media keys, `playerctl`, desktop media controls, and native bar widgets. Player name: `bitbar`. | automatic |
+
+BitBar is built for the small, frequent moments: skip a track while you are reading, queue something without losing focus, or check what is playing without opening anything.
+
+## Install
+
+### One line
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Anujbr00/BitBar/main/install.sh | sh
+```
+
+> **Repository access:** this repository is private at the moment. The raw one-liner needs a public repository or an authenticated download. The checkout install below works now.
+
+### From a checkout
+
+```sh
+git clone https://github.com/Anujbr00/BitBar.git
+cd BitBar
+sh install.sh
+```
+
+The installer builds the release binary, installs `~/.local/bin/bitbar`, and keeps an existing `bitchord-spotlight` binding working. It does not use `sudo`, edit compositor or bar configuration, or start a service.
+
+### Manual build
+
+You need a Rust toolchain, `pkg-config`, and the ALSA and libxkbcommon development libraries. On Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev
+```
+
+On Arch:
+
+```sh
+sudo pacman -S base-devel pkgconf alsa-lib libxkbcommon
+```
+
+Then:
+
+```sh
+cargo build --release --locked
+install -Dm755 target/release/bitbar ~/.local/bin/bitbar
+bitbar --version
+bitbar doctor
+```
+
+`doctor` checks the daemon, the Wayland globals used by the native surfaces, and optional tools. It does not play or download anything.
+
+## Bind one key
+
+For Hyprland, add this to your user config only if `Super+M` is free:
+
+```ini
+bind = SUPER, M, exec, $HOME/.local/bin/bitbar popup
+```
+
+For Sway:
+
+```ini
+bindsym $mod+m exec ~/.local/bin/bitbar popup
+```
+
+If `Super+M` is already taken, pick another key. BitBar does not edit your compositor configuration.
+
+Then try it:
+
+```sh
+bitbar popup    # search, play, queue
+bitbar bar      # one line in your bar
+bitbar mini     # floating controls
+```
+
+## Keys
+
+### Search popup
+
+| Key | Action |
+| :--- | :--- |
+| Type | Search YouTube Music |
+| `↑` / `↓` | Move through results |
+| `Enter` | Play the selected result |
+| `Shift+Enter` | Queue the selected result without starting playback |
+| `/` | Open the command palette from an empty search |
+| `Ctrl+A` | Clear the search |
+| `Esc` | Close the popup |
+
+Clicking a result plays it. `Shift+click` queues it.
+
+### Mini-player
+
+| Key | Action |
+| :--- | :--- |
+| `Space` | Play / pause |
+| `←` / `→` | Previous / next track |
+| `↑` / `↓` | Volume up / down |
+| `Esc` | Close the mini-player |
+
+The progress bar, volume bar, transport buttons, and up-next rows are clickable.
+
+### Command palette
+
+Open it with `/` from an empty search.
+
+| Command | What it opens |
+| :--- | :--- |
+| `/settings` | Playback and interface settings |
+| `/theme` | Light or dark appearance |
+| `/quality` | Audio quality |
+| `/eq` | Five-band equalizer with presets and custom gains |
+| `/playlist` | Local playlists and YouTube Music account playlists |
+| `/addons` | Optional stream add-ons |
+| `/login` | Optional YouTube Music sign-in |
+
+Inside a settings page, use `↑`/`↓` and `Enter`, type a slash command to filter, or press `Esc` to go back. In the EQ, use `←`/`→` for presets, `Tab` to select a band, and `↑`/`↓` to edit it.
+
+## The bar
+
+`bitbar bar` prints one line and exits. It never starts a daemon, never prints credentials, and prints nothing when no track is loaded.
+
+```sh
+bitbar bar
+# ▶ Night Drive — Aster
+
+bitbar bar --progress
+# ▶ Night Drive — Aster ████░░░░░░ 1:12/3:48
+
+bitbar bar --format json
+# Waybar custom module / generic JSON
+
+bitbar bar --format pango
+# Pango markup for i3blocks, lemonbar -p, and similar bars
+```
+
+Options: `--format plain|json|pango`, `--icons unicode|nerd|ascii|none`, and `--progress`.
+
+A minimal Waybar module:
+
+```json
+"custom/bitbar": {
+  "exec": "$HOME/.local/bin/bitbar bar --format json --progress",
+  "return-type": "json",
+  "interval": 1,
+  "format": "{text}",
+  "tooltip": true,
+  "on-click": "$HOME/.local/bin/bitbar mini",
+  "on-click-right": "$HOME/.local/bin/bitbar toggle"
+}
+```
+
+Add `custom/bitbar` to one of your `modules-*` lists. For Polybar, Quickshell, i3blocks, tmux, GNOME, KDE, and a bottom-bar setup, see [shell integration](docs/shell-integration.md).
+
+If you prefer your bar's native MPRIS module, the player name is **`bitbar`**:
+
+```sh
+playerctl -p bitbar status
+playerctl -p bitbar play-pause
+playerctl -p bitbar next
+```
+
+## Settings, login, and playlists
+
+- **Theme**: dark or light. The accent is derived from the current cover art.
+- **Quality**: automatic, high, or low. Changes apply when the next track is resolved.
+- **EQ**: five bands with Flat, Bass, Vocal, and Custom presets.
+- **Playlists**: save the current queue locally; open playlists from the signed-in YouTube Music account read-only.
+- **Add-ons**: optional lossless or alternate stream sources. The token is stored in a private file and is never shown in the UI or logs.
+- **Login**: optional. Import a YouTube Music session from Firefox, Chromium, Chrome, or Brave, or paste a `Cookie` header from DevTools. Cookies go to Secret Service/keyring first; otherwise BitBar writes a `0600` file. Sign out from `/login` or `bitbar logout`.
+
+BitBar has no telemetry. Stream URLs and login cookies are never part of the bar or status output. Playlist files never store temporary signed stream URLs.
+
+## How it works
+
+BitBar is a Rust daemon plus native Wayland surfaces:
+
+- **Daemon**: a private Unix socket, a local queue, and playback control.
+- **Audio**: Symphonia + CPAL by default; MPV is the fallback. `yt-dlp` resolves YouTube streams.
+- **Surfaces**: layer-shell popup and mini-player with fractional scaling, viewporter, and cover-derived accents.
+- **Fallback**: if native layer-shell is unavailable, Fuzzel can still handle search and play. It does not provide the native palette or mini-player.
+- **MPRIS**: the daemon publishes `org.mpris.MediaPlayer2.bitbar`, so media keys and `playerctl` work without a bar integration.
+
+The daemon starts on demand when you play, queue, or change a track. `bitbar status` and `bitbar bar` stay silent instead of starting it.
+
+## Platform support
+
+Linux/Wayland is supported today. Windows and macOS support is planned for later; there are no Windows or macOS builds yet.
+
+## Requirements
+
+- Linux with a Wayland compositor that supports `wlr-layer-shell` for the native popup and mini-player (Hyprland, Sway, and other wlroots-based compositors).
+- Rust stable, `pkg-config`, ALSA, and libxkbcommon development headers to build.
+- `mpv` and `yt-dlp` for the fallback audio path and stream resolution.
+- `fuzzel` for the search-only fallback.
+- `playerctl` and `secret-tool` are optional.
+- GNOME/Mutter does not expose `wlr-layer-shell`; the bar line and MPRIS still work, but the native popup and mini-player need a layer-shell compositor.
+
+## Updating and removing
+
+```sh
+# update from a checkout
+sh install.sh
+
+# or install an already-built binary
+sh install.sh --local-binary target/release/bitbar
+
+# check what is installed and what is missing
+sh install.sh --status
+
+# remove the binaries; settings, playlists, and queue stay
+sh install.sh --uninstall
+```
+
+The installer replaces the binary atomically. If a `bitchord-spotlight` binary exists, it backs it up and points the old path at `bitbar`, so an existing keybind keeps working. New bindings should use `bitbar`.
+
+After an update, the running daemon may still be the old build:
+
+```sh
+bitbar daemon status
+bitbar daemon restart   # only when playback is stopped and the queue is empty
+```
+
+Settings and local data remain under the existing `bitchord` paths for compatibility (`~/.config/bitchord`, `~/.local/share/bitchord`, `~/.cache/bitchord`). The command, MPRIS name, and docs are BitBar.
+
+<details>
+<summary><strong>Install script options</strong></summary>
+
+```text
+sh install.sh [options]
+
+  --bin-dir DIR        install to DIR (default: ~/.local/bin)
+  --from-source DIR    build from a local checkout
+  --local-binary PATH  install an already-built binary (offline)
+  --ref REF            source ref to build (default: main)
+  --offline            pass --offline to Cargo
+  --no-legacy-alias    do not touch an existing bitchord-spotlight path
+  --no-bar-patch       accepted for compatibility; BitBar never edits bar configs
+  --uninstall          remove the installed binaries
+  --status             show installed version and dependency status
+  --doctor             run bitbar doctor after installing
+  --help
+```
+
+The script never runs `sudo`, never changes shell startup files, and never starts a service. It prints paste-ready integration hints; it does not apply them.
+
+</details>
+
+<details>
+<summary><strong>Optional systemd user service</strong></summary>
+
+BitBar can start on demand, so a service is not required. If you want the daemon started with your session, save this as `~/.config/systemd/user/bitbar.service` after installing:
+
+```ini
+[Unit]
+Description=BitBar playback daemon
+
+[Service]
+ExecStart=%h/.local/bin/bitbar daemon run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+Stop any unmanaged daemon first, then run `systemctl --user daemon-reload` and `systemctl --user start bitbar.service`. Once a service owns the daemon, use `systemctl --user` to manage it instead of `bitbar daemon restart`.
+
+</details>
+
+<details>
+<summary><strong>Alpha status and verification</strong></summary>
+
+BitBar is an alpha. The native surfaces are tested on Hyprland at fractional scale, and the offline suite covers search parsing, playback control, the daemon socket, playlists, settings, EQ bounds, private login storage, bar formats, and MPRIS behavior.
+
+What is not verified: physical audio output on every device, every YouTube Music source, every compositor, and every bar.
+
+</details>
+
+## Credits
+
+Inspired by the original BitChord project and the people who wanted music without another app to manage. GPL-3.0. Not affiliated with YouTube or Google.
+
+<p align="center">
+  <sub>Built for Linux/Wayland. No window, no tab, no telemetry.</sub>
+</p>

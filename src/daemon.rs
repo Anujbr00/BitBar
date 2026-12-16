@@ -1,0 +1,833 @@
+use crate::addon;
+use crate::mpv::{Mpv, PlaybackEnd, PlaybackState};
+use crate::native_audio::NativeAudioHandle;
+use crate::{auth, playlist, search, settings, stream};
+use crate::track::Track;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Request {
+    pub cmd: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub value: Option<f64>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub text: String,
+    pub class: String,
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub next_track: Option<Track>,
+    #[serde(default)]
+    pub up_next: Vec<Track>,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub playing: bool,
+    pub queue_length: usize,
+    pub queue_index: Option<usize>,
+    pub volume: f64,
+    pub audio_backend: String,
+    pub audio_backend_reason: String,
+    #[serde(default)]
+    pub theme: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub eq_preset: String,
+    #[serde(default)]
+    pub eq_gains: [i8; 5],
+    #[serde(default)]
+    pub logged_in: bool,
+    #[serde(default)]
+    pub login_storage: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+}
+
+impl Response {
+    fn success(status: Option<Status>) -> Self { Self { ok: true, error: None, status } }
+    fn failure(message: impl Into<String>) -> Self { Self { ok: false, error: Some(message.into()), status: None } }
+}
+
+enum AudioBackend {
+    Native(NativeAudioHandle),
+    Mpv(Mpv),
+}
+
+impl AudioBackend {
+    fn name(&self) -> &'static str {
+        match self { Self::Native(_) => "Symphonia + CPAL", Self::Mpv(_) => "MPV fallback" }
+    }
+
+    fn state(&mut self) -> Result<PlaybackState, String> {
+        match self {
+            Self::Native(player) => Ok(player.state()),
+            Self::Mpv(player) => player.state(),
+        }
+    }
+
+    fn take_end(&mut self) -> Result<Option<PlaybackEnd>, String> {
+        match self {
+            Self::Native(player) => Ok(player.state().idle.then_some(PlaybackEnd::Finished)),
+            Self::Mpv(player) => player.take_end(),
+        }
+    }
+
+    fn toggle(&mut self) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.toggle(),
+            Self::Mpv(player) => { player.toggle()?; Ok(()) }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.set_paused(paused),
+            Self::Mpv(player) => player.set_paused(paused),
+        }
+    }
+
+    fn set_volume(&mut self, volume: f64) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.set_volume(volume),
+            Self::Mpv(player) => player.set_volume(volume),
+        }
+    }
+
+    fn seek_relative(&mut self, seconds: f64) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.seek_relative(seconds),
+            Self::Mpv(player) => player.seek_relative(seconds),
+        }
+    }
+
+    fn seek_absolute(&mut self, seconds: f64) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.seek_absolute(seconds),
+            Self::Mpv(player) => player.seek_absolute(seconds),
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.stop(),
+            Self::Mpv(player) => player.stop(),
+        }
+    }
+
+    fn set_eq(&mut self, gains: &[i8; 5]) -> Result<(), String> {
+        match self {
+            Self::Native(player) => player.set_eq(*gains),
+            Self::Mpv(player) => player.set_eq(gains),
+        }
+    }
+}
+
+pub struct DaemonState {
+    player: Option<AudioBackend>,
+    queue: Vec<Track>,
+    index: Option<usize>,
+    runtime_dir: PathBuf,
+    volume: u8,
+    shuffle: bool,
+    repeat: bool,
+    stream_file: Option<PathBuf>,
+    backend_reason: String,
+    settings: settings::Settings,
+    logged_in: bool,
+    login_storage: String,
+    mpris_updates: Option<std::sync::mpsc::SyncSender<()>>,
+    shutting_down: bool,
+}
+
+impl DaemonState {
+    fn new(runtime_dir: PathBuf) -> Self {
+        let settings = settings::Settings::load();
+        let login = auth::status();
+        Self::with_config(runtime_dir, settings, login)
+    }
+
+    fn with_config(runtime_dir: PathBuf, settings: settings::Settings, login: auth::LoginStatus) -> Self {
+        Self {
+            player: None, queue: Vec::new(), index: None, runtime_dir,
+            volume: settings.volume, shuffle: false, repeat: false,
+            stream_file: None, backend_reason: String::new(),
+            settings, logged_in: login.logged_in, login_storage: login.storage.to_owned(), mpris_updates: None, shutting_down: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue(queue: Vec<Track>) -> Self {
+        let mut state = Self::with_config(PathBuf::new(), settings::Settings::default(), auth::LoginStatus::default());
+        state.index = (!queue.is_empty()).then_some(0);
+        state.queue = queue;
+        state
+    }
+
+    fn current(&self) -> Option<&Track> {
+        self.index.and_then(|i| self.queue.get(i))
+    }
+
+    fn shuffle_upcoming(&mut self) {
+        let start = self.index.map(|index| index + 1).unwrap_or(0);
+        if self.queue.len().saturating_sub(start) < 2 { return; }
+        let mut random = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 | 1;
+        for index in (start + 1..self.queue.len()).rev() {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let target = start + (random as usize % (index - start + 1));
+            self.queue.swap(index, target);
+        }
+    }
+
+    fn load_with_mpv(&mut self, url: &str) -> Result<(), String> {
+        // Stage the replacement independently: an MPV load failure must not stop the current player.
+        static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = self.runtime_dir.join(format!("mpv-{}-{id}.sock", std::process::id()));
+        let mut player = Mpv::start(path, self.volume)?;
+        if self.settings.eq_gains != [0; 5] { player.set_eq(&self.settings.eq_gains)?; }
+        player.load(url)?;
+        self.player = Some(AudioBackend::Mpv(player));
+        Ok(())
+    }
+
+    fn load_file_prefer_native(&mut self, file: &Path) -> Result<(), String> {
+        match NativeAudioHandle::start(file.to_path_buf(), self.volume, self.settings.eq_gains) {
+            Ok(player) => {
+                self.player = Some(AudioBackend::Native(player));
+                self.backend_reason.clear();
+                Ok(())
+            }
+            Err(native_error) => {
+                let file_path = file.to_string_lossy().into_owned();
+                self.load_with_mpv(&file_path).map_err(|mpv_error| {
+                    format!("native Symphonia/CPAL failed and MPV fallback failed: {mpv_error}; native error: {native_error}")
+                })?;
+                self.backend_reason = native_error;
+                Ok(())
+            }
+        }
+    }
+
+    fn load_index(&mut self, index: usize) -> Result<(), String> {
+        let Some(mut track) = self.queue.get(index).cloned() else { return Err("queue position is invalid".into()); };
+        // Never retry an expired signed URL from an earlier play of this queue entry.
+        if track.playback_url.take().is_some() { track.source = "ytmusic".into(); track.quality.clear(); }
+        let directory = self.runtime_dir.join("streams");
+        let upgrade = (track.source == "ytmusic").then(|| addon::try_upgrade(&track)).flatten();
+        let mut addon_failed = false;
+        if let Some(upgrade) = upgrade {
+            match self.load_addon(&upgrade.track, &directory) {
+                Ok(file) => { self.commit_track(index, upgrade.track, file); return Ok(()); }
+                Err(_) => addon_failed = true,
+            }
+        }
+        let file = stream::download_track(&track, &directory)?;
+        self.load_download(&file)?;
+        if addon_failed && self.backend_reason.is_empty() {
+            self.backend_reason = "Add-on unavailable; playing YouTube Music".into();
+        }
+        self.commit_track(index, track, Some(file));
+        Ok(())
+    }
+
+    fn load_addon(&mut self, track: &Track, directory: &Path) -> Result<Option<PathBuf>, String> {
+        let url = track.playback_url();
+        if let Ok(file) = stream::download_addon_url(&url, directory, &track.video_id) {
+            self.load_download(&file)?;
+            Ok(Some(file))
+        } else {
+            // HLS/DASH and other streams that cannot be downloaded can still play through MPV.
+            self.load_with_mpv(&url)?;
+            self.backend_reason = "add-on stream opened directly by MPV".into();
+            Ok(None)
+        }
+    }
+
+    fn load_download(&mut self, file: &Path) -> Result<(), String> {
+        self.load_file_prefer_native(file).map_err(|error| { let _ = fs::remove_file(file); error })
+    }
+
+    fn commit_track(&mut self, index: usize, track: Track, new_stream_file: Option<PathBuf>) {
+        let old_stream_file = std::mem::replace(&mut self.stream_file, new_stream_file);
+        if let Some(file) = old_stream_file { let _ = fs::remove_file(file); }
+        self.queue[index] = track;
+        self.index = Some(index);
+    }
+
+    fn release_player(&mut self) {
+        self.player = None;
+        if let Some(file) = self.stream_file.take() { let _ = fs::remove_file(file); }
+    }
+
+    fn notify_mpris(&self) {
+        if let Some(updates) = &self.mpris_updates { let _ = updates.try_send(()); }
+    }
+
+    fn watch_playback(&mut self) {
+        let Some(player) = self.player.as_mut() else { return; };
+        match player.take_end() {
+            Ok(None) => return,
+            Ok(Some(end)) => self.handle_playback_end(end, Self::load_index),
+            Err(_) => self.handle_playback_end(PlaybackEnd::Failed, Self::load_index),
+        }
+        self.notify_mpris();
+    }
+
+    fn handle_playback_end(&mut self, end: PlaybackEnd, load: impl FnOnce(&mut Self, usize) -> Result<(), String>) {
+        self.release_player();
+        self.backend_reason.clear();
+        if end == PlaybackEnd::Failed {
+            self.backend_reason = "Audio stopped unexpectedly; use Play or Next to retry".into();
+            return;
+        }
+        let Some(next) = self.index.and_then(|index| next_queue_index(index, self.queue.len(), self.repeat)) else { return; };
+        if let Err(error) = load(self, next) {
+            // Leave the prior queue position intact so Next can retry; do not spin on unavailable media.
+            self.backend_reason = format!("Could not advance queue: {error}");
+        }
+    }
+
+    fn replace_queue(&mut self, tracks: Vec<Track>, selected: usize) -> Result<(), String> {
+        let previous_queue = std::mem::replace(&mut self.queue, tracks);
+        let previous_index = self.index.take();
+        if let Err(error) = self.load_index(selected) {
+            self.queue = previous_queue;
+            self.index = previous_index;
+            return Err(error);
+        }
+        if self.shuffle { self.shuffle_upcoming(); }
+        Ok(())
+    }
+
+    fn play_or_toggle(&mut self, toggle: bool) -> Result<(), String> {
+        if let Some(player) = self.player.as_mut() {
+            if !player.state()?.idle {
+                return if toggle { player.toggle() } else { player.set_paused(false) };
+            }
+        }
+        if self.queue.is_empty() { return Err("the queue is empty".into()); }
+        self.load_index(self.index.unwrap_or(0))
+    }
+
+    fn status(&mut self) -> Result<Status, String> {
+        let track = self.current().cloned();
+        let up_next: Vec<Track> = (0..4)
+            .map_while(|row| upcoming_index(self.index, self.queue.len(), self.repeat, row))
+            .map(|index| self.queue[index].clone()).collect();
+        let next_track = up_next.first().cloned();
+        let mut playback = if let Some(player) = self.player.as_mut() { player.state()? } else { PlaybackState::default() };
+        if self.player.is_none() { playback.volume = self.volume as f64; }
+        let playing = track.is_some() && !playback.idle;
+        let text = track.as_ref().map(|track| if track.artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.artist, track.title) }).unwrap_or_default();
+        Ok(Status {
+            text,
+            class: if !playing { "idle".into() } else if playback.paused { "paused".into() } else { "playing".into() },
+            track,
+            next_track,
+            up_next,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            position: playback.position,
+            duration: playback.duration,
+            paused: playback.paused,
+            playing,
+            queue_length: self.queue.len(),
+            queue_index: self.index,
+            volume: playback.volume,
+            audio_backend: self.player.as_ref().map(AudioBackend::name).unwrap_or("none").to_owned(),
+            audio_backend_reason: self.backend_reason.clone(),
+            theme: self.settings.theme.clone(),
+            quality: self.settings.quality.clone(),
+            eq_preset: self.settings.eq_preset.clone(),
+            eq_gains: self.settings.eq_gains,
+            logged_in: self.logged_in,
+            login_storage: self.login_storage.clone(),
+        })
+    }
+}
+
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        if let Some(player) = self.player.as_mut() { let _ = player.stop(); }
+        self.player = None;
+        if let Some(file) = self.stream_file.take() { let _ = fs::remove_file(file); }
+    }
+}
+
+pub fn runtime_dir() -> Result<PathBuf, String> {
+    let root = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        .ok_or_else(|| "XDG_RUNTIME_DIR is missing; start a user session with a runtime directory".to_owned())?;
+    Ok(root.join("bitchord"))
+}
+
+pub fn socket_path() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join("daemon.sock"))
+}
+
+pub fn run() -> Result<(), String> {
+    let dir = runtime_dir()?;
+    fs::create_dir_all(&dir).map_err(|_| "could not create the private daemon directory".to_owned())?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| "could not secure the daemon directory".to_owned())?;
+    // Serialize startup, stale-socket recovery, and cleanup across concurrent CLI invocations.
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join("daemon.lock"))
+        .map_err(|_| "could not open the daemon lock".to_owned())?;
+    if !lock.metadata().is_ok_and(|info| info.is_file()) { return Err("daemon lock is not a regular file".into()); }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("BitBar daemon is already running or starting".into());
+    }
+    let socket = dir.join("daemon.sock");
+    match fs::symlink_metadata(&socket) {
+        Ok(metadata) if !metadata.file_type().is_socket() => {
+            return Err("daemon socket path exists but is not a socket; check it manually".into());
+        }
+        Ok(_) => match UnixStream::connect(&socket) {
+            Ok(_) => return Err("BitBar daemon is already running".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(&socket).map_err(|_| "could not remove stale daemon socket".to_owned())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("could not check the existing daemon socket".into()),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("could not inspect the existing daemon socket".into()),
+    }
+    let listener = UnixListener::bind(&socket).map_err(|_| "could not bind the daemon socket".to_owned())?;
+    struct SocketCleanup(PathBuf);
+    impl Drop for SocketCleanup { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+    let _socket_cleanup = SocketCleanup(socket.clone());
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|_| "could not secure the daemon socket".to_owned())?;
+    listener.set_nonblocking(true).map_err(|_| "could not configure the daemon socket".to_owned())?;
+    let state = Arc::new(Mutex::new(DaemonState::new(dir)));
+    let mpris_updates = crate::mpris::start(Arc::clone(&state));
+    if let Ok(mut state) = state.lock() { state.mpris_updates = Some(mpris_updates); }
+    let playback_state = Arc::downgrade(&state);
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_millis(400));
+        let Some(state) = playback_state.upgrade() else { break; };
+        if let Ok(mut state) = state.try_lock() { state.watch_playback(); };
+    });
+    let exit_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    while !exit_ready.load(std::sync::atomic::Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let state = Arc::clone(&state);
+                let exit_ready = Arc::clone(&exit_ready);
+                thread::spawn(move || { let _ = serve_client(stream, state, exit_ready); });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(std::time::Duration::from_millis(30)),
+            Err(_) => return Err("could not accept daemon connections".into()),
+        }
+    }
+    Ok(())
+}
+
+fn serve_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>, exit_ready: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|_| "could not read daemon request")?);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|_| "could not read daemon request")?;
+    let (response, shutdown) = match serde_json::from_str::<Request>(&line) {
+        Ok(request) if request.cmd == "shutdown-idle" => {
+            let response = shutdown_idle(&state);
+            let shutdown = response.ok;
+            (response, shutdown)
+        }
+        Ok(request) => (dispatch(request, &state), false),
+        Err(_) => (Response::failure("invalid request"), false),
+    };
+    let result = (|| {
+        serde_json::to_writer(&mut stream, &response).map_err(|_| "could not encode daemon response")?;
+        stream.write_all(b"\n").map_err(|_| "could not write daemon response")?;
+        Ok(())
+    })();
+    if shutdown { exit_ready.store(true, std::sync::atomic::Ordering::Release); }
+    result
+}
+
+fn shutdown_idle(state: &Arc<Mutex<DaemonState>>) -> Response {
+    let Ok(mut state) = state.try_lock() else { return Response::failure("BitBar is busy; retry when idle"); };
+    if state.player.is_some() || !state.queue.is_empty() {
+        return Response::failure("BitBar has an active, paused, or queued track; stop and clear the queue before restarting");
+    }
+    state.shutting_down = true;
+    Response::success(None)
+}
+
+pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
+    match request.cmd.as_str() {
+        "play" => play_query(&request.query, state),
+        "play-selection" => play_tracks(request.tracks, request.index, state),
+        "enqueue-selection" => enqueue_track(request.tracks, request.index, state),
+        "status" => with_state_mode(state, false, |state| state.status().map(Some)),
+        "toggle" | "mpris-play" => with_state(state, |state| {
+            state.play_or_toggle(request.cmd == "toggle")?;
+            state.status().map(Some)
+        }),
+        "mpris-pause" => with_state(state, |state| {
+            let player = state.player.as_mut().ok_or_else(|| "nothing is playing".to_owned())?;
+            player.set_paused(true)?;
+            state.status().map(Some)
+        }),
+        "mpris-seek-relative" => with_state(state, |state| {
+            let seconds = request.value.ok_or_else(|| "seek offset is missing".to_owned())?;
+            let player = state.player.as_mut().ok_or_else(|| "nothing is playing".to_owned())?;
+            player.seek_relative(seconds)?;
+            state.status().map(Some)
+        }),
+        "mpris-set-position" => with_state(state, |state| {
+            if !request.query.is_empty()
+                && !state.current().is_some_and(|track| crate::mpris::track_path(&track.video_id) == request.query) {
+                return Ok(None);
+            }
+            let seconds = request.value.ok_or_else(|| "seek position is missing".to_owned())?;
+            let player = state.player.as_mut().ok_or_else(|| "nothing is playing".to_owned())?;
+            player.seek_absolute(seconds)?;
+            state.status().map(Some)
+        }),
+        "mpris-volume" => with_state(state, |state| {
+            let volume = request.value.ok_or_else(|| "volume is missing".to_owned())?.clamp(0.0, 130.0);
+            state.volume = volume.round() as u8;
+            if let Some(player) = state.player.as_mut() { player.set_volume(volume)?; }
+            state.settings.volume = state.volume;
+            state.settings.save()?;
+            state.status().map(Some)
+        }),
+        "shuffle" => with_state(state, |state| {
+            state.shuffle = !state.shuffle;
+            if state.shuffle { state.shuffle_upcoming(); }
+            state.status().map(Some)
+        }),
+        "repeat" => with_state(state, |state| {
+            state.repeat = !state.repeat;
+            state.status().map(Some)
+        }),
+        "shuffle-set" => with_state(state, |state| {
+            let wanted = parse_toggle(&request.query, state.shuffle)?;
+            if wanted && !state.shuffle { state.shuffle_upcoming(); }
+            state.shuffle = wanted;
+            state.status().map(Some)
+        }),
+        "repeat-set" => with_state(state, |state| {
+            state.repeat = parse_toggle(&request.query, state.repeat)?;
+            state.status().map(Some)
+        }),
+        "theme-set" => with_state(state, |state| {
+            state.settings.set_theme(&request.query)?;
+            state.settings.save()?;
+            state.status().map(Some)
+        }),
+        "quality-set" => with_state(state, |state| {
+            state.settings.set_quality(&request.query)?;
+            state.settings.save()?;
+            state.status().map(Some)
+        }),
+        "eq-set" => with_state(state, |state| {
+            state.settings.set_eq_preset(&request.query)?;
+            state.settings.save()?;
+            let gains = state.settings.eq_gains;
+            if let Some(player) = state.player.as_mut() { player.set_eq(&gains)?; }
+            state.status().map(Some)
+        }),
+        "eq-band" => with_state(state, |state| {
+            let gain = request.value.ok_or_else(|| "equalizer gain is missing".to_owned())?.round().clamp(-12.0, 12.0) as i8;
+            state.settings.set_band(request.index, gain)?;
+            state.settings.save()?;
+            let gains = state.settings.eq_gains;
+            if let Some(player) = state.player.as_mut() { player.set_eq(&gains)?; }
+            state.status().map(Some)
+        }),
+        "logout" => with_state(state, |state| {
+            auth::clear_cookie()?;
+            state.logged_in = false;
+            state.login_storage = "none".into();
+            state.status().map(Some)
+        }),
+        "auth-refresh" => with_state(state, |state| {
+            let login = auth::status();
+            state.logged_in = login.logged_in;
+            state.login_storage = login.storage.to_owned();
+            state.status().map(Some)
+        }),
+        "playlist-save" => with_state(state, |state| {
+            playlist::save(&request.query, &state.queue)?;
+            state.status().map(Some)
+        }),
+        "playlist-open" => with_state(state, |state| {
+            let saved = playlist::load(&request.query)?;
+            if saved.tracks.is_empty() { return Err("the saved playlist has no tracks".into()); }
+            state.replace_queue(saved.tracks, 0)?;
+            state.status().map(Some)
+        }),
+        "queue-select" => with_state(state, |state| {
+            let index = request.index;
+            if index >= state.queue.len() { return Err("queue position is unavailable".into()); }
+            state.load_index(index)?;
+            state.status().map(Some)
+        }),
+        "next" => with_state(state, |state| {
+            let index = state.index.ok_or_else(|| "nothing is playing".to_owned())?;
+            let next = next_queue_index(index, state.queue.len(), state.repeat).ok_or_else(|| "there is no next track".to_owned())?;
+            state.load_index(next)?;
+            state.status().map(Some)
+        }),
+        "prev" => with_state(state, |state| {
+            let index = state.index.ok_or_else(|| "nothing is playing".to_owned())?;
+            let previous = previous_queue_index(index, state.queue.len(), state.repeat).ok_or_else(|| "there is no previous track".to_owned())?;
+            state.load_index(previous)?;
+            state.status().map(Some)
+        }),
+        "stop" => with_state(state, |state| {
+            if let Some(player) = state.player.as_mut() { player.stop()?; }
+            state.player = None;
+            state.queue.clear();
+            state.index = None;
+            state.backend_reason.clear();
+            if let Some(file) = state.stream_file.take() { let _ = fs::remove_file(file); }
+            state.status().map(Some)
+        }),
+        other => Response::failure(format!("unknown command: {other}")),
+    }
+}
+
+fn parse_toggle(query: &str, current: bool) -> Result<bool, String> {
+    match query.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        "toggle" | "" => Ok(!current),
+        _ => Err("use on, off or toggle".into()),
+    }
+}
+
+pub(crate) fn upcoming_index(current: Option<usize>, len: usize, repeat: bool, row: usize) -> Option<usize> {
+    if row >= len { return None; }
+    let Some(current) = current else { return Some(row); };
+    let index = current.checked_add(1)?.checked_add(row)?;
+    if repeat { Some(index % len) } else { (index < len).then_some(index) }
+}
+
+fn next_queue_index(current: usize, len: usize, repeat: bool) -> Option<usize> {
+    let next = current.saturating_add(1);
+    if next < len { Some(next) } else if repeat && len > 0 { Some(0) } else { None }
+}
+
+fn previous_queue_index(current: usize, len: usize, repeat: bool) -> Option<usize> {
+    if current > 0 { Some(current - 1) } else if repeat && len > 0 { Some(len - 1) } else { None }
+}
+
+fn play_query(query: &str, state: &Arc<Mutex<DaemonState>>) -> Response {
+    if query.trim().is_empty() { return Response::failure("give a song search query"); }
+    let tracks = match search::search_songs(query, 8) {
+        Ok(tracks) => tracks,
+        Err(error) => return Response::failure(error.to_string()),
+    };
+    if tracks.is_empty() { return Response::failure(format!("no songs found for: {}", query.trim())); }
+    play_tracks(tracks, 0, state)
+}
+
+fn play_tracks(tracks: Vec<Track>, selected: usize, state: &Arc<Mutex<DaemonState>>) -> Response {
+    if tracks.is_empty() { return Response::failure("there are no playable search results"); }
+    if selected >= tracks.len() { return Response::failure("the selected search result is no longer available"); }
+    with_state(state, |state| {
+        state.replace_queue(tracks, selected)?;
+        state.status().map(Some)
+    })
+}
+
+fn enqueue_track(mut tracks: Vec<Track>, selected: usize, state: &Arc<Mutex<DaemonState>>) -> Response {
+    if tracks.is_empty() { return Response::failure("there are no search results to queue"); }
+    if selected >= tracks.len() { return Response::failure("the selected search result is no longer available"); }
+    let track = tracks.swap_remove(selected);
+    with_state(state, |state| {
+        state.queue.push(track);
+        state.status().map(Some)
+    })
+}
+
+fn with_state<F>(state: &Arc<Mutex<DaemonState>>, action: F) -> Response
+where F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String> {
+    with_state_mode(state, true, action)
+}
+
+fn with_state_mode<F>(state: &Arc<Mutex<DaemonState>>, notify: bool, action: F) -> Response
+where F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String> {
+    match state.lock() {
+        Ok(state) if state.shutting_down => Response::failure("BitBar is shutting down; retry in a moment"),
+        Ok(mut state) => match action(&mut state) {
+            Ok(status) => {
+                if notify { state.notify_mpris(); }
+                Response::success(status)
+            }
+            Err(error) => Response::failure(error),
+        },
+        Err(_) => Response::failure("daemon state is unavailable"),
+    }
+}
+
+pub fn send(request: &Request) -> Result<Response, String> {
+    let path = socket_path()?;
+    let stream = UnixStream::connect(&path).map_err(|_| "daemon is not running".to_owned())?;
+    exchange(stream, request)
+}
+
+pub(crate) fn exchange(mut stream: UnixStream, request: &Request) -> Result<Response, String> {
+    serde_json::to_writer(&mut stream, request).map_err(|_| "could not encode request".to_owned())?;
+    stream.write_all(b"\n").map_err(|_| "could not send request")?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|_| "daemon did not reply")?;
+    serde_json::from_str(&line).map_err(|_| "daemon returned an invalid response".to_owned())
+}
+
+pub fn start_if_needed() -> Result<(), String> {
+    if let Ok(path) = socket_path() {
+        if UnixStream::connect(path).is_ok() { return Ok(()); }
+    }
+    let executable = std::env::current_exe().map_err(|_| "could not locate the bitbar executable")?;
+    std::process::Command::new(executable)
+        .args(["daemon", "run"])
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "could not start the background daemon")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(path) = socket_path() {
+            if UnixStream::connect(path).is_ok() { return Ok(()); }
+        }
+        if std::time::Instant::now() >= deadline { return Err("background daemon did not start; run `bitbar daemon run` to see the error".into()); }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_json_request_gets_safe_error_response() {
+        let request: Result<Request, _> = serde_json::from_str("not-json");
+        assert!(request.is_err());
+        let response = Response::failure("invalid request");
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "invalid request");
+    }
+
+    #[test]
+    fn status_includes_the_upcoming_track_for_the_mini_player() {
+        let track = |video_id: &str, title: &str| Track {
+            video_id: video_id.into(), title: title.into(), artist: "Artist".into(), album: String::new(),
+            duration: Some(120), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+        };
+        let mut state = DaemonState::new(PathBuf::from("/tmp/bitchord-status-test"));
+        state.queue = vec![track("current", "Current song"), track("next", "Next song")];
+        state.index = Some(0);
+        let status = state.status().unwrap();
+        assert_eq!(status.text, "Artist — Current song");
+        assert_eq!(status.next_track.as_ref().unwrap().title, "Next song");
+        assert_eq!(status.up_next.iter().map(|track| track.title.as_str()).collect::<Vec<_>>(), ["Next song"]);
+        assert!(!status.shuffle);
+        assert!(!status.repeat);
+    }
+
+    #[test]
+    fn repeat_wraps_next_and_previous_queue_indices() {
+        assert_eq!(next_queue_index(1, 3, false), Some(2));
+        assert_eq!(next_queue_index(2, 3, false), None);
+        assert_eq!(next_queue_index(2, 3, true), Some(0));
+        assert_eq!(previous_queue_index(1, 3, false), Some(0));
+        assert_eq!(previous_queue_index(0, 3, false), None);
+        assert_eq!(previous_queue_index(0, 3, true), Some(2));
+    }
+
+    #[test]
+    fn mini_queue_rows_and_repeat_share_the_same_indices() {
+        assert_eq!(upcoming_index(Some(2), 3, true, 0), Some(0));
+        assert_eq!(upcoming_index(Some(1), 3, true, 1), Some(0));
+        assert_eq!(upcoming_index(Some(1), 3, false, 1), None);
+        assert_eq!(upcoming_index(None, 3, false, 2), Some(2));
+        assert_eq!(upcoming_index(Some(0), 0, true, 0), None);
+    }
+
+    #[test]
+    fn natural_end_advances_wraps_and_preserves_position_on_failure() {
+        let track = |id: &str| Track {
+            video_id: id.into(), title: id.into(), artist: String::new(), album: String::new(),
+            duration: Some(1), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+        };
+        let mut state = DaemonState::test_queue(vec![track("first"), track("second")]);
+        let loaded = |state: &mut DaemonState, index| { state.index = Some(index); Ok(()) };
+        state.handle_playback_end(PlaybackEnd::Finished, loaded);
+        assert_eq!(state.index, Some(1));
+        state.handle_playback_end(PlaybackEnd::Finished, |_, _| panic!("repeat is off"));
+        assert_eq!(state.index, Some(1));
+        state.repeat = true;
+        state.handle_playback_end(PlaybackEnd::Finished, |_, index| { assert_eq!(index, 0); Err("fixture unavailable".into()) });
+        assert_eq!(state.index, Some(1));
+        assert!(state.backend_reason.contains("Could not advance queue"));
+        state.handle_playback_end(PlaybackEnd::Finished, loaded);
+        assert_eq!(state.index, Some(0));
+        state.handle_playback_end(PlaybackEnd::Failed, |_, _| panic!("a backend error is not natural EOF"));
+        assert_eq!(state.index, Some(0));
+    }
+
+    #[test]
+    fn shuffle_keeps_the_current_track_and_toggles_status() {
+        let track = |id: &str| Track {
+            video_id: id.into(), title: id.into(), artist: "Artist".into(), album: String::new(),
+            duration: Some(120), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+        };
+        let mut state = DaemonState::new(PathBuf::from("/tmp/bitchord-shuffle-test"));
+        state.queue = vec![track("current"), track("a"), track("b"), track("c")];
+        state.index = Some(0);
+        state.shuffle_upcoming();
+        assert_eq!(state.current().unwrap().video_id, "current");
+        let mut upcoming: Vec<_> = state.queue.iter().skip(1).map(|track| track.video_id.as_str()).collect();
+        upcoming.sort_unstable();
+        assert_eq!(upcoming, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_commands_toggle_status_flags() {
+        let state = Arc::new(Mutex::new(DaemonState::new(PathBuf::from("/tmp/bitchord-toggle-test"))));
+        for command in ["shuffle", "repeat"] {
+            let response = dispatch(Request { cmd: command.into(), query: String::new(), value: None, tracks: Vec::new(), index: 0 }, &state);
+            let status = response.status.expect("toggle returns status");
+            if command == "shuffle" { assert!(status.shuffle); } else { assert!(status.repeat); }
+        }
+    }
+}

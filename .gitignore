@@ -1,0 +1,21 @@
+# Build output
+/target/
+
+# Editor/tooling and desktop metadata
+.freebuff/
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.swp
+
+# Local runtime state, credentials, and backups
+.env
+*.log
+*.sock
+*.bak
+ytm-auth.json
+session.json
+addons.json
+now-playing.json
+config.json

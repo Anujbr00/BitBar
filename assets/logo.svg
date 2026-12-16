@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="BitBar">
+  <title>BitBar</title>
+  <rect width="256" height="256" rx="56" fill="#D08A5A"/>
+  <path d="M92 72v112l82-56z" fill="#16171A"/>
+  <rect x="70" y="196" width="116" height="8" rx="4" fill="#16171A" opacity="0.55"/>
+</svg>

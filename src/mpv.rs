@@ -1,0 +1,261 @@
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct Mpv {
+    child: Child,
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+    socket_path: PathBuf,
+    request_id: u64,
+    loaded: bool,
+    end: Option<PlaybackEnd>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackEnd { Finished, Failed }
+
+#[derive(Clone, Debug)]
+pub struct PlaybackState {
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub idle: bool,
+    pub volume: f64,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self { position: 0.0, duration: 0.0, paused: false, idle: true, volume: 100.0 }
+    }
+}
+
+impl Mpv {
+    pub fn start(socket_path: impl AsRef<Path>, volume: u8) -> Result<Self, String> {
+        Self::start_with_args(socket_path.as_ref(), volume, &[])
+    }
+
+    fn start_with_args(socket_path: &Path, volume: u8, extra: &[&str]) -> Result<Self, String> {
+        let socket_path = socket_path.to_path_buf();
+        if socket_path.exists() {
+            fs::remove_file(&socket_path).map_err(|_| "could not remove stale mpv socket".to_owned())?;
+        }
+        let socket_arg = format!("--input-ipc-server={}", socket_path.display());
+        let volume_arg = format!("--volume={}", volume.min(130));
+        let child = Command::new("mpv")
+            .args([
+                "--no-config", "--idle=yes", "--no-video", "--no-terminal", "--really-quiet",
+                "--msg-level=all=no",
+            ])
+            .arg(socket_arg)
+            .arg(volume_arg)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "mpv is not installed or could not be started".to_owned())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match UnixStream::connect(&socket_path) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
+                Err(_) => {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("mpv did not open its IPC socket".into());
+                }
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket".to_owned())?;
+        stream.set_write_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket".to_owned())?;
+        let reader_stream = stream.try_clone().map_err(|_| "could not open mpv socket reader".to_owned())?;
+        Ok(Self { child, writer: stream, reader: BufReader::new(reader_stream), socket_path, request_id: 0, loaded: false, end: None })
+    }
+
+    fn command(&mut self, parts: Vec<Value>) -> Result<Value, String> {
+        self.request_id += 1;
+        let id = self.request_id;
+        let request = json!({ "command": parts, "request_id": id });
+        serde_json::to_writer(&mut self.writer, &request).map_err(|_| "could not send command to mpv".to_owned())?;
+        self.writer.write_all(b"\n").map_err(|_| "mpv IPC write failed".to_owned())?;
+        self.writer.flush().map_err(|_| "mpv IPC flush failed".to_owned())?;
+        loop {
+            let message = self.read_message()?;
+            if message.get("request_id").and_then(Value::as_u64) != Some(id) { continue; }
+            if message.get("error").and_then(Value::as_str) != Some("success") {
+                let reason = message.get("error").and_then(Value::as_str).unwrap_or("unknown error");
+                return Err(format!("mpv command failed: {reason}"));
+            }
+            return Ok(message.get("data").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    fn read_message(&mut self) -> Result<Value, String> {
+        let mut line = String::new();
+        let count = self.reader.read_line(&mut line).map_err(|_| "mpv IPC read failed".to_owned())?;
+        if count == 0 { return Err("mpv closed its IPC socket".into()); }
+        let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        match message.get("event").and_then(Value::as_str) {
+            Some("file-loaded") => self.loaded = true,
+            Some("end-file") => match message.get("reason").and_then(Value::as_str) {
+                Some("eof") => self.end = Some(PlaybackEnd::Finished),
+                Some("error" | "unknown") => self.end = Some(PlaybackEnd::Failed),
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(message)
+    }
+
+    pub fn load(&mut self, url: &str) -> Result<(), String> {
+        self.loaded = false;
+        self.end = None;
+        self.command(vec![json!("loadfile"), json!(url), json!("replace")])?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.loaded && self.end.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err("mpv timed out opening audio".into()); }
+            self.reader.get_ref().set_read_timeout(Some(remaining)).map_err(|_| "could not configure mpv socket")?;
+            self.read_message().map_err(|_| "mpv could not open audio before its deadline")?;
+        }
+        self.reader.get_ref().set_read_timeout(Some(Duration::from_secs(8))).map_err(|_| "could not configure mpv socket")?;
+        if !self.loaded || self.end == Some(PlaybackEnd::Failed) { return Err("mpv could not open the audio stream".into()); }
+        Ok(())
+    }
+
+    pub fn take_end(&mut self) -> Result<Option<PlaybackEnd>, String> {
+        if self.end.is_none() {
+            // IPC delivers events while reading replies; a cheap probe also runs when no UI is connected.
+            self.command(vec![json!("get_property"), json!("idle-active")])?;
+        }
+        Ok(self.end.take())
+    }
+
+    pub fn toggle(&mut self) -> Result<bool, String> {
+        let paused = self.property("pause").and_then(|value| value.as_bool()).unwrap_or(false);
+        self.command(vec![json!("set_property"), json!("pause"), json!(!paused)])?;
+        Ok(!paused)
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        self.command(vec![json!("set_property"), json!("pause"), json!(paused)])?;
+        Ok(())
+    }
+
+    pub fn set_volume(&mut self, volume: f64) -> Result<(), String> {
+        let value = volume.clamp(0.0, 130.0);
+        self.command(vec![json!("set_property"), json!("volume"), json!(value)])?;
+        Ok(())
+    }
+
+    pub fn seek_relative(&mut self, seconds: f64) -> Result<(), String> {
+        self.command(vec![json!("seek"), json!(seconds), json!("relative")])?;
+        Ok(())
+    }
+
+    pub fn seek_absolute(&mut self, seconds: f64) -> Result<(), String> {
+        self.command(vec![json!("seek"), json!(seconds.max(0.0)), json!("absolute")])?;
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.command(vec![json!("stop")])?;
+        Ok(())
+    }
+
+    /// Apply the same five-band gains as the native path through mpv's audio filter chain.
+    pub fn set_eq(&mut self, gains: &[i8; 5]) -> Result<(), String> {
+        let bands = [60, 230, 910, 3600, 14000];
+        let filters: Vec<String> = gains.iter().enumerate()
+            .filter(|(_, gain)| **gain != 0)
+            .map(|(index, gain)| format!("equalizer=f={}:t=q:w=1:g={}", bands[index], (*gain).clamp(-12, 12)))
+            .collect();
+        let chain = if filters.is_empty() { String::new() } else { format!("lavfi=[{}]", filters.join(",")) };
+        self.command(vec![json!("af"), json!("set"), json!(chain)])?;
+        Ok(())
+    }
+
+    fn property(&mut self, name: &str) -> Option<Value> {
+        self.command(vec![json!("get_property"), json!(name)]).ok()
+    }
+
+    pub fn state(&mut self) -> Result<PlaybackState, String> {
+        Ok(PlaybackState {
+            // mpv can report time-pos/duration unavailable while the stream is buffering.
+            position: self.property("time-pos").and_then(|value| value.as_f64()).unwrap_or(0.0),
+            duration: self.property("duration").and_then(|value| value.as_f64()).unwrap_or(0.0),
+            paused: self.property("pause").and_then(|value| value.as_bool()).unwrap_or(false),
+            idle: self.property("idle-active").and_then(|value| value.as_bool()).unwrap_or(true),
+            volume: self.property("volume").and_then(|value| value.as_f64()).unwrap_or(100.0),
+        })
+    }
+}
+
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn mpv_null_output_distinguishes_file_loaded_eof_and_load_failure() {
+        if Command::new("mpv").arg("--version").output().is_err() {
+            eprintln!("skipping MPV integration: missing mpv");
+            return;
+        }
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bc-mpv-{nonce}"));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("silence.wav");
+        let bytes = 16_000_u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0]); // 16-bit PCM, mono
+        wav.extend_from_slice(&8000_u32.to_le_bytes());
+        wav.extend_from_slice(&16_000_u32.to_le_bytes());
+        wav.extend_from_slice(&[2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&bytes.to_le_bytes());
+        wav.resize(wav.len() + bytes as usize, 0);
+        fs::write(&file, wav).unwrap();
+
+        let mut player = Mpv::start_with_args(&root.join("good.sock"), 50, &["--ao=null", "--pause=yes"]).unwrap();
+        player.load(file.to_str().unwrap()).unwrap();
+        assert!(player.state().unwrap().paused);
+        assert!(player.take_end().unwrap().is_none());
+        player.seek_absolute(0.2).unwrap();
+        player.set_paused(false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match player.take_end().unwrap() {
+                Some(PlaybackEnd::Finished) => break,
+                Some(PlaybackEnd::Failed) => panic!("valid local audio failed"),
+                None => { assert!(Instant::now() < deadline, "expected natural EOF"); thread::sleep(Duration::from_millis(25)); }
+            }
+        }
+        assert!(player.take_end().unwrap().is_none());
+
+        let mut failed = Mpv::start_with_args(&root.join("bad.sock"), 50, &["--ao=null"]).unwrap();
+        assert!(failed.load(root.join("missing.wav").to_str().unwrap()).is_err());
+    }
+}
