@@ -4,8 +4,8 @@
 # Installs the prebuilt GitHub release binary for Linux x86_64 when available,
 # falling back to a source build. On Hyprland, KDE Plasma, and Sway it adds a
 # global keybind when the chosen chord is free (or prompts for another one).
-# On other shells it prints instructions for the chosen chord. It never runs
-# sudo, edits bar configuration, or starts a service.
+# When supported (Waybar, Ryoku/Quickshell Orpheus), it adds/wires the bar
+# media widget to open `bitbar mini` cleanly unless `--no-bar-patch` is passed.
 set -eu
 
 repo=${BITBAR_REPO:-Anujbr00/BitBar}
@@ -18,6 +18,8 @@ prebuilt=true
 ref_set=false
 legacy_alias=true
 show_hints=true
+bar_patch=true
+bar_status=
 uninstall=false
 status_only=false
 run_doctor=false
@@ -41,7 +43,7 @@ Usage: sh install.sh [options]
   --keybind CHORD      compositor chord to add (default: SUPER + M)
   --no-keybind         do not add a compositor keybind
   --no-legacy-alias    do not touch an existing bitchord-spotlight path
-  --no-bar-patch       accepted for compatibility; BitBar never edits bar configs
+  --no-bar-patch       do not patch Waybar or Ryoku/Quickshell bar configs
   --uninstall          remove the installed binaries
   --status             show installed version and dependency status
   --doctor             run bitbar doctor after installing
@@ -123,7 +125,7 @@ parse_args() {
                 shift
                 ;;
             --no-bar-patch)
-                show_hints=false
+                bar_patch=false
                 shift
                 ;;
             --uninstall)
@@ -1181,6 +1183,308 @@ print_keybind_instructions() {
     esac
 }
 
+patch_waybar_config() {
+    wb_cfg=$1
+    have python3 || {
+        warn "python3 not found; skipping automatic Waybar patching ($wb_cfg)"
+        return 1
+    }
+    if grep -F -q '"custom/bitbar"' "$wb_cfg" 2>/dev/null; then
+        say "BitBar widget already configured in $wb_cfg"
+        bar_status=existing
+        return 0
+    fi
+    cp -p -- "$wb_cfg" "$wb_cfg.bak" || return 1
+    if ! python3 - "$wb_cfg" "$dest" <<'PY'
+import json, re, sys
+
+cfg_path, bin_path = sys.argv[1], sys.argv[2]
+raw = open(cfg_path, "r", encoding="utf-8").read()
+
+def strip_jsonc(text):
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if c == '"' and (i == 0 or text[i - 1] != '\\'):
+            in_str = not in_str
+            out.append(c)
+            i += 1
+        elif not in_str and text[i:i + 2] == '//':
+            nl = text.find('\n', i)
+            if nl == -1:
+                break
+            i = nl
+        elif not in_str and text[i:i + 2] == '/*':
+            end = text.find('*/', i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(c)
+            i += 1
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ] outside strings
+    res = []
+    in_str = False
+    i, n = 0, len(cleaned)
+    while i < n:
+        c = cleaned[i]
+        if c == '"' and (i == 0 or cleaned[i - 1] != '\\'):
+            in_str = not in_str
+            res.append(c)
+            i += 1
+        elif not in_str and c == ',':
+            j = i + 1
+            while j < n and cleaned[j] in ' \t\r\n':
+                j += 1
+            if j < n and cleaned[j] in '}]':
+                i += 1
+                continue
+            res.append(c)
+            i += 1
+        else:
+            res.append(c)
+            i += 1
+    return "".join(res)
+
+data = json.loads(strip_jsonc(raw))
+target = data[0] if isinstance(data, list) and data else data
+if not isinstance(target, dict):
+    sys.exit(1)
+
+placed = False
+for key in ("modules-center", "modules-right", "modules-left"):
+    mods = target.get(key)
+    if isinstance(mods, list):
+        if "custom/bitbar" not in mods:
+            mods.append("custom/bitbar")
+        placed = True
+        break
+if not placed:
+    target["modules-right"] = ["custom/bitbar"]
+
+target["custom/bitbar"] = {
+    "exec": f"{bin_path} bar --always --format json",
+    "return-type": "json",
+    "interval": 1,
+    "on-click": f"{bin_path} mini",
+    "on-click-right": f"{bin_path} toggle",
+    "on-click-middle": f"{bin_path} next",
+}
+
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    then
+        cp -p -- "$wb_cfg.bak" "$wb_cfg" 2>/dev/null || true
+        warn "could not update Waybar config $wb_cfg; add custom/bitbar manually"
+        return 1
+    fi
+    say "Added custom/bitbar widget to $wb_cfg (backup: $wb_cfg.bak)"
+    if have pkill && pkill -USR2 -x waybar >/dev/null 2>&1; then
+        say "Reloaded Waybar."
+    fi
+    bar_status=patched
+    return 0
+}
+
+patch_ryoku_orpheus() {
+    config_home=$1
+    shell_json=$config_home/ryoku/shell.json
+    scene_qml=$config_home/quickshell/shell/modules/bar/barstyles/orpheus/Scene.qml
+    ryoku_changed=false
+
+    if [ -f "$shell_json" ] && have python3; then
+        if [ "$(python3 - "$shell_json" <<'PY' 2>/dev/null || true
+import json, shutil, sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(0)
+
+changed = False
+orpheus = data.get("orpheus")
+if isinstance(orpheus, dict):
+    layout = orpheus.get("layout")
+    if isinstance(layout, dict):
+        all_mods = []
+        for k in ("left", "center", "right"):
+            if isinstance(layout.get(k), list):
+                all_mods.extend(layout[k])
+        if "media" not in all_mods:
+            left = layout.get("left")
+            if isinstance(left, list):
+                left.append("media")
+            else:
+                layout["left"] = ["media"]
+            changed = True
+
+widgets = data.get("widgets")
+if isinstance(widgets, dict):
+    if widgets.get("media") is False:
+        widgets["media"] = True
+        changed = True
+    if "mpris" in widgets and widgets.get("mpris") is False:
+        widgets["mpris"] = True
+        changed = True
+
+if changed:
+    shutil.copy2(path, path + ".bak")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    print("CHANGED")
+PY
+)" = "CHANGED" ]; then
+            ryoku_changed=true
+            say "Added media widget to $shell_json (backup: $shell_json.bak)"
+        fi
+    fi
+
+    if [ -f "$scene_qml" ]; then
+        if grep -F -q 'isBitbarPlaying' "$scene_qml" 2>/dev/null; then
+            say "Ryoku Orpheus media click already wired to bitbar mini in $scene_qml"
+            bar_status=existing
+            return 0
+        fi
+        if ! have python3; then
+            warn "python3 not found; skipping Orpheus Scene.qml patch"
+            return 1
+        fi
+        cp -p -- "$scene_qml" "$scene_qml.bak" || return 1
+        if python3 - "$scene_qml" "$dest" <<'PY'
+import sys
+
+qml_path, bin_path = sys.argv[1], sys.argv[2]
+text = open(qml_path, "r", encoding="utf-8").read()
+
+helper = f'''    function isBitbarPlaying() {{
+        const p = Media.player;
+        if (!p || !Media.playing)
+            return false;
+        const id = String(p.identity || "").toLowerCase();
+        const dbus = String(p.dbusName || "").toLowerCase();
+        return id.indexOf("bitbar") !== -1 || dbus.indexOf("bitbar") !== -1;
+    }}
+
+    function launchBitbarMini(anchorItem) {{
+        const drop = anchorItem ? scene.ownerDropFor(anchorItem) : scene.voiceDrop;
+        const anchorX = drop.w > 0
+            ? Math.round(drop.x + drop.w / 2)
+            : Math.round(scene.fallbackOriginX + scene.fallbackOriginW / 2);
+        const barY = Math.max(0, Math.round(K.Style.barH + 2));
+        Quickshell.execDetached([
+            {bin_path!r}.replace(/'/g, '"'),
+            "mini",
+            "--x", String(anchorX),
+            "--y", String(barY),
+            "--screen-w", String(Math.max(1, Math.round(scene.width)))
+        ]);
+    }}
+
+    function toggleCard(key, anchorItem, args) {{'''
+
+# Replace cleanly using double-quoted JS string
+helper = helper.replace(repr(bin_path) + ".replace(/'/g, '\"')", '"' + bin_path.replace('"', '\\"') + '"')
+
+toggle_target = """    function toggleCard(key, anchorItem, args) {
+        const value = normalKey(key);
+        if (!scene.validCardKey(value))
+            return;
+        hoverOpenTimer.stop();"""
+
+toggle_repl = helper + """
+        const value = normalKey(key);
+        if (!scene.validCardKey(value))
+            return;
+        if (value === "media" && scene.isBitbarPlaying()) {
+            hoverOpenTimer.stop();
+            scene.closeCard();
+            scene.launchBitbarMini(anchorItem);
+            return;
+        }
+        hoverOpenTimer.stop();"""
+
+hover_target = """    function hoverCard(key, anchorItem, hovered) {
+        const value = normalKey(key);
+        if (!scene.validCardKey(value) || value === "tray")
+            return;"""
+
+hover_repl = """    function hoverCard(key, anchorItem, hovered) {
+        const value = normalKey(key);
+        if (!scene.validCardKey(value) || value === "tray")
+            return;
+        if (value === "media" && hovered && scene.isBitbarPlaying())
+            return;"""
+
+if toggle_target not in text or hover_target not in text:
+    sys.exit(1)
+
+text = text.replace(toggle_target, toggle_repl, 1).replace(hover_target, hover_repl, 1)
+with open(qml_path, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+        then
+            say "Patched Ryoku Orpheus bar in $scene_qml to open bitbar mini when BitBar plays (backup: $scene_qml.bak)"
+            bar_status=patched
+            return 0
+        else
+            cp -p -- "$scene_qml.bak" "$scene_qml" 2>/dev/null || true
+            warn "could not match Orpheus Scene.qml handlers cleanly; left $scene_qml unchanged"
+            return 1
+        fi
+    fi
+    if [ "$ryoku_changed" = true ]; then
+        bar_status=patched
+        return 0
+    fi
+    return 1
+}
+
+configure_bar() {
+    if [ "$bar_patch" = false ]; then
+        say "Skipped bar configuration (--no-bar-patch)."
+        bar_status=disabled
+        return 0
+    fi
+    config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
+    desktop_upper=$(printf '%s %s' "${XDG_CURRENT_DESKTOP:-}" "${XDG_SESSION_DESKTOP:-}" | tr '[:lower:]' '[:upper:]')
+
+    if [ -f "$config_home/quickshell/shell/modules/bar/barstyles/orpheus/Scene.qml" ] || [ -f "$config_home/ryoku/shell.json" ]; then
+        if patch_ryoku_orpheus "$config_home"; then
+            return 0
+        fi
+    fi
+
+    for wb_candidate in "$config_home/waybar/config.jsonc" "$config_home/waybar/config"; do
+        if [ -f "$wb_candidate" ]; then
+            if patch_waybar_config "$wb_candidate"; then
+                return 0
+            fi
+        fi
+    done
+
+    case "${KDE_FULL_SESSION:-}:$desktop_upper" in
+        true:*|*:*KDE*|*:*PLASMA*)
+            plasma_rc=$config_home/plasma-org.kde.plasma.desktop-appletsrc
+            if [ -f "$plasma_rc" ] && grep -E -q 'org\.kde\.plasma\.(mediacontroller|systemtray)' "$plasma_rc" 2>/dev/null; then
+                say "KDE Plasma Media Player (via MPRIS) detects BitBar automatically."
+                bar_status=mpris
+            else
+                say "KDE Plasma: add a Media Player widget in Panel Edit Mode for MPRIS, or run '$dest mini'."
+                bar_status=manual
+            fi
+            return 0
+            ;;
+    esac
+
+    bar_status=manual
+    return 0
+}
+
 configure_keybind() {
     if [ "$keybind_enabled" = false ]; then
         say "Skipped keybind setup (--no-keybind)."
@@ -1326,6 +1630,7 @@ install_binary() {
     fi
 
     configure_keybind
+    configure_bar
 
     if [ "$show_hints" = true ]; then
         say ""
@@ -1344,8 +1649,10 @@ install_binary() {
         else
             print_keybind_instructions
         fi
-        say ""
-        say "The installer did not edit your bar configuration."
+        if [ "$bar_status" = manual ]; then
+            say ""
+            say "Bar integration for custom shells: use '$dest bar --always --format json' (on-click: '$dest mini')."
+        fi
     fi
 }
 
