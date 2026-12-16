@@ -197,7 +197,7 @@ pub fn connect_api_key(
     };
     let username = validate_username(username)?;
     let token = validate_secret(api_key, "API key")?;
-    verify_api_key_at(http_client(), &base_url, &username, &token)?;
+    let username = verify_api_key_at(http_client(), &base_url, &username, &token)?;
     let cfg = ResonanceConfig {
         enabled: true,
         base_url: base_url.clone(),
@@ -213,34 +213,48 @@ pub fn connect_api_key(
     })
 }
 
-fn verify_api_key_at(client: &Client, base_url: &str, username: &str, token: &str) -> Result<(), String> {
+fn verify_api_key_at(client: &Client, base_url: &str, username: &str, token: &str) -> Result<String, String> {
+    // Check `/profile` rather than `/nowplaying` because Resonance returns 404 on `/nowplaying` when idle.
     let user_check = client
-        .get(format!("{base_url}/api/v1/users/{username}/nowplaying"))
+        .get(format!("{base_url}/api/v1/users/{username}/profile"))
         .send()
         .map_err(|_| format!("Could not reach Resonance server at {base_url}"))?;
-    if user_check.status().as_u16() == 404 {
+    let user_status = user_check.status().as_u16();
+    let user_body = user_check.text().unwrap_or_default();
+    if user_status == 404 {
         return Err(format!("Resonance user '@{username}' was not found"));
     }
+    if !(200..=299).contains(&user_status) {
+        return Err(problem_detail(
+            &user_body,
+            &format!("Resonance profile check failed (HTTP {user_status})"),
+        ));
+    }
+    let canonical_username = serde_json::from_str::<Value>(&user_body)
+        .ok()
+        .and_then(|v| v.get("username").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|u| validate_username(&u).ok())
+        .unwrap_or_else(|| username.to_owned());
 
     let auth_check = client
-        .get(format!("{base_url}/api/v1/users/{username}/sessions"))
+        .get(format!("{base_url}/api/v1/users/{canonical_username}/sessions"))
         .bearer_auth(token)
         .send()
         .map_err(|_| format!("Could not verify Resonance token with {base_url}"))?;
     let status = auth_check.status().as_u16();
     let body = auth_check.text().unwrap_or_default();
     match status {
-        200..=299 => Ok(()),
+        200..=299 => Ok(canonical_username),
         401 => Err("Resonance rejected this API key or session token (401 Unauthorized)".into()),
         403 => {
             if body.to_ascii_lowercase().contains("account") {
-                Err(format!("This key does not belong to '@{username}'"))
+                Err(format!("This key does not belong to '@{canonical_username}'"))
             } else {
                 // Scrobble-only scoped API keys may receive 403 on `/sessions` while still valid for `/nowplaying` and `/listens`.
-                Ok(())
+                Ok(canonical_username)
             }
         }
-        404 => Err(format!("Resonance user '@{username}' was not found")),
+        404 => Err(format!("Resonance user '@{canonical_username}' was not found")),
         code => Err(problem_detail(&body, &format!("Resonance check failed (HTTP {code})"))),
     }
 }
@@ -584,5 +598,62 @@ mod tests {
         assert!(recorded[1].contains("\"duration_ms\":210000"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn verify_api_key_uses_profile_and_handles_auth_outcomes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let lower = req.to_ascii_lowercase();
+                let (status, body) = match path {
+                    "/api/v1/users/aizen07/profile" | "/api/v1/users/Aizen07/profile" => (
+                        "200 OK",
+                        r#"{"username":"Aizen07","display_name":"Aizen"}"#.to_owned(),
+                    ),
+                    "/api/v1/users/missing/profile" => (
+                        "404 Not Found",
+                        r#"{"detail":"not found","status":404}"#.to_owned(),
+                    ),
+                    "/api/v1/users/Aizen07/sessions" => {
+                        if lower.contains("authorization: bearer rk_good") {
+                            ("200 OK", "[]".to_owned())
+                        } else if lower.contains("authorization: bearer rk_scoped") {
+                            ("403 Forbidden", r#"{"detail":"missing scope"}"#.to_owned())
+                        } else {
+                            ("401 Unauthorized", r#"{"detail":"invalid token"}"#.to_owned())
+                        }
+                    }
+                    _ => ("404 Not Found", r#"{"detail":"not found"}"#.to_owned()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let client = http_client();
+        let base_url = format!("http://{addr}");
+
+        // Canonicalizes username casing from /profile even when /nowplaying would have been 404.
+        assert_eq!(verify_api_key_at(client, &base_url, "aizen07", "rk_good").unwrap(), "Aizen07");
+        // Scoped API keys that get 403 (non-account mismatch) on /sessions still verify.
+        assert_eq!(verify_api_key_at(client, &base_url, "Aizen07", "rk_scoped").unwrap(), "Aizen07");
+        // Invalid keys fail cleanly.
+        assert!(verify_api_key_at(client, &base_url, "Aizen07", "rk_bad").is_err());
+        // Truly missing users fail on /profile.
+        let missing_err = verify_api_key_at(client, &base_url, "missing", "rk_good").unwrap_err();
+        assert!(missing_err.contains("was not found"), "{missing_err}");
+
+        handle.join().unwrap();
     }
 }
