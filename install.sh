@@ -231,12 +231,13 @@ uninstall_bitbar() {
         esac
     fi
     data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
-    desktop_file=$data_home/applications/bitbar-popup.desktop
-    if [ -f "$desktop_file" ] && grep -F -q 'bitbar popup' "$desktop_file" 2>/dev/null; then
-        rm -f -- "$desktop_file"
-        say "Removed $desktop_file"
-        removed=true
-    fi
+    for desktop_file in "$data_home/applications/bitbar-popup.desktop" "$data_home/applications/bitbar-mini.desktop"; do
+        if [ -f "$desktop_file" ] && grep -E -q 'bitbar (popup|mini)' "$desktop_file" 2>/dev/null; then
+            rm -f -- "$desktop_file"
+            say "Removed $desktop_file"
+            removed=true
+        fi
+    done
     if [ "$removed" = false ]; then
         say "Nothing to remove in $bin_dir"
     fi
@@ -1464,6 +1465,96 @@ PY
     return 1
 }
 
+patch_kde_plasma() {
+    config_home=$1
+    data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+    app_dir=$data_home/applications
+    mini_desktop=$app_dir/bitbar-mini.desktop
+    kglobal_rc=$config_home/kglobalshortcutsrc
+
+    mkdir -p -- "$app_dir" "$config_home" || return 1
+    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Mini\nComment=Open BitBar floating mini-player\nExec=%s mini\nIcon=multimedia-player\nCategories=AudioVideo;Audio;Player;\n' \
+        "$dest" > "$mini_desktop"; then
+        warn "could not write $mini_desktop; skipping KDE panel widget setup"
+        return 1
+    fi
+
+    # Register a Meta+Alt+M shortcut for BitBar Mini if free and kwriteconfig is present.
+    if ! [ -f "$kglobal_rc" ] || ! grep -F -q 'bitbar-mini.desktop' "$kglobal_rc" 2>/dev/null; then
+        if ! kde_chord_in_use "Meta+Alt+M" "$kglobal_rc" && ! grep -F -q 'Meta+Alt+M,' "$kglobal_rc" 2>/dev/null; then
+            if [ "${KDE_SESSION_VERSION:-}" != "5" ] && have kwriteconfig6; then
+                kwriteconfig6 --file "$kglobal_rc" --group "services" --group "bitbar-mini.desktop" \
+                    --key "_k_friendly_name" "BitBar Mini" 2>/dev/null || true
+                kwriteconfig6 --file "$kglobal_rc" --group "services" --group "bitbar-mini.desktop" \
+                    --key "_launch" "Meta+Alt+M,none,Launch BitBar Mini" 2>/dev/null || true
+                say "Added KDE shortcut (SUPER + ALT + M / Meta+Alt+M) for bitbar mini"
+            elif have kwriteconfig5; then
+                kwriteconfig5 --file "$kglobal_rc" --group "bitbar-mini.desktop" \
+                    --key "_k_friendly_name" "BitBar Mini" 2>/dev/null || true
+                kwriteconfig5 --file "$kglobal_rc" --group "bitbar-mini.desktop" \
+                    --key "_launch" "Meta+Alt+M,none,Launch BitBar Mini" 2>/dev/null || true
+                say "Added KDE shortcut (SUPER + ALT + M / Meta+Alt+M) for bitbar mini"
+            fi
+        fi
+    fi
+
+    # Escape path for Plasma evaluateScript JS string.
+    js_desktop=$(printf '%s' "$mini_desktop" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    kde_js="var pList = panels();
+if (pList.length > 0) {
+  var p = pList[0];
+  var widgets = p.widgets();
+  var hasBitbar = false;
+  var hasMedia = false;
+  for (var i = 0; i < widgets.length; i++) {
+    var w = widgets[i];
+    if (w.type === \"org.kde.plasma.icon\") {
+      w.currentConfigGroup = [\"General\"];
+      var url = String(w.readConfig(\"url\", \"\"));
+      if (url.indexOf(\"bitbar-mini\") !== -1) { hasBitbar = true; }
+    }
+    if (w.type === \"org.kde.plasma.mediacontroller\" || w.type === \"org.kde.plasma.systemtray\") {
+      hasMedia = true;
+    }
+  }
+  if (!hasMedia) {
+    p.addWidget(\"org.kde.plasma.mediacontroller\");
+  }
+  if (!hasBitbar) {
+    var icon = p.addWidget(\"org.kde.plasma.icon\");
+    icon.currentConfigGroup = [\"General\"];
+    icon.writeConfig(\"url\", \"file://${js_desktop}\");
+  }
+}"
+
+    plasma_ok=false
+    if have qdbus6 && qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$kde_js" >/dev/null 2>&1; then
+        plasma_ok=true
+    elif have qdbus && qdbus org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$kde_js" >/dev/null 2>&1; then
+        plasma_ok=true
+    elif have gdbus && gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
+        --method org.kde.PlasmaShell.evaluateScript "$kde_js" >/dev/null 2>&1; then
+        plasma_ok=true
+    fi
+
+    reload_kde_shortcuts >/dev/null 2>&1 || true
+
+    if [ "$plasma_ok" = true ]; then
+        say "Added BitBar Mini launcher (and ensured Media Player widget) on KDE Plasma panel."
+        bar_status=patched
+        return 0
+    fi
+    plasma_rc=$config_home/plasma-org.kde.plasma.desktop-appletsrc
+    if [ -f "$plasma_rc" ] && grep -E -q 'org\.kde\.plasma\.(mediacontroller|systemtray)' "$plasma_rc" 2>/dev/null; then
+        say "KDE Plasma Media Player (via MPRIS) is configured; installed $mini_desktop (run '$dest mini' or bind it in Panel Edit Mode)."
+        bar_status=mpris
+    else
+        say "Installed $mini_desktop; open KDE Panel Edit Mode to pin BitBar Mini or add Media Player (MPRIS), or run '$dest mini'."
+        bar_status=manual
+    fi
+    return 0
+}
+
 configure_bar() {
     if [ "$bar_patch" = false ]; then
         say "Skipped bar configuration (--no-bar-patch)."
@@ -1489,17 +1580,15 @@ configure_bar() {
 
     case "${KDE_FULL_SESSION:-}:$desktop_upper" in
         true:*|*:*KDE*|*:*PLASMA*)
-            plasma_rc=$config_home/plasma-org.kde.plasma.desktop-appletsrc
-            if [ -f "$plasma_rc" ] && grep -E -q 'org\.kde\.plasma\.(mediacontroller|systemtray)' "$plasma_rc" 2>/dev/null; then
-                say "KDE Plasma Media Player (via MPRIS) detects BitBar automatically."
-                bar_status=mpris
-            else
-                say "KDE Plasma: add a Media Player widget in Panel Edit Mode for MPRIS, or run '$dest mini'."
-                bar_status=manual
-            fi
+            patch_kde_plasma "$config_home"
             return 0
             ;;
     esac
+
+    if [ -f "$config_home/plasma-org.kde.plasma.desktop-appletsrc" ]; then
+        patch_kde_plasma "$config_home"
+        return 0
+    fi
 
     bar_status=manual
     return 0
