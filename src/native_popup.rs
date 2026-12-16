@@ -341,6 +341,7 @@ fn run_mode_inner(mode: PopupMode) -> Result<(Option<String>, Option<PathBuf>), 
         mode,
         width,
         height,
+        configured: false,
         exit: false,
         keyboard: None,
         pointer: None,
@@ -513,6 +514,7 @@ struct Spotlight {
     mode: PopupMode,
     width: u32,
     height: u32,
+    configured: bool,
     exit: bool,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -598,6 +600,7 @@ impl Spotlight {
     }
 
     fn redraw(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured { return; }
         self.height = self.desired_height();
         self.layer.set_size(self.width, self.height);
         self.viewport.set_destination(self.width as i32, self.height as i32);
@@ -1627,6 +1630,7 @@ impl LayerShellHandler for Spotlight {
     fn configure(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _layer: &LayerSurface, configure: LayerSurfaceConfigure, _serial: u32) {
         if configure.new_size.0 > 0 { self.width = configure.new_size.0; }
         if configure.new_size.1 > 0 { self.height = configure.new_size.1; }
+        self.configured = true;
         self.redraw(qh);
     }
 }
