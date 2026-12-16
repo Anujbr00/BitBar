@@ -1,6 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="BitBar">
   <title>BitBar</title>
-  <rect width="256" height="256" rx="56" fill="#D08A5A"/>
-  <path d="M92 72v112l82-56z" fill="#16171A"/>
-  <rect x="70" y="196" width="116" height="8" rx="4" fill="#16171A" opacity="0.55"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191B20"/>
+      <stop offset="100%" stop-color="#0E0F13"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="url(#bg)" stroke="#96F700" stroke-width="11"/>
+  <rect x="46" y="98" width="18" height="32" rx="9" fill="#96F700"/>
+  <rect x="82" y="76" width="18" height="54" rx="9" fill="#96F700"/>
+  <rect x="119" y="46" width="18" height="100" rx="9" fill="#96F700"/>
+  <rect x="156" y="76" width="18" height="54" rx="9" fill="#96F700"/>
+  <rect x="192" y="98" width="18" height="32" rx="9" fill="#96F700"/>
+  <line x1="16" y1="174" x2="240" y2="174" stroke="#96F700" stroke-width="4"/>
+  <circle cx="52" cy="204" r="10" fill="#96F700"/>
+  <rect x="86" y="198" width="106" height="12" rx="6" fill="#72757C"/>
 </svg>

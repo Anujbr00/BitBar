@@ -927,6 +927,16 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
             playlist::save(&request.query, &state.queue)?;
             state.status().map(Some)
         }),
+        "playlist-add" => with_state(state, |state| {
+            let track = request
+                .tracks
+                .first()
+                .cloned()
+                .or_else(|| state.current().cloned())
+                .ok_or_else(|| "nothing is playing to add".to_owned())?;
+            playlist::add_track(&request.query, &track)?;
+            state.status().map(Some)
+        }),
         "playlist-open" => with_state(state, |state| {
             let saved = playlist::load(&request.query)?;
             if saved.tracks.is_empty() { return Err("the saved playlist has no tracks".into()); }

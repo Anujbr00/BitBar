@@ -70,7 +70,7 @@ impl Settings {
     }
 
     pub fn normalize(mut self) -> Self {
-        if !matches!(self.theme.as_str(), "dark" | "light") { self.theme = default_theme(); }
+        if !matches!(self.theme.as_str(), "dark" | "light" | "glass") { self.theme = default_theme(); }
         if !QUALITY_MODES.contains(&self.quality.as_str()) { self.quality = default_quality(); }
         for gain in self.eq_gains.iter_mut().chain(self.eq_custom.iter_mut()) {
             *gain = (*gain).clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
@@ -95,16 +95,22 @@ impl Settings {
     }
 
     pub fn toggle_theme(&mut self) -> &'static str {
-        self.theme = if self.theme == "dark" { "light".into() } else { "dark".into() };
-        if self.theme == "dark" { "dark" } else { "light" }
+        let next = match self.theme.as_str() {
+            "dark" => "light",
+            "light" => "glass",
+            _ => "dark",
+        };
+        self.theme = next.into();
+        next
     }
 
     pub fn set_theme(&mut self, value: &str) -> Result<&'static str, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "dark" => { self.theme = "dark".into(); Ok("dark") }
             "light" => { self.theme = "light".into(); Ok("light") }
-            "toggle" | "next" | "" => Ok(self.toggle_theme()),
-            _ => Err("theme must be dark, light or toggle".into()),
+            "glass" | "liquid" | "liquid-glass" | "liquid_glass" => { self.theme = "glass".into(); Ok("glass") }
+            "toggle" | "next" | "cycle" | "" => Ok(self.toggle_theme()),
+            _ => Err("theme must be dark, light, glass or toggle".into()),
         }
     }
 
@@ -219,7 +225,9 @@ mod tests {
         assert_eq!(settings.set_quality("auto").unwrap(), "auto");
         assert!(settings.set_quality("ultra").is_err());
         assert_eq!(settings.set_theme("toggle").unwrap(), "light");
+        assert_eq!(settings.set_theme("toggle").unwrap(), "glass");
         assert_eq!(settings.set_theme("toggle").unwrap(), "dark");
+        assert_eq!(settings.set_theme("liquid-glass").unwrap(), "glass");
         assert!(settings.set_theme("neon").is_err());
     }
 

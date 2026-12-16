@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Generate the BitBar wordmark and product-page hero images.
+"""Generate the BitBar logo, wordmarks, and redesigned product-page hero images.
 
-The colours mirror the native surfaces in src/ui.rs. Run this from the repo root:
+The colours and surfaces mirror `DESIGN.md` / `src/ui.rs` plus the lime-green BitBar mark.
+Run from the repo root:
 
     python3 assets/generate.py
-
-It needs Pillow and fontTools, Inter, and JetBrains Mono Nerd Font. The generated
-files are checked in; this script is here so the assets can be reproduced and
-reviewed instead of being opaque binaries.
 """
 
 from __future__ import annotations
@@ -22,12 +19,15 @@ from fontTools.varLib.instancer import instantiateVariableFont
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parent
-S = 2  # Draw at 2x and downsample for clean edges.
+S = 2
 W, H = 1600, 900
 
 INTER = "/usr/share/fonts/inter/Inter.ttc"
 INTER_VARIABLE = "/usr/share/fonts/inter/InterVariable.ttf"
 MONO = "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf"
+
+BRAND_LIME = "#96F700"
+BRAND_LIME_LIGHT = "#4D8A00"
 
 DARK = {
     "background": "#16171A",
@@ -40,29 +40,31 @@ DARK = {
     "text": "#E8E6E3",
     "dim": "#8B8E94",
     "muted": "#6D7077",
-    "accent": "#D08A5A",
-    "accent_soft": "#3A2A22",
+    "accent": "#C9C4B8",
+    "accent_on": "#1E2024",
+    "brand": BRAND_LIME,
     "error": "#D9573F",
-    "glow": "#D08A5A",
+    "glow": "#96F700",
     "grid": "#FFFFFF",
 }
 
 LIGHT = {
-    "background": "#F3F4F6",
-    "surface": "#FFFFFF",
-    "elevated": "#F8F9FA",
-    "hover": "#EAECEF",
-    "selected": "#E2E5EA",
-    "border": "#D5D8DF",
-    "border_strong": "#B7BCC6",
-    "text": "#16181D",
-    "dim": "#626773",
-    "muted": "#8B8E94",
-    "accent": "#B55F3C",
-    "accent_soft": "#F1DED5",
-    "error": "#C44932",
-    "glow": "#E8B99F",
-    "grid": "#16181D",
+    "background": "#E8E6E1",
+    "surface": "#FAF9F6",
+    "elevated": "#F2F0EB",
+    "hover": "#EFEDE8",
+    "selected": "#EAE7E0",
+    "border": "#DCD9D2",
+    "border_strong": "#C2BEB5",
+    "text": "#1B1A18",
+    "dim": "#55524C",
+    "muted": "#767268",
+    "accent": "#7E5F2A",
+    "accent_on": "#FAF9F6",
+    "brand": BRAND_LIME_LIGHT,
+    "error": "#B23A22",
+    "glow": "#D4C8A8",
+    "grid": "#1B1A18",
 }
 
 FONT_CACHE: dict[tuple[str, int, int], ImageFont.FreeTypeFont] = {}
@@ -127,27 +129,21 @@ def shadow(base: Image.Image, box, radius, blur=18, alpha=80):
 
 
 def background(theme: dict[str, str]) -> Image.Image:
-    image = Image.new("RGB", (W * S, H * S), theme["background"])
-    # A quiet vertical wash keeps the page from looking like a flat swatch.
     wash = Image.new("RGB", (1, H * S))
-    top = mix(theme["background"], theme["surface"], 0.42)
+    top = mix(theme["background"], theme["surface"], 0.40)
     for y in range(H * S):
         t = y / max(1, H * S - 1)
-        color = mix(
-            "#%02X%02X%02X" % top,
-            theme["background"],
-            0.45 + 0.55 * t,
-        )
+        color = mix("#%02X%02X%02X" % top, theme["background"], 0.45 + 0.55 * t)
         wash.putpixel((0, y), color)
     image = wash.resize((W * S, H * S), Image.Resampling.BILINEAR)
 
     glow = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
     glow_draw = ImageDraw.Draw(glow)
     glow_draw.ellipse(
-        [sc(720), sc(-220), sc(1780), sc(980)],
-        fill=rgba(theme["glow"], 34 if theme is DARK else 46),
+        [sc(800), sc(-180), sc(1780), sc(860)],
+        fill=rgba(theme["glow"], 18 if theme is DARK else 44),
     )
-    glow = glow.filter(ImageFilter.GaussianBlur(sc(150)))
+    glow = glow.filter(ImageFilter.GaussianBlur(sc(160)))
     image = Image.alpha_composite(image.convert("RGBA"), glow).convert("RGB")
 
     grid = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
@@ -159,8 +155,7 @@ def background(theme: dict[str, str]) -> Image.Image:
     return Image.alpha_composite(image.convert("RGBA"), grid).convert("RGB")
 
 
-def cover(theme: dict[str, str], size: int, variant: int = 0) -> Image.Image:
-    """A small, warm geometric cover used by the mock surfaces."""
+def cover(size: int, variant: int = 0) -> Image.Image:
     pixels = max(2, sc(size))
     image = Image.new("RGB", (pixels, pixels))
     draw = ImageDraw.Draw(image)
@@ -168,220 +163,258 @@ def cover(theme: dict[str, str], size: int, variant: int = 0) -> Image.Image:
         ("#E09A67", "#8B3F2C", "#F6E7D6"),
         ("#C7A36A", "#4F5C52", "#F2E7D4"),
         ("#B86D58", "#4A3038", "#F4DFD2"),
+        ("#7C9BB0", "#2E3A46", "#E5EEF4"),
+        ("#A688B0", "#3D2B4A", "#EFE4F2"),
+        ("#94A879", "#3B4A2E", "#ECF2E4"),
     ]
     top, bottom, cream = palettes[variant % len(palettes)]
     for y in range(pixels):
         t = y / max(1, pixels - 1)
         draw.line([(0, y), (pixels, y)], fill=mix(top, bottom, t))
-    # Two overlapping circles and a diagonal cut make the art read at 58px.
-    draw.ellipse(
-        [pixels * 0.52, -pixels * 0.10, pixels * 1.20, pixels * 0.58],
-        fill=mix(cream, top, 0.15),
-    )
-    draw.ellipse(
-        [-pixels * 0.30, pixels * 0.52, pixels * 0.44, pixels * 1.26],
-        fill=mix(bottom, cream, 0.18),
-    )
-    draw.line(
-        [(pixels * 0.12, pixels * 0.84), (pixels * 0.88, pixels * 0.16)],
-        fill=mix(cream, top, 0.05),
-        width=max(2, int(pixels * 0.035)),
-    )
-    draw.ellipse(
-        [pixels * 0.72, pixels * 0.70, pixels * 0.86, pixels * 0.84],
-        fill=cream,
-    )
+    draw.ellipse([pixels * 0.52, -pixels * 0.10, pixels * 1.20, pixels * 0.58], fill=mix(cream, top, 0.15))
+    draw.ellipse([-pixels * 0.30, pixels * 0.52, pixels * 0.44, pixels * 1.26], fill=mix(bottom, cream, 0.18))
+    draw.line([(pixels * 0.12, pixels * 0.84), (pixels * 0.88, pixels * 0.16)], fill=mix(cream, top, 0.05), width=max(2, int(pixels * 0.035)))
+    draw.ellipse([pixels * 0.72, pixels * 0.70, pixels * 0.86, pixels * 0.84], fill=cream)
+    return image
+
+
+def paste_rounded_cover(base: Image.Image, xy, size: int, radius: int, variant: int = 0):
+    art = cover(size, variant)
+    pixels = art.size[0]
     mask = Image.new("L", (pixels, pixels), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        [0, 0, pixels - 1, pixels - 1],
-        radius=max(2, int(pixels * 0.12)),
-        fill=255,
-    )
-    out = Image.new("RGBA", (pixels, pixels), (0, 0, 0, 0))
-    out.paste(image, (0, 0), mask)
-    return out
-
-
-def paste_cover(base: Image.Image, xy, size, theme, variant=0):
-    art = cover(theme, size, variant)
-    base.paste(art, (sc(xy[0]), sc(xy[1])), art)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, pixels - 1, pixels - 1], radius=max(1, sc(radius)), fill=255)
+    base.paste(art, (sc(xy[0]), sc(xy[1])), mask)
 
 
 def icon(draw: ImageDraw.ImageDraw, kind: str, xy, size, color, width=1.6):
-    """Small monochrome transport glyphs, close to src/ui.rs."""
     x, y = xy
     s = size
     w = max(1, sc(width))
-    if kind == "search":
-        r = s * 0.34
-        draw.ellipse(
-            [sc(x + s * 0.10), sc(y + s * 0.10), sc(x + s * 0.10 + 2 * r), sc(y + s * 0.10 + 2 * r)],
-            outline=color,
-            width=w,
-        )
-        line(draw, [(x + s * 0.58, y + s * 0.58), (x + s * 0.90, y + s * 0.90)], color, width)
-    elif kind == "play":
+    if kind == "play":
         draw.polygon(
-            [(sc(x + s * 0.28), sc(y + s * 0.16)), (sc(x + s * 0.28), sc(y + s * 0.84)), (sc(x + s * 0.84), sc(y + s * 0.50))],
+            [(sc(x + s * 0.28), sc(y + s * 0.18)), (sc(x + s * 0.28), sc(y + s * 0.82)), (sc(x + s * 0.80), sc(y + s * 0.50))],
             fill=color,
         )
     elif kind == "pause":
         rounded(draw, (x + s * 0.28, y + s * 0.18, x + s * 0.42, y + s * 0.82), s * 0.04, fill=color)
         rounded(draw, (x + s * 0.58, y + s * 0.18, x + s * 0.72, y + s * 0.82), s * 0.04, fill=color)
     elif kind == "prev":
-        rounded(draw, (x + s * 0.22, y + s * 0.18, x + s * 0.29, y + s * 0.82), s * 0.02, fill=color)
+        rounded(draw, (x + s * 0.18, y + s * 0.18, x + s * 0.29, y + s * 0.82), s * 0.02, fill=color)
         draw.polygon(
-            [(sc(x + s * 0.78), sc(y + s * 0.18)), (sc(x + s * 0.78), sc(y + s * 0.82)), (sc(x + s * 0.34), sc(y + s * 0.50))],
+            [(sc(x + s * 0.82), sc(y + s * 0.18)), (sc(x + s * 0.82), sc(y + s * 0.82)), (sc(x + s * 0.34), sc(y + s * 0.50))],
             fill=color,
         )
     elif kind == "next":
-        rounded(draw, (x + s * 0.71, y + s * 0.18, x + s * 0.78, y + s * 0.82), s * 0.02, fill=color)
+        rounded(draw, (x + s * 0.71, y + s * 0.18, x + s * 0.82, y + s * 0.82), s * 0.02, fill=color)
         draw.polygon(
-            [(sc(x + s * 0.22), sc(y + s * 0.18)), (sc(x + s * 0.22), sc(y + s * 0.82)), (sc(x + s * 0.66), sc(y + s * 0.50))],
+            [(sc(x + s * 0.18), sc(y + s * 0.18)), (sc(x + s * 0.18), sc(y + s * 0.82)), (sc(x + s * 0.66), sc(y + s * 0.50))],
             fill=color,
         )
-    elif kind == "close":
-        line(draw, [(x + s * 0.28, y + s * 0.28), (x + s * 0.72, y + s * 0.72)], color, width)
-        line(draw, [(x + s * 0.72, y + s * 0.28), (x + s * 0.28, y + s * 0.72)], color, width)
     elif kind == "volume":
         draw.polygon(
-            [(sc(x + s * 0.12), sc(y + s * 0.38)), (sc(x + s * 0.30), sc(y + s * 0.38)), (sc(x + s * 0.54), sc(y + s * 0.18)), (sc(x + s * 0.54), sc(y + s * 0.82)), (sc(x + s * 0.30), sc(y + s * 0.62)), (sc(x + s * 0.12), sc(y + s * 0.62))],
+            [(sc(x + s * 0.14), sc(y + s * 0.38)), (sc(x + s * 0.30), sc(y + s * 0.38)), (sc(x + s * 0.52), sc(y + s * 0.20)), (sc(x + s * 0.52), sc(y + s * 0.80)), (sc(x + s * 0.30), sc(y + s * 0.62)), (sc(x + s * 0.14), sc(y + s * 0.62))],
             fill=color,
         )
-        draw.arc([sc(x + s * 0.44), sc(y + s * 0.24), sc(x + s * 0.86), sc(y + s * 0.76)], -55, 55, fill=color, width=w)
+        draw.arc([sc(x + s * 0.44), sc(y + s * 0.26), sc(x + s * 0.84), sc(y + s * 0.74)], -55, 55, fill=color, width=w)
     elif kind == "shuffle":
         line(draw, [(x + s * 0.18, y + s * 0.26), (x + s * 0.42, y + s * 0.26), (x + s * 0.78, y + s * 0.74)], color, width)
         line(draw, [(x + s * 0.18, y + s * 0.74), (x + s * 0.42, y + s * 0.74), (x + s * 0.78, y + s * 0.26)], color, width)
     elif kind == "repeat":
         line(draw, [(x + s * 0.20, y + s * 0.30), (x + s * 0.76, y + s * 0.30), (x + s * 0.76, y + s * 0.52)], color, width)
         line(draw, [(x + s * 0.80, y + s * 0.70), (x + s * 0.24, y + s * 0.70), (x + s * 0.24, y + s * 0.48)], color, width)
-    elif kind == "note":
-        rounded(draw, (x + s * 0.18, y + s * 0.62, x + s * 0.38, y + s * 0.82), s * 0.08, fill=color)
-        rounded(draw, (x + s * 0.62, y + s * 0.54, x + s * 0.82, y + s * 0.74), s * 0.08, fill=color)
-        line(draw, [(x + s * 0.37, y + s * 0.72), (x + s * 0.37, y + s * 0.30), (x + s * 0.81, y + s * 0.22), (x + s * 0.81, y + s * 0.64)], color, width)
+    elif kind == "plus":
+        line(draw, [(x + s * 0.50, y + s * 0.20), (x + s * 0.50, y + s * 0.80)], color, width)
+        line(draw, [(x + s * 0.20, y + s * 0.50), (x + s * 0.80, y + s * 0.50)], color, width)
+
+
+def draw_brand_mark(draw: ImageDraw.ImageDraw, x: float, y: float, size: float, fg: str, fill_bg: str):
+    """Draw the new rounded-square equalizer + player bar icon mark."""
+    s = size
+    sw = max(1.5, s * 0.045)
+    rounded(draw, (x, y, x + s, y + s), s * 0.21, fill=fill_bg, outline=fg, width=sw)
+    bars = [
+        (0.20, 0.40, 0.07, 0.14),
+        (0.33, 0.32, 0.07, 0.22),
+        (0.465, 0.19, 0.07, 0.41),
+        (0.60, 0.32, 0.07, 0.22),
+        (0.73, 0.40, 0.07, 0.14),
+    ]
+    for bx, by, bw, bh in bars:
+        rounded(draw, (x + bx * s, y + by * s, x + (bx + bw) * s, y + (by + bh) * s), bw * s * 0.45, fill=fg)
+    line(draw, [(x + sw * 0.6, y + s * 0.70), (x + s - sw * 0.6, y + s * 0.70)], fg, width=max(1.0, s * 0.018))
+    dot_r = s * 0.042
+    dot_cx, dot_cy = x + s * 0.21, y + s * 0.82
+    draw.ellipse([sc(dot_cx - dot_r), sc(dot_cy - dot_r), sc(dot_cx + dot_r), sc(dot_cy + dot_r)], fill=fg)
+    rounded(draw, (x + s * 0.34, y + s * 0.795, x + s * 0.76, y + s * 0.845), s * 0.025, fill="#72757C")
 
 
 def draw_search_popup(base: Image.Image, theme: dict[str, str]):
-    x, y, w, h = 1010, 85, 430, 690
-    base = shadow(base, (x, y, x + w, y + h), 14, blur=26, alpha=96 if theme is DARK else 36)
+    # Redesigned 560px search popup (`DESIGN.md` 5.1-5.3, radius 16, 46px field, 6 x 44px rows + 26px footer)
+    x, y, w, h = 950, 74, 560, 339
+    base = shadow(base, (x, y, x + w, y + h), 16, blur=24, alpha=105 if theme is DARK else 36)
     draw = ImageDraw.Draw(base)
-    rounded(draw, (x, y, x + w, y + h), 14, fill=theme["surface"], outline=theme["border"], width=1)
+    rounded(draw, (x, y, x + w, y + h), 16, fill=theme["surface"], outline=theme["border"], width=1)
 
-    ui = font(INTER, 20, 0)
-    ui_medium = font(INTER, 20, 10)
-    ui_semibold = font(INTER, 20, 12)
-    ui_small = font(INTER, 13, 0)
-    ui_tiny = font(INTER, 10, 0)
-    mono = font(MONO, 9, 0)
-    mono_tiny = font(MONO, 8, 0)
+    ui_14 = font(INTER, 14, 0)
+    ui_12 = font(INTER, 12, 0)
+    mono_11 = font(MONO, 11, 0)
+    mono_10 = font(MONO, 10, 0)
 
-    # Search field
-    rounded(draw, (x + 1, y + 1, x + w - 1, y + 64), 13, fill=theme["elevated"])
-    icon(draw, "search", (x + 18, y + 20), 22, theme["dim"], 1.5)
-    text(draw, (x + 54, y + 20), "night drive", ui, theme["text"])
-    caret_x = x + 54 + measure(ui, "night drive") + 2
-    draw.rectangle([sc(caret_x), sc(y + 18), sc(caret_x) + max(1, sc(1.4)), sc(y + 48)], fill=theme["accent"])
-    line(draw, [(x + 1, y + 64), (x + w - 1, y + 64)], theme["border"], 1)
+    # Top field (46 tall): typed "night" + caret + ghost " drive" + hints
+    text(draw, (x + 12, y + 17), "night", ui_14, theme["text"])
+    qw = measure(ui_14, "night")
+    caret_x = x + 12 + qw + 2
+    draw.rectangle([sc(caret_x), sc(y + 16), sc(caret_x) + max(1, sc(1.5)), sc(y + 32)], fill=theme["accent"])
+    ghost_col = mix(theme["surface"], theme["text"], 0.45 if theme is DARK else 0.55)
+    text(draw, (caret_x + 3.5, y + 17), " drive", ui_14, ghost_col)
 
-    text(draw, (x + 18, y + 82), "Top result", ui_tiny, theme["dim"])
-    card = (x + 14, y + 98, x + w - 14, y + 186)
-    rounded(draw, card, 9, fill=theme["elevated"], outline=theme["accent"], width=1)
-    paste_cover(base, (card[0] + 10, card[1] + 10), 68, theme, 0)
-    text(draw, (card[0] + 92, card[1] + 16), "Night Drive", ui_semibold, theme["text"])
-    text(draw, (card[0] + 92, card[1] + 42), "Aster", ui_small, theme["dim"])
-    text(draw, (card[0] + 92, card[1] + 62), "Slow Motion", ui_tiny, theme["muted"])
-    text(draw, (card[2] - 18, card[1] + 22), "3:48", mono, theme["muted"], anchor="ra")
+    hints = [("tab", "accept"), ("enter", "play"), ("/", "commands"), ("esc", "close")]
+    hx = x + w - 12
+    # Compute hints left to right first
+    hint_spans = [(measure(mono_10, k), measure(mono_10, l)) for k, l in hints]
+    total_hw = sum(kw + 4 + lw for kw, lw in hint_spans) + 14 * (len(hints) - 1)
+    start_hx = hx - total_hw
+    line(draw, [(start_hx - 14, y + 15), (start_hx - 14, y + 31)], theme["border_strong"], 1)
+    cx = start_hx
+    for (k, l), (kw, lw) in zip(hints, hint_spans):
+        text(draw, (cx, y + 19), k, mono_10, theme["dim"])
+        text(draw, (cx + kw + 4, y + 19), l, mono_10, theme["muted"])
+        cx += kw + 4 + lw + 14
 
-    text(draw, (x + 18, y + 206), "Songs", ui_tiny, theme["dim"])
+    line(draw, [(x + 1, y + 47), (x + w - 1, y + 47)], theme["border"], 1)
+
     rows = [
-        ("Night Drive", "Aster", "3:48", 0),
-        ("Slow Motion", "Aster", "4:12", 1),
-        ("Afterglow", "Lumen", "3:27", 2),
-        ("Coastline", "Vela", "2:58", 0),
-        ("Low Tide", "Aster", "4:05", 1),
-        ("Paper Planes", "Mira", "3:34", 2),
-        ("Static Bloom", "Night Archive", "3:16", 0),
+        ("Night Drive", "Aster", "Slow Motion", "3:48", 0),
+        ("Night Drive (Live)", "Aster", "Session Tape", "4:12", 1),
+        ("Afterglow", "Lumen", "Late Hours", "3:27", 2),
+        ("Coastline", "Vela", "Coastline - Single", "2:58", 3),
+        ("Low Tide", "Aster", "Slow Motion", "4:05", 4),
+        ("Static Bloom", "Night Archive", "Tapes", "3:16", 5),
     ]
-    row_y = y + 226
-    for index, (title, artist, duration, variant) in enumerate(rows):
-        top = row_y + index * 52
-        if index == 0:
-            rounded(draw, (x + 8, top - 7, x + w - 8, top + 39), 7, fill=theme["hover"])
-        icon(draw, "note", (x + 22, top + 4), 14, theme["muted"], 1.2)
-        text(draw, (x + 48, top + 1), title, ui_medium, theme["text"] if index == 0 else theme["text"])
-        label = f"{title} — {artist}"
-        # Draw the artist after the title in the same line, dimmer.
-        title_width = measure(ui_medium, title)
-        text(draw, (x + 48 + title_width + 6, top + 2), f"— {artist}", ui_small, theme["dim"])
-        text(draw, (x + w - 20, top + 2), duration, mono_tiny, theme["muted"], anchor="ra")
-        if index < len(rows) - 1:
-            line(draw, [(x + 48, top + 46), (x + w - 18, top + 46)], theme["border"], 1)
+    list_y = y + 48
+    for idx, (title, artist, album, dur, var) in enumerate(rows):
+        ry = list_y + idx * 44
+        sel = idx == 0
+        if sel:
+            draw.rectangle([sc(x + 1), sc(ry), sc(x + w - 1), sc(ry + 44)], fill=theme["selected"])
+        paste_rounded_cover(base, (x + 12, ry + 6), 32, 4, var)
+        rounded(draw, (x + 12, ry + 6, x + 44, ry + 38), 4, outline=theme["border"], width=1)
+        mx = x + 54
+        text(draw, (mx, ry + 15), title, ui_14, theme["text"] if sel else theme["dim"])
+        tw = measure(ui_14, title)
+        text(draw, (mx + tw + 6, ry + 16), "·", ui_12, theme["border_strong"])
+        aw_off = mx + tw + 16
+        text(draw, (aw_off, ry + 16), artist, ui_12, theme["dim"] if sel else theme["muted"])
+        aw = measure(ui_12, artist)
+        text(draw, (aw_off + aw + 6, ry + 16), "·", ui_12, theme["border_strong"])
+        text(draw, (aw_off + aw + 16, ry + 16), album, ui_12, theme["muted"])
+        text(draw, (x + w - 16, ry + 17), dur, mono_11, theme["dim"] if sel else theme["muted"], anchor="ra")
 
-    # Footer
-    line(draw, [(x + 1, y + h - 78), (x + w - 1, y + h - 78)], theme["border"], 1)
-    text(draw, (x + 18, y + h - 56), "ENTER PLAY", mono_tiny, theme["dim"])
-    text(draw, (x + 118, y + h - 56), "SHIFT+ENTER QUEUE", mono_tiny, theme["dim"])
-    text(draw, (x + 18, y + h - 32), "↑↓ NAV", mono_tiny, theme["dim"])
-    text(draw, (x + 88, y + h - 32), "/ COMMANDS", mono_tiny, theme["accent"])
-    text(draw, (x + 194, y + h - 32), "ESC CLOSE", mono_tiny, theme["dim"])
+    # 2px scrollbar
+    rounded(draw, (x + w - 6, list_y + 6, x + w - 4, list_y + 258), 1, fill=theme["border"])
+    rounded(draw, (x + w - 6, list_y + 6, x + w - 4, list_y + 107), 1, fill=theme["muted"])
+
+    # Footer 26 tall
+    foot_y = list_y + 264
+    line(draw, [(x + 1, foot_y), (x + w - 1, foot_y)], theme["border"], 1)
+    text(draw, (x + w / 2, foot_y + 8), "9 more", mono_10, theme["muted"], anchor="ma")
     return base
 
 
 def draw_mini(base: Image.Image, theme: dict[str, str]):
-    x, y, w, h = 90, 390, 360, 288
-    base = shadow(base, (x, y, x + w, y + h), 12, blur=20, alpha=88 if theme is DARK else 30)
+    # Redesigned 360px circular vinyl disc mini-player with Playlists `+` drawer (475 tall)
+    x, y, w, h = 500, 355, 360, 475
+    base = shadow(base, (x, y, x + w, y + h), 8, blur=18, alpha=88 if theme is DARK else 28)
     draw = ImageDraw.Draw(base)
-    rounded(draw, (x, y, x + w, y + h), 12, fill=theme["surface"], outline=theme["border"], width=1)
+    rounded(draw, (x, y, x + w, y + h), 8, fill=theme["surface"], outline=theme["border"], width=1)
 
-    ui = font(INTER, 15, 0)
-    ui_small = font(INTER, 11, 0)
-    ui_tiny = font(INTER, 10, 0)
-    mono = font(MONO, 8, 0)
-    paste_cover(base, (x + 12, y + 12), 58, theme, 1)
-    rounded(draw, (x + 12, y + 12, x + 70, y + 70), 8, outline=theme["border"], width=1)
-    text(draw, (x + 82, y + 14), "Night Drive", ui, theme["text"])
-    text(draw, (x + 82, y + 36), "Aster", ui_small, theme["dim"])
-    text(draw, (x + 82, y + 54), "Slow Motion", ui_tiny, theme["muted"])
-    icon(draw, "close", (x + w - 26, y + 8), 14, theme["dim"], 1.2)
+    ui_15 = font(INTER, 15, 0)
+    ui_11 = font(INTER, 11, 0)
+    ui_10 = font(INTER, 10, 0)
+    ui_95 = font(INTER, 9, 0)
+    mono_10 = font(MONO, 10, 0)
+    mono_9 = font(MONO, 9, 0)
+    mono_75 = font(MONO, 8, 0)
 
-    text(draw, (x + 14, y + 76), "1:12", mono, theme["dim"])
-    text(draw, (x + w - 14, y + 76), "3:48", mono, theme["dim"], anchor="ra")
-    line(draw, [(x + 14, y + 93), (x + w - 14, y + 93)], theme["border_strong"], 2)
-    line(draw, [(x + 14, y + 93), (x + 14 + (w - 28) * 0.32, y + 93)], theme["accent"], 2)
-    draw.ellipse(
-        [sc(x + 14 + (w - 28) * 0.32 - 4), sc(y + 89), sc(x + 14 + (w - 28) * 0.32 + 4), sc(y + 97)],
-        fill=theme["accent"],
-    )
+    # 120px vinyl disc centered
+    disc_cx, disc_cy = x + 180, y + 71
+    paste_rounded_cover(base, (disc_cx - 60, disc_cy - 60), 120, 60, 0)
+    draw.ellipse([sc(disc_cx - 22), sc(disc_cy - 22), sc(disc_cx + 22), sc(disc_cy + 22)], outline=theme["border_strong"], width=max(1, sc(1)))
+    draw.ellipse([sc(disc_cx - 60), sc(disc_cy - 60), sc(disc_cx + 60), sc(disc_cy + 60)], outline=theme["border"], width=max(1, sc(1)))
+    draw.ellipse([sc(disc_cx - 7), sc(disc_cy - 7), sc(disc_cx + 7), sc(disc_cy + 7)], fill=theme["surface"], outline=theme["border_strong"], width=max(1, sc(1)))
 
-    center_y = y + 119
-    icon(draw, "prev", (x + w / 2 - 54, center_y - 13), 26, theme["dim"], 1.5)
-    draw.ellipse([sc(x + w / 2 - 17), sc(center_y - 17), sc(x + w / 2 + 17), sc(center_y + 17)], outline=theme["border_strong"], width=max(1, sc(1)))
-    icon(draw, "pause", (x + w / 2 - 12, center_y - 12), 24, theme["text"], 1.5)
-    icon(draw, "next", (x + w / 2 + 28, center_y - 13), 26, theme["dim"], 1.5)
-    icon(draw, "shuffle", (x + w - 76, center_y - 12), 24, theme["dim"], 1.4)
-    icon(draw, "repeat", (x + w - 42, center_y - 12), 24, theme["dim"], 1.4)
+    # Metadata centered
+    text(draw, (disc_cx, y + 140), "Night Drive", ui_15, theme["text"], anchor="ma")
+    text(draw, (disc_cx, y + 159), "Aster", ui_11, theme["dim"], anchor="ma")
+    text(draw, (disc_cx, y + 174), "Slow Motion", ui_10, theme["muted"], anchor="ma")
 
-    icon(draw, "volume", (x + 13, y + 144), 15, theme["dim"], 1.2)
-    line(draw, [(x + 40, y + 151), (x + w - 54, y + 151)], theme["border_strong"], 2)
-    line(draw, [(x + 40, y + 151), (x + 40 + (w - 94) * 0.62, y + 151)], theme["accent"], 2)
-    draw.rectangle([sc(x + 40 + (w - 94) * 0.62), sc(y + 146), sc(x + 42 + (w - 94) * 0.62), sc(y + 156)], fill=theme["text"])
-    text(draw, (x + w - 14, y + 145), "62%", mono, theme["dim"], anchor="ra")
+    # Scrub row
+    text(draw, (x + 14, y + 193), "1:12", mono_10, theme["dim"])
+    text(draw, (x + w - 14, y + 193), "3:48", mono_10, theme["dim"], anchor="ra")
+    line(draw, [(x + 48, y + 198), (x + w - 48, y + 198)], theme["border_strong"], 2)
+    fill_end = x + 48 + (w - 96) * 0.34
+    line(draw, [(x + 48, y + 198), (fill_end, y + 198)], theme["accent"], 2)
+    draw.ellipse([sc(fill_end - 4), sc(y + 194), sc(fill_end + 4), sc(y + 202)], fill=theme["accent"])
 
-    line(draw, [(x + 1, y + 164), (x + w - 1, y + 164)], theme["border"], 1)
-    text(draw, (x + 14, y + 172), "Up next", ui_tiny, theme["dim"])
-    text(draw, (x + w - 14, y + 172), "3 queued", mono, theme["muted"], anchor="ra")
-    queue = [
-        ("1", "Afterglow — Lumen", "3:27"),
-        ("2", "Coastline — Vela", "2:58"),
-        ("3", "Low Tide — Aster", "4:05"),
+    # Transport centres [68, 137, 180, 223, 293]
+    cy = y + 229
+    icon(draw, "shuffle", (x + 68 - 7.5, cy - 7.5), 15, theme["muted"], 1.3)
+    icon(draw, "prev", (x + 137 - 9, cy - 9), 18, theme["dim"], 1.5)
+    draw.ellipse([sc(x + 180 - 17), sc(cy - 17), sc(x + 180 + 17), sc(cy + 17)], outline=theme["border_strong"], width=max(1, sc(1)))
+    icon(draw, "pause", (x + 180 - 7.5, cy - 7.5), 15, theme["text"], 1.5)
+    icon(draw, "next", (x + 223 - 9, cy - 9), 18, theme["dim"], 1.5)
+    icon(draw, "repeat", (x + 293 - 7.5, cy - 7.5), 15, theme["accent"], 1.3)
+
+    # Volume row
+    icon(draw, "volume", (x + 14, y + 253), 15, theme["dim"], 1.2)
+    vx0, vx1 = x + 39, x + w - 52
+    line(draw, [(vx0, y + 260), (vx1, y + 260)], theme["border_strong"], 2)
+    vfill = vx0 + (vx1 - vx0) * 0.77
+    line(draw, [(vx0, y + 260), (vfill, y + 260)], theme["accent"], 2)
+    draw.rectangle([sc(vfill - 1), sc(y + 255), sc(vfill + 1), sc(y + 265)], fill=theme["text"])
+    text(draw, (x + w - 14, y + 255), "100%", mono_10, theme["dim"], anchor="ra")
+
+    # Tabs (88 / 88 / 88 / 58)
+    tabs = [(10, 88, "Queue (7)", False), (104, 88, "Playlists", True), (198, 88, "Pipeline", False)]
+    for tx, tw, lbl, active in tabs:
+        rounded(draw, (x + tx, y + 274, x + tx + tw, y + 296), 4, fill=theme["selected"] if active else None, outline=theme["accent"] if active else theme["border"], width=1)
+        text(draw, (x + tx + tw / 2, y + 281), lbl, mono_75, theme["accent"] if active else theme["dim"], anchor="ma")
+    # Auto pill switch
+    rounded(draw, (x + 292, y + 274, x + 350, y + 296), 4, outline=theme["border"], width=1)
+    text(draw, (x + 297, y + 281), "Auto", mono_75, theme["dim"])
+    rounded(draw, (x + 324, y + 279, x + 346, y + 291), 6, fill=theme["accent"], outline=theme["accent"], width=1)
+    draw.ellipse([sc(x + 335), sc(y + 280), sc(x + 345), sc(y + 290)], fill=theme["accent_on"])
+
+    # Playlists drawer (`Add Night Drive to a playlist`)
+    line(draw, [(x + 1, y + 304), (x + w - 1, y + 304)], theme["border"], 1)
+    text(draw, (x + 12, y + 314), "Add ", ui_95, theme["dim"])
+    addw = measure(ui_95, "Add ")
+    text(draw, (x + 12 + addw, y + 314), "Night Drive", ui_95, theme["text"])
+    nw = measure(ui_95, "Night Drive")
+    text(draw, (x + 12 + addw + nw, y + 314), " to a playlist", ui_95, theme["dim"])
+    text(draw, (x + w - 12, y + 315), "4 total", mono_9, theme["muted"], anchor="ra")
+
+    prows = [
+        ("Late night drive", "42 tracks", True, True),
+        ("Slow Motion mixes", "12 tracks", True, False),
+        ("Coding tapes", "8 tracks", True, False),
+        ("Discover Weekly", "YTM", False, False),
     ]
-    for index, (number, label, duration) in enumerate(queue):
-        top = y + 188 + index * 30
-        text(draw, (x + 14, top), number, mono, theme["muted"])
-        text(draw, (x + 36, top - 1), label, ui_tiny, theme["text"])
-        text(draw, (x + w - 14, top), duration, mono, theme["muted"], anchor="ra")
-        if index < len(queue) - 1:
-            line(draw, [(x + 36, top + 23), (x + w - 14, top + 23)], theme["border"], 1)
+    for idx, (pname, pval, is_local, hov) in enumerate(prows):
+        ry = y + 334 + idx * 26
+        if hov:
+            draw.rectangle([sc(x + 1), sc(ry), sc(x + w - 1), sc(ry + 26)], fill=theme["hover"])
+        icon(draw, "play", (x + 12, ry + 7), 12, theme["accent"] if is_local else theme["muted"], 1.3)
+        text(draw, (x + 32, ry + 8), pname, ui_10, theme["text"])
+        text(draw, (x + 324, ry + 9), pval, mono_9, theme["muted"], anchor="ra")
+        icon(draw, "plus", (x + 336, ry + 7), 12, theme["text"] if hov else theme["muted"], 1.4)
+
+    new_y = y + 334 + 4 * 26
+    icon(draw, "plus", (x + 12, new_y + 7), 12, theme["muted"], 1.4)
+    text(draw, (x + 32, new_y + 8), "New playlist", ui_10, theme["dim"])
+
+    # Bottom 2px hairline
+    line(draw, [(x + 8, y + h - 3), (x + w - 8, y + h - 3)], theme["accent"], 2)
     return base
 
 
@@ -389,46 +422,41 @@ def draw_bar_strip(base: Image.Image, theme: dict[str, str]):
     draw = ImageDraw.Draw(base)
     mono = font(MONO, 9, 0)
     ui = font(INTER, 12, 0)
-    text(draw, (90, 724), "ONE LINE IN ANY BAR", mono, theme["muted"])
-    rounded(draw, (90, 742, 610, 790), 24, fill=theme["surface"], outline=theme["border"], width=1)
-    icon(draw, "play", (104, 752), 20, theme["accent"], 1.4)
-    text(draw, (132, 756), "Night Drive", ui, theme["text"])
-    text(draw, (132 + measure(ui, "Night Drive") + 8, 757), "— Aster", font(INTER, 11, 0), theme["dim"])
-    # A tiny progress line at the right.
-    line(draw, [(430, 766), (536, 766)], theme["border_strong"], 2)
-    line(draw, [(430, 766), (464, 766)], theme["accent"], 2)
-    text(draw, (548, 757), "1:12", mono, theme["muted"])
-    text(draw, (578, 757), "3:48", mono, theme["muted"])
+    text(draw, (64, 728), "ONE LINE IN ANY BAR", mono, theme["muted"])
+    rounded(draw, (64, 746, 456, 792), 23, fill=theme["surface"], outline=theme["border"], width=1)
+    icon(draw, "play", (80, 757), 18, theme["accent"], 1.4)
+    text(draw, (108, 761), "Night Drive", ui, theme["text"])
+    text(draw, (108 + measure(ui, "Night Drive") + 8, 762), "— Aster", font(INTER, 11, 0), theme["dim"])
+    line(draw, [(310, 769), (388, 769)], theme["border_strong"], 2)
+    line(draw, [(310, 769), (338, 769)], theme["accent"], 2)
+    text(draw, (400, 762), "1:12", mono, theme["muted"])
 
 
 def draw_left_copy(base: Image.Image, theme: dict[str, str]):
     draw = ImageDraw.Draw(base)
-    extra = font(INTER, 72, 16)
-    semibold = font(INTER, 20, 12)
+    extra = font(INTER, 68, 16)
     body = font(INTER, 20, 0)
     small = font(INTER, 13, 0)
     mono = font(MONO, 10, 0)
     mono_small = font(MONO, 9, 0)
 
-    text(draw, (90, 86), "Bit", extra, theme["text"])
-    bit_width = measure(extra, "Bit")
-    text(draw, (90 + bit_width, 86), "Bar", extra, theme["accent"])
-    bar_width = measure(extra, "Bar")
-    line(draw, [(90 + bit_width, 168), (90 + bit_width + bar_width, 168)], theme["accent"], 4)
+    draw_brand_mark(draw, 64, 86, 74, theme["brand"], "#121418")
+    text(draw, (156, 86), "Bit", extra, theme["text"])
+    bit_w = measure(extra, "Bit")
+    text(draw, (156 + bit_w, 86), "Bar", extra, theme["brand"])
 
-    text(draw, (90, 206), "Music without the app.", font(INTER, 42, 12), theme["text"])
-    text(draw, (90, 262), "Keyboard-first YouTube Music for Linux/Wayland.", body, theme["dim"])
-    text(draw, (90, 290), "No window to switch to. No browser tab to hunt down.", small, theme["muted"])
+    text(draw, (64, 198), "Music without the app.", font(INTER, 40, 12), theme["text"])
+    text(draw, (64, 252), "Keyboard-first YouTube Music for Linux/Wayland.", body, theme["dim"])
+    text(draw, (64, 280), "Dark, warm light, and translucent Liquid Glass themes.", small, theme["muted"])
 
-    # Keycap chip
-    rounded(draw, (90, 326, 330, 366), 9, fill=theme["elevated"], outline=theme["border"], width=1)
-    text(draw, (104, 334), "Super", mono, theme["text"])
-    text(draw, (154, 334), "+", mono, theme["muted"])
-    text(draw, (166, 334), "M", mono, theme["text"])
-    text(draw, (190, 335), "opens BitBar", small, theme["dim"])
+    rounded(draw, (64, 316, 304, 356), 9, fill=theme["elevated"], outline=theme["border"], width=1)
+    text(draw, (78, 326), "Super", mono, theme["text"])
+    text(draw, (124, 326), "+", mono, theme["muted"])
+    text(draw, (138, 326), "M", mono, theme["text"])
+    text(draw, (164, 326), "opens BitBar", small, theme["dim"])
 
-    text(draw, (90, 696), "Space play/pause  ·  ←/→ track  ·  ↑/↓ volume  ·  Esc close", mono_small, theme["muted"])
-    text(draw, (90, 826), "Rust  ·  Wayland native  ·  no Electron  ·  no telemetry", mono_small, theme["muted"])
+    text(draw, (64, 676), "Tab accept  ·  Q queue  ·  L add to playlist  ·  P pipeline", mono_small, theme["muted"])
+    text(draw, (64, 834), "Rust  ·  Wayland native  ·  Liquid Glass  ·  no telemetry", mono_small, theme["muted"])
 
 
 def hero(theme: dict[str, str], path: Path):
@@ -438,77 +466,92 @@ def hero(theme: dict[str, str], path: Path):
     draw_bar_strip(base, theme)
     draw_left_copy(base, theme)
     draw = ImageDraw.Draw(base)
-    # A quiet right-side caption.
-    text(draw, (1010, 804), "Search · play · queue without leaving the keyboard.", font(INTER, 13, 0), theme["dim"])
+    text(draw, (950, 434), "560px search popup  ·  6 results  ·  ghost completion  ·  inline /update strip.", font(INTER, 12, 0), theme["dim"])
     base.resize((W, H), Image.Resampling.LANCZOS).save(path, optimize=True)
     print(f"wrote {path.relative_to(ROOT.parent)}")
 
 
-def wordmark_svg(path: Path, text_color: str, accent: str):
+def build_wordmark_paths(text_val: str, start_group_split: int, color_left: str, color_right: str, x_offset: float, baseline: float, size: float = 1000.0):
     font_obj = TTFont(INTER_VARIABLE)
     instantiateVariableFont(font_obj, {"wght": 800, "opsz": 32}, inplace=True)
     upem = font_obj["head"].unitsPerEm
     cmap = font_obj.getBestCmap()
     glyph_set = font_obj.getGlyphSet()
     hmtx = font_obj["hmtx"]
-    size = 1000
     scale = size / upem
     tracking = 4
-    padding = 28
-
-    groups: list[tuple[str, list[tuple[str, float]]]] = [("Bit", []), ("Bar", [])]
-    cursor = 0.0
-    for index, char in enumerate("BitBar"):
-        glyph_name = cmap[ord(char)]
-        group = 0 if index < 3 else 1
-        groups[group][1].append((glyph_name, cursor))  # type: ignore[index]
-        cursor += hmtx[glyph_name][0] + tracking
-
-    y_min = None
-    y_max = None
-    for _, entries in groups:
-        for glyph_name, _ in entries:
-            bounds_pen = BoundsPen(glyph_set)
-            glyph_set[glyph_name].draw(bounds_pen)
-            if bounds_pen.bounds is None:
-                continue
-            _, glyph_y_min, _, glyph_y_max = bounds_pen.bounds
-            y_min = glyph_y_min if y_min is None else min(y_min, glyph_y_min)
-            y_max = glyph_y_max if y_max is None else max(y_max, glyph_y_max)
-    assert y_min is not None and y_max is not None
-    baseline = y_max * scale + padding
-    width = cursor * scale + padding * 2
-    height = (y_max - y_min) * scale + padding * 2
 
     parts = []
-    for group_index, (label, entries) in enumerate(groups):
-        fill = text_color if group_index == 0 else accent
-        for glyph_name, x in entries:
-            pen = SVGPathPen(glyph_set, ntos=lambda value: f"{value:.2f}")
-            transform = TransformPen(pen, (scale, 0, 0, -scale, padding + x * scale, baseline))
-            glyph_set[glyph_name].draw(transform)
-            parts.append(f'<path d="{pen.getCommands()}" fill="{fill}"/>')
-    underline_y = height - 10
-    underline = (
-        f'<rect x="{padding + cursor * scale * 0.55:.2f}" y="{underline_y:.2f}" '
-        f'width="{cursor * scale * 0.45:.2f}" height="5" rx="2.5" fill="{accent}" opacity="0.9"/>'
-    )
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.2f} {height:.2f}" role="img" aria-label="BitBar">
+    cursor = 0.0
+    for idx, ch in enumerate(text_val):
+        glyph_name = cmap[ord(ch)]
+        fill = color_left if idx < start_group_split else color_right
+        pen = SVGPathPen(glyph_set, ntos=lambda value: f"{value:.2f}")
+        transform = TransformPen(pen, (scale, 0, 0, -scale, x_offset + cursor * scale, baseline))
+        glyph_set[glyph_name].draw(transform)
+        parts.append(f'<path d="{pen.getCommands()}" fill="{fill}"/>')
+        cursor += hmtx[glyph_name][0] + tracking
+    return "".join(parts), cursor * scale
+
+
+def wordmark_svg(path: Path, text_color: str, accent_color: str, sub_color: str, icon_bg: str):
+    glyphs, title_w = build_wordmark_paths("BitBar", 3, text_color, accent_color, 286.0, 178.0, 220.0)
+    total_w = max(720.0, 286.0 + title_w + 24.0)
+    # Build tagline paths in JetBrains Mono so GitHub renders crisp identical type everywhere.
+    mono_obj = TTFont(MONO)
+    upem = mono_obj["head"].unitsPerEm
+    cmap = mono_obj.getBestCmap()
+    gset = mono_obj.getGlyphSet()
+    hmtx = mono_obj["hmtx"]
+    m_scale = 34.0 / upem
+    cx = 290.0
+    sub_parts = []
+    for ch in "Music without the app.":
+        gname = cmap[ord(ch)]
+        pen = SVGPathPen(gset, ntos=lambda v: f"{v:.2f}")
+        transform = TransformPen(pen, (m_scale, 0, 0, -m_scale, cx, 232.0))
+        gset[gname].draw(transform)
+        if cmds := pen.getCommands():
+            sub_parts.append(f'<path d="{cmds}" fill="{sub_color}"/>')
+        cx += hmtx[gname][0] * m_scale
+
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w:.1f} 264" role="img" aria-label="BitBar — Music without the app.">
   <title>BitBar</title>
-  {''.join(parts)}
-  {underline}
+  <rect x="8" y="8" width="248" height="248" rx="54" fill="{icon_bg}" stroke="{accent_color}" stroke-width="11"/>
+  <rect x="48" y="102" width="18" height="32" rx="9" fill="{accent_color}"/>
+  <rect x="84" y="80" width="18" height="54" rx="9" fill="{accent_color}"/>
+  <rect x="123" y="48" width="18" height="104" rx="9" fill="{accent_color}"/>
+  <rect x="162" y="80" width="18" height="54" rx="9" fill="{accent_color}"/>
+  <rect x="198" y="102" width="18" height="32" rx="9" fill="{accent_color}"/>
+  <line x1="14" y1="180" x2="250" y2="180" stroke="{accent_color}" stroke-width="4"/>
+  <circle cx="54" cy="212" r="10.5" fill="{accent_color}"/>
+  <rect x="88" y="206" width="108" height="12" rx="6" fill="#72757C"/>
+  {glyphs}
+  {"".join(sub_parts)}
 </svg>
 '''
     path.write_text(svg)
     print(f"wrote {path.relative_to(ROOT.parent)}")
 
 
-def logo_svg(path: Path, accent: str, ink: str):
+def logo_svg(path: Path):
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="BitBar">
   <title>BitBar</title>
-  <rect width="256" height="256" rx="56" fill="{accent}"/>
-  <path d="M92 72v112l82-56z" fill="{ink}"/>
-  <rect x="70" y="196" width="116" height="8" rx="4" fill="{ink}" opacity="0.55"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191B20"/>
+      <stop offset="100%" stop-color="#0E0F13"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="url(#bg)" stroke="{BRAND_LIME}" stroke-width="11"/>
+  <rect x="46" y="98" width="18" height="32" rx="9" fill="{BRAND_LIME}"/>
+  <rect x="82" y="76" width="18" height="54" rx="9" fill="{BRAND_LIME}"/>
+  <rect x="119" y="46" width="18" height="100" rx="9" fill="{BRAND_LIME}"/>
+  <rect x="156" y="76" width="18" height="54" rx="9" fill="{BRAND_LIME}"/>
+  <rect x="192" y="98" width="18" height="32" rx="9" fill="{BRAND_LIME}"/>
+  <line x1="16" y1="174" x2="240" y2="174" stroke="{BRAND_LIME}" stroke-width="4"/>
+  <circle cx="52" cy="204" r="10" fill="{BRAND_LIME}"/>
+  <rect x="86" y="198" width="106" height="12" rx="6" fill="#72757C"/>
 </svg>
 '''
     path.write_text(svg)
@@ -519,11 +562,11 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     hero(DARK, ROOT / "hero-dark.png")
     hero(LIGHT, ROOT / "hero-light.png")
-    wordmark_svg(ROOT / "wordmark-dark.svg", DARK["text"], DARK["accent"])
-    wordmark_svg(ROOT / "wordmark-light.svg", LIGHT["text"], LIGHT["accent"])
+    wordmark_svg(ROOT / "wordmark-dark.svg", "#F1EFEB", BRAND_LIME, "#8B8E94", "#0E0F13")
+    wordmark_svg(ROOT / "wordmark-light.svg", "#1B1A18", BRAND_LIME_LIGHT, "#55524C", "#F2F0EB")
     (ROOT / "wordmark.svg").write_text((ROOT / "wordmark-dark.svg").read_text())
     print("wrote assets/wordmark.svg")
-    logo_svg(ROOT / "logo.svg", DARK["accent"], DARK["background"])
+    logo_svg(ROOT / "logo.svg")
 
 
 if __name__ == "__main__":

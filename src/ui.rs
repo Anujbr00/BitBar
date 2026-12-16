@@ -1,16 +1,22 @@
 //! Shared drawing primitives and design tokens for the native Wayland surfaces.
-//! Pixel colors are BGRA because the layer-shell buffers use ARGB8888 on little-endian Linux.
+//! Pixel buffers are premultiplied BGRA for Wayland `wl_shm::Format::Argb8888`
+//! so rounded corners stay cleanly transparent and `Theme::glass` supports
+//! real translucent compositor blur and Liquid Glass optical rim/dispersion effects.
 
 use fontdue::Font;
 use image::imageops::FilterType;
 
 pub type Color = [u8; 4];
-pub const COVER_CACHE_SIZE: u32 = 96;
+pub const COVER_CACHE_SIZE: u32 = 160;
 
-const fn bgra(r: u8, g: u8, b: u8) -> Color { [b, g, r, 255] }
+pub const fn bgra(r: u8, g: u8, b: u8) -> Color { [b, g, r, 255] }
+pub const fn bgra_a(r: u8, g: u8, b: u8, a: u8) -> Color { [b, g, r, a] }
 
 pub const ACCENT_FALLBACK: Color = bgra(0xC9, 0xC4, 0xB8);
+pub const ACCENT_LIGHT_FALLBACK: Color = bgra(0x7E, 0x5F, 0x2A);
+pub const ACCENT_GLASS_FALLBACK: Color = bgra(0xD8, 0xE2, 0xEE);
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub background: Color,
@@ -24,7 +30,10 @@ pub struct Theme {
     pub text_dim: Color,
     pub text_muted: Color,
     pub accent: Color,
+    pub accent_on: Color,
     pub error: Color,
+    pub is_light: bool,
+    pub is_glass: bool,
 }
 
 impl Theme {
@@ -41,25 +50,67 @@ impl Theme {
             text_dim: bgra(0x8B, 0x8E, 0x94),
             text_muted: bgra(0x6D, 0x70, 0x77),
             accent,
+            accent_on: bgra(0x1E, 0x20, 0x24),
             error: bgra(0xD9, 0x57, 0x3F),
+            is_light: false,
+            is_glass: false,
         }
     }
 
     pub fn light(accent: Color) -> Self {
         Self {
-            background: bgra(0xF3, 0xF4, 0xF6),
-            surface: bgra(0xFF, 0xFF, 0xFF),
-            elevated: bgra(0xF8, 0xF9, 0xFA),
-            hover: bgra(0xEA, 0xEC, 0xEF),
-            selected: bgra(0xE2, 0xE5, 0xEA),
-            border: bgra(0xD5, 0xD8, 0xDF),
-            border_strong: bgra(0xB7, 0xBC, 0xC6),
-            text: bgra(0x16, 0x18, 0x1D),
-            text_dim: bgra(0x62, 0x67, 0x73),
-            text_muted: bgra(0x8B, 0x8E, 0x94),
-            accent: darken_for_light(accent),
-            error: bgra(0xD9, 0x57, 0x3F),
+            background: bgra(0xE8, 0xE6, 0xE1),
+            surface: bgra(0xFA, 0xF9, 0xF6),
+            elevated: bgra(0xF2, 0xF0, 0xEB),
+            hover: bgra(0xEF, 0xED, 0xE8),
+            selected: bgra(0xEA, 0xE7, 0xE0),
+            border: bgra(0xDC, 0xD9, 0xD2),
+            border_strong: bgra(0xC2, 0xBE, 0xB5),
+            text: bgra(0x1B, 0x1A, 0x18),
+            text_dim: bgra(0x55, 0x52, 0x4C),
+            text_muted: bgra(0x76, 0x72, 0x68),
+            accent: clamp_for_light(accent),
+            accent_on: bgra(0xFA, 0xF9, 0xF6),
+            error: bgra(0xB2, 0x3A, 0x22),
+            is_light: true,
+            is_glass: false,
         }
+    }
+
+    /// Translucent Liquid Glass theme modeled after `MasterKPG/rust-glass`
+    /// (`Surface::Glass`, `Material::THICK` / `BLOB` refraction, rim light & dispersion).
+    pub fn glass(accent: Color) -> Self {
+        let glass_accent = if accent == ACCENT_FALLBACK { ACCENT_GLASS_FALLBACK } else { accent };
+        Self {
+            background: bgra_a(0x14, 0x18, 0x21, 0xB8),
+            surface: bgra_a(0x19, 0x1D, 0x26, 0xAA),
+            elevated: bgra_a(0xFF, 0xFF, 0xFF, 0x1E),
+            hover: bgra_a(0xFF, 0xFF, 0xFF, 0x16),
+            selected: bgra_a(0xFF, 0xFF, 0xFF, 0x2A),
+            border: bgra_a(0xFF, 0xFF, 0xFF, 0x30),
+            border_strong: bgra_a(0xFF, 0xFF, 0xFF, 0x4C),
+            text: bgra(0xFA, 0xFB, 0xFD),
+            text_dim: bgra_a(0xEB, 0xEF, 0xF7, 0xC4),
+            text_muted: bgra_a(0xC9, 0xD2, 0xE2, 0x8F),
+            accent: glass_accent,
+            accent_on: bgra(0x14, 0x18, 0x21),
+            error: bgra(0xFF, 0x6B, 0x57),
+            is_light: false,
+            is_glass: true,
+        }
+    }
+
+    pub fn from_name(name: &str, accent: Color) -> Self {
+        match name {
+            "light" => Self::light(accent),
+            "glass" => Self::glass(accent),
+            _ => Self::dark(accent),
+        }
+    }
+
+    pub fn ghost_text(&self) -> Color {
+        let alpha = if self.is_light { 140 } else { 115 };
+        bgra_a(self.text[2], self.text[1], self.text[0], alpha)
     }
 }
 
@@ -85,7 +136,6 @@ pub fn accent_from_cover(rgba: Option<&[u8]>) -> Color {
     for (_, sample) in candidates.iter().take(take) {
         for channel in 0..3 { rgb[channel] += sample[channel] as f32 / take as f32; }
     }
-    // Blend a little toward the token fallback so varied covers produce calm accents.
     let fallback_rgb = [0xC9 as f32, 0xC4 as f32, 0xB8 as f32];
     for channel in 0..3 { rgb[channel] = rgb[channel] * 0.78 + fallback_rgb[channel] * 0.22; }
     while relative_luminance(rgb) < 0.34 {
@@ -102,16 +152,42 @@ fn relative_luminance(rgb: [f32; 3]) -> f32 {
     0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
 }
 
-fn darken_for_light(color: Color) -> Color {
-    let factor = 0.72;
-    bgra((color[2] as f32 * factor) as u8, (color[1] as f32 * factor) as u8, (color[0] as f32 * factor) as u8)
+/// Clamp any cover accent on light theme so contrast against `#FAF9F6` is at least 4.5:1
+/// while keeping warm bronze (`#7E5F2A`) for the neutral fallback.
+fn clamp_for_light(color: Color) -> Color {
+    if color == ACCENT_FALLBACK {
+        return ACCENT_LIGHT_FALLBACK;
+    }
+    let mut rgb = [color[2] as f32, color[1] as f32, color[0] as f32];
+    let surface_l = relative_luminance([0xFA as f32, 0xF9 as f32, 0xF6 as f32]);
+    for _ in 0..24 {
+        let contrast = (surface_l + 0.05) / (relative_luminance(rgb) + 0.05);
+        if contrast >= 5.0 { break; }
+        for ch in &mut rgb { *ch *= 0.86; }
+    }
+    bgra(rgb[0].round().clamp(0.0, 255.0) as u8, rgb[1].round().clamp(0.0, 255.0) as u8, rgb[2].round().clamp(0.0, 255.0) as u8)
 }
 
-#[allow(dead_code)] // Additional transport icons are used by the Phase 6 mini-player refresh.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon { Search, Play, Pause, Previous, Next, Close, Terminal, Equalizer, Shuffle, Repeat, Volume, Note }
+pub enum Icon { Search, Play, Pause, Previous, Next, Close, Terminal, Equalizer, Shuffle, Repeat, Volume, Note, Plus }
 
-/// Paint a monochrome vector icon into the high-resolution BGRA surface buffer.
+/// Composite straight-alpha BGRA color over premultiplied BGRA canvas pixel at `offset`.
+#[inline]
+pub fn blend_pixel(canvas: &mut [u8], offset: usize, color: Color) {
+    let sa = color[3] as u32;
+    if sa == 0 { return; }
+    if sa == 255 {
+        canvas[offset..offset + 4].copy_from_slice(&color);
+        return;
+    }
+    let inv = 255 - sa;
+    canvas[offset] = ((color[0] as u32 * sa + canvas[offset] as u32 * inv) / 255) as u8;
+    canvas[offset + 1] = ((color[1] as u32 * sa + canvas[offset + 1] as u32 * inv) / 255) as u8;
+    canvas[offset + 2] = ((color[2] as u32 * sa + canvas[offset + 2] as u32 * inv) / 255) as u8;
+    canvas[offset + 3] = (sa + (canvas[offset + 3] as u32 * inv) / 255).min(255) as u8;
+}
+
 pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, size: i32, icon: Icon, color: Color) {
     if size < 4 { return; }
     let t = (size / 12).max(1);
@@ -136,27 +212,66 @@ pub fn draw_icon(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32,
             line(canvas, width, height, cx + radius / 2, cy + radius / 2, right, bottom, t, color);
         }
         Icon::Play => {
-            line(canvas, width, height, left, top, right, mid, t, color);
-            line(canvas, width, height, right, mid, left, bottom, t, color);
-            line(canvas, width, height, left, bottom, left, top, t, color);
+            // Solid filled play triangle matching the redesigned vector glyphs.
+            let x0 = x + (size * 28) / 100;
+            let x1 = x + (size * 80) / 100;
+            let y0 = y + (size * 18) / 100;
+            let y1 = y + (size * 82) / 100;
+            let cy = (y0 + y1) as f32 / 2.0;
+            let half_h = ((y1 - y0) as f32 / 2.0).max(1.0);
+            let span_x = (x1 - x0).max(1) as f32;
+            for py in y0..=y1 {
+                let frac = 1.0 - ((py as f32 - cy).abs() / half_h).min(1.0);
+                let row_end = x0 + (span_x * frac).round() as i32;
+                if row_end >= x0 {
+                    fill_rect(canvas, width, height, x0, py, row_end - x0 + 1, 1, color);
+                }
+            }
         }
         Icon::Pause => {
-            fill_rect(canvas, width, height, x + size / 3, top, t * 2, bottom - top, color);
-            fill_rect(canvas, width, height, x + size * 2 / 3 - t, top, t * 2, bottom - top, color);
+            let bar_w = (size / 6).max(t * 2);
+            fill_rounded(canvas, width, height, x + size * 26 / 100, top, bar_w, bottom - top + 1, 1, color);
+            fill_rounded(canvas, width, height, x + size * 74 / 100 - bar_w, top, bar_w, bottom - top + 1, 1, color);
         }
         Icon::Previous => {
-            line(canvas, width, height, x + size / 4, top, x + size / 4, bottom, t, color);
-            line(canvas, width, height, right, top, x + size / 2, mid, t, color);
-            line(canvas, width, height, x + size / 2, mid, right, bottom, t, color);
+            let bar_w = (size / 9).max(t);
+            fill_rounded(canvas, width, height, x + size * 18 / 100, top, bar_w, bottom - top + 1, 1, color);
+            let tx0 = x + size * 34 / 100;
+            let tx1 = x + size * 84 / 100;
+            let cy = (top + bottom) as f32 / 2.0;
+            let half_h = ((bottom - top) as f32 / 2.0).max(1.0);
+            let span = (tx1 - tx0).max(1) as f32;
+            for py in top..=bottom {
+                let frac = 1.0 - ((py as f32 - cy).abs() / half_h).min(1.0);
+                let row_start = tx1 - (span * frac).round() as i32;
+                fill_rect(canvas, width, height, row_start, py, tx1 - row_start + 1, 1, color);
+            }
         }
         Icon::Next => {
-            line(canvas, width, height, right, top, right, bottom, t, color);
-            line(canvas, width, height, x + size / 4, top, x + size * 3 / 5, mid, t, color);
-            line(canvas, width, height, x + size * 3 / 5, mid, x + size / 4, bottom, t, color);
+            let bar_w = (size / 9).max(t);
+            fill_rounded(canvas, width, height, x + size * 82 / 100 - bar_w, top, bar_w, bottom - top + 1, 1, color);
+            let tx0 = x + size * 16 / 100;
+            let tx1 = x + size * 66 / 100;
+            let cy = (top + bottom) as f32 / 2.0;
+            let half_h = ((bottom - top) as f32 / 2.0).max(1.0);
+            let span = (tx1 - tx0).max(1) as f32;
+            for py in top..=bottom {
+                let frac = 1.0 - ((py as f32 - cy).abs() / half_h).min(1.0);
+                let row_end = tx0 + (span * frac).round() as i32;
+                fill_rect(canvas, width, height, tx0, py, row_end - tx0 + 1, 1, color);
+            }
         }
         Icon::Close => {
             line(canvas, width, height, left, top, right, bottom, t, color);
             line(canvas, width, height, right, top, left, bottom, t, color);
+        }
+        Icon::Plus => {
+            let cx = x + size / 2;
+            let cy = y + size / 2;
+            let arm = (size * 3 / 10).max(2);
+            let th = (size / 9).max(1);
+            fill_rect(canvas, width, height, cx - arm, cy - th / 2, arm * 2 + 1, th, color);
+            fill_rect(canvas, width, height, cx - th / 2, cy - arm, th, arm * 2 + 1, color);
         }
         Icon::Terminal => {
             line(canvas, width, height, left, top, x + size / 2, mid, t, color);
@@ -243,9 +358,12 @@ pub fn text_width(font: &Font, text: &str, size: f32) -> f32 {
 }
 
 pub fn draw_text(canvas: &mut [u8], width: usize, height: usize, font: &Font, text: &str, x: i32, baseline: i32, size: f32, color: Color, max_width: i32) {
+    if max_width <= 0 || color[3] == 0 { return; }
     let mut pen = x as f32;
+    let color_alpha = color[3] as u32;
     for ch in text.chars() {
-        if pen - x as f32 > max_width as f32 { break; }
+        let metrics = font.metrics(ch, size);
+        if pen - x as f32 + metrics.advance_width * 0.4 > max_width as f32 { break; }
         let (metrics, bitmap) = font.rasterize(ch, size);
         let left = pen as i32 + metrics.xmin;
         let top = baseline - metrics.ymin - metrics.height as i32;
@@ -254,23 +372,63 @@ pub fn draw_text(canvas: &mut [u8], width: usize, height: usize, font: &Font, te
                 let px = left + gx as i32;
                 let py = top + gy as i32;
                 if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 { continue; }
-                let alpha = bitmap[gy * metrics.width + gx] as u32;
+                let glyph_alpha = bitmap[gy * metrics.width + gx] as u32;
+                if glyph_alpha == 0 { continue; }
+                let sa = (glyph_alpha * color_alpha) / 255;
+                if sa == 0 { continue; }
+                let inv = 255 - sa;
                 let offset = (py as usize * width + px as usize) * 4;
                 for channel in 0..3 {
-                    canvas[offset + channel] = ((color[channel] as u32 * alpha + canvas[offset + channel] as u32 * (255 - alpha)) / 255) as u8;
+                    canvas[offset + channel] = ((color[channel] as u32 * sa + canvas[offset + channel] as u32 * inv) / 255) as u8;
                 }
-                canvas[offset + 3] = 255;
+                canvas[offset + 3] = (sa + (canvas[offset + 3] as u32 * inv) / 255).min(255) as u8;
             }
         }
         pen += metrics.advance_width;
     }
 }
 
+/// Draw text with single-line ellipsis (`…`) when overflowing `max_width`.
+pub fn draw_text_ellipsis(canvas: &mut [u8], width: usize, height: usize, font: &Font, text: &str, x: i32, baseline: i32, size: f32, color: Color, max_width: i32) {
+    if max_width <= 0 || text.is_empty() { return; }
+    if text_width(font, text, size) <= max_width as f32 {
+        draw_text(canvas, width, height, font, text, x, baseline, size, color, max_width);
+        return;
+    }
+    let ell_w = text_width(font, "…", size);
+    let budget = (max_width as f32 - ell_w).max(0.0);
+    let mut end = 0usize;
+    let mut acc = 0.0_f32;
+    for (idx, ch) in text.char_indices() {
+        let w = font.metrics(ch, size).advance_width;
+        if acc + w > budget { break; }
+        acc += w;
+        end = idx + ch.len_utf8();
+    }
+    let mut truncated = text[..end].trim_end().to_owned();
+    truncated.push('…');
+    draw_text(canvas, width, height, font, &truncated, x, baseline, size, color, max_width + 4);
+}
+
 pub fn fill_rect(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, color: Color) {
-    for py in y.max(0)..(y + h).min(height as i32) {
-        for px in x.max(0)..(x + w).min(width as i32) {
-            let offset = (py as usize * width + px as usize) * 4;
-            canvas[offset..offset + 4].copy_from_slice(&color);
+    if color[3] == 0 { return; }
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(width as i32);
+    let y1 = (y + h).min(height as i32);
+    if x0 >= x1 || y0 >= y1 { return; }
+    if color[3] == 255 {
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let offset = (py as usize * width + px as usize) * 4;
+                canvas[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            for px in x0..x1 {
+                blend_pixel(canvas, (py as usize * width + px as usize) * 4, color);
+            }
         }
     }
 }
@@ -285,7 +443,7 @@ fn rounded_inset(row: i32, h: i32, radius: i32) -> i32 {
 }
 
 pub fn fill_rounded(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
-    if w <= 0 || h <= 0 { return; }
+    if w <= 0 || h <= 0 || color[3] == 0 { return; }
     let radius = radius.clamp(0, w.min(h) / 2);
     for row in 0..h {
         let inset = rounded_inset(row, h, radius);
@@ -294,7 +452,7 @@ pub fn fill_rounded(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i
 }
 
 pub fn stroke_rounded(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, radius: i32, thickness: i32, color: Color) {
-    if w <= 0 || h <= 0 || thickness <= 0 { return; }
+    if w <= 0 || h <= 0 || thickness <= 0 || color[3] == 0 { return; }
     if thickness >= (w.min(h) + 1) / 2 { return fill_rounded(canvas, width, height, x, y, w, h, radius, color); }
     let radius = radius.clamp(0, w.min(h) / 2);
     let inner_radius = (radius - thickness).max(0);
@@ -310,25 +468,224 @@ pub fn stroke_rounded(canvas: &mut [u8], width: usize, height: usize, x: i32, y:
     }
 }
 
+/// Render a surface panel frame: rounded `surface` fill + subtle Liquid Glass optical
+/// edge refraction/dispersion/rim pass when `theme.is_glass` is true, over a transparent canvas.
+pub fn draw_panel_frame(canvas: &mut [u8], width: usize, height: usize, radius: i32, border_w: i32, theme: &Theme, cover: Option<&[u8]>) {
+    canvas.fill(0);
+    let w = width as i32;
+    let h = height as i32;
+    if theme.is_glass {
+        draw_liquid_glass_panel(canvas, width, height, radius, border_w, theme, cover);
+    } else {
+        fill_rounded(canvas, width, height, 0, 0, w, h, radius, theme.surface);
+        // Subtle 1px inner top highlight matching DESIGN.md dark shadow spec
+        if !theme.is_light && w > radius * 2 {
+            fill_rect(canvas, width, height, radius.max(2), border_w, w - 2 * radius.max(2), 1, bgra_a(255, 255, 255, 13));
+        }
+        stroke_rounded(canvas, width, height, 0, 0, w, h, radius, border_w, theme.border);
+    }
+}
+
+/// Liquid Glass panel renderer following `MasterKPG/rust-glass` optical parameters:
+/// translucent dark/cool obsidian base, cover-tinted refraction sheen, chromatic
+/// edge dispersion near curved corners, bright directional top-left rim light, and crisp border.
+fn draw_liquid_glass_panel(canvas: &mut [u8], width: usize, height: usize, radius: i32, border_w: i32, theme: &Theme, cover: Option<&[u8]>) {
+    let w = width as i32;
+    let h = height as i32;
+    let r = radius.clamp(0, w.min(h) / 2);
+    let accent_r = theme.accent[2] as f32;
+    let accent_g = theme.accent[1] as f32;
+    let accent_b = theme.accent[0] as f32;
+    let base_r = theme.surface[2] as f32;
+    let base_g = theme.surface[1] as f32;
+    let base_b = theme.surface[0] as f32;
+    let base_a = theme.surface[3] as f32;
+
+    // Optional ultra-soft cover glow wash inside the glass (`tint_follow`)
+    let has_cover = cover.is_some();
+
+    for row in 0..h {
+        let inset = rounded_inset(row, h, r);
+        let row_t = row as f32 / (h.max(1) as f32);
+        // Subtle vertical specular gradient + inner glow from top
+        let top_sheen = ((1.0 - row_t * 2.4).max(0.0)).powf(2.0) * 26.0;
+        let cover_glow = if has_cover { ((1.0 - (row_t - 0.18).abs() * 2.2).max(0.0)) * 0.14 } else { 0.05 * (1.0 - row_t) };
+        for px in inset..(w - inset) {
+            let col_t = px as f32 / (w.max(1) as f32);
+            let diag = (1.0 - (col_t * 0.65 + row_t * 0.35)).clamp(0.0, 1.0);
+            let tint_r = base_r * (1.0 - cover_glow) + accent_r * cover_glow + top_sheen + diag * 10.0;
+            let tint_g = base_g * (1.0 - cover_glow) + accent_g * cover_glow + top_sheen + diag * 12.0;
+            let tint_b = base_b * (1.0 - cover_glow) + accent_b * cover_glow + top_sheen + diag * 16.0;
+            let a = (base_a + top_sheen * 0.5).min(238.0) as u8;
+            let c = bgra_a(
+                tint_r.round().clamp(0.0, 255.0) as u8,
+                tint_g.round().clamp(0.0, 255.0) as u8,
+                tint_b.round().clamp(0.0, 255.0) as u8,
+                a,
+            );
+            let offset = (row as usize * width + px as usize) * 4;
+            blend_pixel(canvas, offset, c);
+        }
+    }
+
+    // Specular rim light & chromatic dispersion along border shoulders (`Material::THICK` feel)
+    let inner_rim = (border_w + 1).max(2);
+    for row in 0..h {
+        let outer = rounded_inset(row, h, r);
+        let top_bias = 1.0 - (row as f32 / h.max(1) as f32);
+        let is_corner_band = row < r || row >= h - r;
+        let left_bound = (outer + inner_rim).min(w / 2);
+        let right_bound = (w - outer - inner_rim).max(w / 2);
+        let spans = if row < inner_rim || row >= h - inner_rim {
+            vec![(outer, w - outer)]
+        } else {
+            vec![(outer, left_bound), (right_bound, w - outer)]
+        };
+        for (sx, ex) in spans {
+            for px in sx..ex {
+                let left_bias = 1.0 - (px as f32 / w.max(1) as f32);
+                let rim_strength = (0.34 + 0.55 * (top_bias * 0.65 + left_bias * 0.35)).clamp(0.24, 0.92);
+                let alpha = (rim_strength * 115.0).round() as u8;
+                // Chromatic corner dispersion (cool cyan-white top-left, warm rose-gold opposite edge)
+                let (dr, dg, db) = if is_corner_band && top_bias > 0.5 {
+                    (225, 244, 255)
+                } else if is_corner_band {
+                    (255, 232, 224)
+                } else {
+                    (242, 246, 255)
+                };
+                let offset = (row as usize * width + px as usize) * 4;
+                blend_pixel(canvas, offset, bgra_a(dr, dg, db, alpha));
+            }
+        }
+    }
+    // Crisp dark edge outline matching `Material::dark_edge`
+    stroke_rounded(canvas, width, height, 0, 0, w, h, r, border_w.max(1), bgra_a(255, 255, 255, 58));
+}
+
+#[allow(dead_code)]
 pub fn draw_cover(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, size: i32, rgba: &[u8]) {
-    if rgba.len() != (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize || size <= 0 { return; }
+    draw_cover_styled(canvas, width, height, x, y, size, 0, 255, rgba);
+}
+
+pub fn draw_cover_styled(canvas: &mut [u8], width: usize, height: usize, x: i32, y: i32, size: i32, radius: i32, opacity: u8, rgba: &[u8]) {
+    if rgba.len() != (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize || size <= 0 || opacity == 0 { return; }
     let Some(source) = image::RgbaImage::from_raw(COVER_CACHE_SIZE, COVER_CACHE_SIZE, rgba.to_vec()) else { return; };
     let cover = image::imageops::resize(&source, size as u32, size as u32, FilterType::Triangle);
+    let r = radius.clamp(0, size / 2);
     for row in 0..size {
-        for col in 0..size {
+        let inset = if r > 0 { rounded_inset(row, size, r) } else { 0 };
+        for col in inset..(size - inset) {
             let px = x + col;
             let py = y + row;
             if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 { continue; }
-            let rgba = cover.get_pixel(col as u32, row as u32).0;
-            let target = (py as usize * width + px as usize) * 4;
-            canvas[target..target + 4].copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+            let src = cover.get_pixel(col as u32, row as u32).0;
+            let eff_a = ((src[3] as u32 * opacity as u32) / 255) as u8;
+            let offset = (py as usize * width + px as usize) * 4;
+            blend_pixel(canvas, offset, bgra_a(src[0], src[1], src[2], eff_a));
+        }
+    }
+}
+
+/// Render the circular rotating vinyl disc artwork with static groove ring and center hole
+/// per DESIGN.md Section 5.5 (120px disc, 44px 55% groove ring, 14px surface hole).
+pub fn draw_disc_cover(
+    canvas: &mut [u8],
+    width: usize,
+    height: usize,
+    cx: i32,
+    cy: i32,
+    diameter: i32,
+    groove_d: i32,
+    hole_d: i32,
+    angle_rad: f32,
+    rgba: Option<&[u8]>,
+    fallback_initials: &str,
+    mono_font: &Font,
+    scale: f32,
+    theme: &Theme,
+) {
+    let radius = diameter as f32 / 2.0;
+    let r_sq = radius * radius;
+    let hole_r = hole_d as f32 / 2.0;
+    let groove_r = groove_d as f32 / 2.0;
+    let left = cx - diameter / 2;
+    let top = cy - diameter / 2;
+
+    // Base disc circle fill
+    fill_rounded(canvas, width, height, left, top, diameter, diameter, diameter / 2, theme.elevated);
+
+    if let Some(bytes) = rgba.filter(|b| b.len() == (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize) {
+        let cos_a = angle_rad.cos();
+        let sin_a = angle_rad.sin();
+        // Scale cover so corners never expose inside circle (`sqrt(2)` overscale = ~172/120).
+        let span = diameter as f32 * 1.15;
+        let tex_scale = (COVER_CACHE_SIZE as f32) / span;
+        let half_tex = COVER_CACHE_SIZE as f32 * 0.5;
+        for py in (top.max(0))..(top + diameter).min(height as i32) {
+            let dy = (py - cy) as f32 + 0.5;
+            for px in (left.max(0))..(left + diameter).min(width as i32) {
+                let dx = (px - cx) as f32 + 0.5;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq > r_sq { continue; }
+                let rx = dx * cos_a + dy * sin_a;
+                let ry = -dx * sin_a + dy * cos_a;
+                let sx = (rx * tex_scale + half_tex).clamp(0.0, (COVER_CACHE_SIZE - 1) as f32) as usize;
+                let sy = (ry * tex_scale + half_tex).clamp(0.0, (COVER_CACHE_SIZE - 1) as f32) as usize;
+                let idx = (sy * COVER_CACHE_SIZE as usize + sx) * 4;
+                let edge_alpha = if dist_sq > (radius - 1.0).powi(2) {
+                    ((radius - dist_sq.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8
+                } else {
+                    255
+                };
+                let c = bgra_a(bytes[idx], bytes[idx + 1], bytes[idx + 2], edge_alpha);
+                blend_pixel(canvas, (py as usize * width + px as usize) * 4, c);
+            }
+        }
+    } else {
+        let label_w = text_width(mono_font, fallback_initials, 22.0 * scale) as i32;
+        draw_text(canvas, width, height, mono_font, fallback_initials, cx - label_w / 2, cy - (diameter / 5), 22.0 * scale, theme.accent, diameter - 16);
+    }
+
+    // Static groove ring (55% alpha border_strong)
+    let groove_color = bgra_a(theme.border_strong[2], theme.border_strong[1], theme.border_strong[0], 140);
+    stroke_ring_aa(canvas, width, height, cx as f32, cy as f32, groove_r, (scale.max(1.0)).max(1.0), groove_color);
+
+    // Outer disc border ring
+    stroke_rounded(canvas, width, height, left, top, diameter, diameter, diameter / 2, (scale.round() as i32).max(1), theme.border);
+
+    // Static center spindle hole filled with surface & ringed with border_strong
+    fill_rounded(canvas, width, height, cx - hole_d / 2, cy - hole_d / 2, hole_d, hole_d, hole_d / 2, theme.surface);
+    stroke_ring_aa(canvas, width, height, cx as f32, cy as f32, hole_r, (scale.max(1.0)).max(1.0), theme.border_strong);
+}
+
+fn stroke_ring_aa(canvas: &mut [u8], width: usize, height: usize, cx: f32, cy: f32, radius: f32, thickness: f32, color: Color) {
+    let reach = (radius + thickness + 2.0).ceil() as i32;
+    let x0 = (cx as i32 - reach).max(0);
+    let x1 = (cx as i32 + reach).min(width as i32 - 1);
+    let y0 = (cy as i32 - reach).max(0);
+    let y1 = (cy as i32 + reach).min(height as i32 - 1);
+    let half_t = thickness * 0.5;
+    for py in y0..=y1 {
+        let dy = py as f32 + 0.5 - cy;
+        for px in x0..=x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let delta = (dist - radius).abs();
+            if delta <= half_t + 0.75 {
+                let cov = (1.0 - (delta - half_t).max(0.0) / 0.75).clamp(0.0, 1.0);
+                let alpha = ((cov * color[3] as f32).round()) as u8;
+                if alpha > 0 {
+                    blend_pixel(canvas, (py as usize * width + px as usize) * 4, bgra_a(color[2], color[1], color[0], alpha));
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{accent_from_cover, stroke_rounded, ACCENT_FALLBACK, Theme};
+    use super::{accent_from_cover, stroke_rounded, ACCENT_FALLBACK, ACCENT_LIGHT_FALLBACK, Theme};
 
     #[test]
     fn fully_rounded_stroke_draws_a_ring_without_filling_its_center() {
@@ -347,6 +704,7 @@ mod tests {
         let pixels = vec![96_u8; 96 * 96 * 4];
         assert_eq!(accent_from_cover(Some(&pixels)), ACCENT_FALLBACK);
         assert_eq!(accent_from_cover(None), ACCENT_FALLBACK);
+        assert_eq!(Theme::light(ACCENT_FALLBACK).accent, ACCENT_LIGHT_FALLBACK);
     }
 
     #[test]
@@ -355,7 +713,8 @@ mod tests {
         for _ in 0..96 * 96 { pixels.extend_from_slice(&[220, 70, 50, 255]); }
         let accent = accent_from_cover(Some(&pixels));
         assert_ne!(accent, ACCENT_FALLBACK);
-        assert_ne!(accent, [50, 70, 220, 255]); // result remains BGRA for the Wayland buffer.
+        assert_ne!(accent, [50, 70, 220, 255]);
         assert_ne!(Theme::dark(accent).background, Theme::dark(accent).accent);
+        assert!(Theme::glass(accent).is_glass);
     }
 }

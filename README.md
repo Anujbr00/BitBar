@@ -45,9 +45,9 @@ No Electron. No webview. No full-screen app to manage.
 
 | Surface | What it gives you | Open it with |
 | :--- | :--- | :--- |
-| **Search popup** | Type a song, artist, or album. Play with `Enter`, queue with `Shift+Enter`, and keep your hands on the keyboard. | `bitbar popup` |
+| **Search popup** | Type a song, artist, or album (`Tab` accepts ghost completion). Play with `Enter`, queue with `Shift+Enter`, install updates inline with `Ctrl+Enter`. | `bitbar popup` |
 | **Bar line** | One now-playing line for Waybar, Polybar, Quickshell, i3blocks, tmux, or any command bar. Silent when idle. | `bitbar bar` |
-| **Mini-player** | Cover, title, progress, transport, volume, shuffle/repeat, and up-next in a compact floating card. | `bitbar mini` |
+| **Mini-player** | Spinning disc art, transport, scrub/volume, Queue (`Q`), Playlists with one-click `+` & `New playlist` (`L`), 5-stage Audio Pipeline (`P`), and Autoplay toggle (`A`). | `bitbar mini` |
 | **MPRIS** | Media keys, `playerctl`, desktop media controls, and native bar widgets. Player name: `bitbar`. | automatic |
 
 BitBar is built for the small, frequent moments: skip a track while you are reading, queue something without losing focus, or check what is playing without opening anything.
@@ -143,12 +143,14 @@ bitbar mini     # floating controls
 | Key | Action |
 | :--- | :--- |
 | Type | Search YouTube Music |
+| `Tab` | Accept ghost autocomplete suggestion |
 | `↑` / `↓` | Move through results |
 | `Enter` | Play the selected result |
 | `Shift+Enter` | Queue the selected result without starting playback |
+| `Ctrl+Enter` | Install or restart when the update strip is shown |
 | `/` | Open the command palette from an empty search |
 | `Ctrl+A` | Clear the search |
-| `Esc` | Close the popup |
+| `Esc` | Dismiss update strip or close the popup |
 
 Clicking a result plays it. `Shift+click` queues it.
 
@@ -158,10 +160,12 @@ Clicking a result plays it. `Shift+click` queues it.
 | :--- | :--- |
 | `Space` | Play / pause |
 | `←` / `→` | Previous / next track |
-| `↑` / `↓` | Volume up / down |
+| `↑` / `↓` | Volume up / down (or step Pipeline stage) |
+| `Q` / `L` / `P` / `A` | Toggle Queue / Playlists (`+` adds track) / Audio Pipeline / Autoplay |
+| `1`–`5` / `Tab` | Jump or cycle Audio Pipeline stage |
 | `Esc` | Close the mini-player |
 
-The progress bar, volume bar, transport buttons, and up-next rows are clickable.
+The progress bar, volume bar, transport buttons, drawer tabs, up-next rows, and playlist play / `+` / `New playlist` buttons are clickable.
 
 ### Command palette
 
@@ -170,7 +174,7 @@ Open it with `/` from an empty search.
 | Command | What it opens |
 | :--- | :--- |
 | `/settings` | Playback and interface settings |
-| `/theme` | Light or dark appearance |
+| `/theme` | Dark, warm light, or translucent Liquid Glass |
 | `/quality` | Audio quality |
 | `/eq` | Five-band equalizer with presets and custom gains |
 | `/playlist` | Local playlists and YouTube Music account playlists |
@@ -225,7 +229,7 @@ playerctl -p bitbar next
 
 ## Settings, login, and playlists
 
-- **Theme**: dark or light. The accent is derived from the current cover art.
+- **Theme**: dark, warm light, or translucent Liquid Glass (`bitbar theme glass`), with cover-derived accents contrast-clamped per theme.
 - **Quality**: automatic, high, or low. Changes apply when the next track is resolved.
 - **EQ**: five bands with Flat, Bass, Vocal, and Custom presets.
 - **Playlists**: save the current queue locally; open playlists from the signed-in YouTube Music account read-only.

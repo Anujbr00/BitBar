@@ -59,18 +59,20 @@ pub fn list() -> Vec<Playlist> {
     playlists_path().map(|path| load_from(&path)).unwrap_or_default()
 }
 
+fn clean_track(mut track: Track) -> Track {
+    if track.playback_url.take().is_some() {
+        track.source = "ytmusic".into();
+        track.quality.clear();
+    }
+    track
+}
+
 pub fn save(name: &str, tracks: &[Track]) -> Result<Playlist, String> {
     let name = validate_name(name)?;
     if tracks.is_empty() { return Err("the queue is empty; play or queue a song before saving a playlist".into()); }
     let path = playlists_path()?;
     let mut playlists = load_from(&path);
-    let tracks = tracks.iter().cloned().map(|mut track| {
-        if track.playback_url.take().is_some() {
-            track.source = "ytmusic".into();
-            track.quality.clear();
-        }
-        track
-    }).collect();
+    let tracks = tracks.iter().cloned().map(clean_track).collect();
     let playlist = Playlist { name: name.clone(), tracks };
     if let Some(existing) = playlists.iter_mut().find(|item| item.name.eq_ignore_ascii_case(&name)) {
         *existing = playlist.clone();
@@ -79,6 +81,33 @@ pub fn save(name: &str, tracks: &[Track]) -> Result<Playlist, String> {
     }
     save_to(&path, &playlists)?;
     Ok(playlist)
+}
+
+/// Add a single track to a saved local playlist (creating it if it does not exist).
+/// Returns `(updated_playlist, added_new)` where `added_new` is false if the track is already in the playlist.
+pub fn add_track(name: &str, track: &Track) -> Result<(Playlist, bool), String> {
+    let name = validate_name(name)?;
+    let path = playlists_path()?;
+    let mut playlists = load_from(&path);
+    let cleaned = clean_track(track.clone());
+    let updated = add_track_in_list(&mut playlists, &name, cleaned)?;
+    if updated.1 {
+        save_to(&path, &playlists)?;
+    }
+    Ok(updated)
+}
+
+fn add_track_in_list(playlists: &mut Vec<Playlist>, name: &str, cleaned: Track) -> Result<(Playlist, bool), String> {
+    if let Some(existing) = playlists.iter_mut().find(|item| item.name.eq_ignore_ascii_case(name)) {
+        if existing.tracks.iter().any(|t| t.video_id == cleaned.video_id) {
+            return Ok((existing.clone(), false));
+        }
+        existing.tracks.push(cleaned);
+        return Ok((existing.clone(), true));
+    }
+    let created = Playlist { name: name.to_owned(), tracks: vec![cleaned] };
+    playlists.push(created.clone());
+    Ok((created, true))
 }
 
 pub fn load(name: &str) -> Result<Playlist, String> {
@@ -144,5 +173,20 @@ mod tests {
         fs::write(&path, b"not-json").unwrap();
         assert!(load_from(&path).is_empty());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn add_track_appends_creates_and_deduplicates() {
+        let mut playlists = Vec::new();
+        let (p1, added1) = add_track_in_list(&mut playlists, "Late night", clean_track(track("v1"))).unwrap();
+        assert!(added1);
+        assert_eq!(p1.tracks.len(), 1);
+        assert!(p1.tracks[0].playback_url.is_none());
+        let (p2, added2) = add_track_in_list(&mut playlists, "late night", clean_track(track("v1"))).unwrap();
+        assert!(!added2);
+        assert_eq!(p2.tracks.len(), 1);
+        let (p3, added3) = add_track_in_list(&mut playlists, "late night", clean_track(track("v2"))).unwrap();
+        assert!(added3);
+        assert_eq!(p3.tracks.len(), 2);
     }
 }
