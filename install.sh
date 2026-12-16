@@ -1034,7 +1034,7 @@ configure_hyprland_keybind() {
     choose_desktop_keybind hypr "" Hyprland "$existing_chord" || kb_rc=$?
     if [ "$kb_rc" -eq 2 ]; then
         say "BitBar keybind already configured in $hypr_target (${kb_display:-$existing_chord})"
-        if ! hyprctl binds 2>/dev/null | grep -F -q 'bitbar popup'; then
+        if [ -n "${kb_mask:-}" ] && [ -n "${kb_key:-}" ] && ! hypr_chord_in_use "$kb_mask" "$kb_key"; then
             reload_hyprland
         fi
         keybind_status=existing
@@ -1311,11 +1311,11 @@ install_binary() {
 
     daemon_stat=$("$dest" daemon status 2>/dev/null || true)
     case "$daemon_stat" in
-        *"running another build"*)
+        *"running a different build"*|*"running another build"*)
             if "$dest" daemon restart >/dev/null 2>&1; then
                 say "Restarted BitBar daemon on $(installed_version "$dest")"
             else
-                warn "BitBar daemon is running an older build (queue active); run 'bitbar daemon restart' when idle"
+                warn "BitBar daemon is running a different build (queue active); run 'bitbar daemon restart' when idle"
             fi
             ;;
     esac
