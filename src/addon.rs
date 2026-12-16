@@ -302,6 +302,14 @@ fn normalize(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).filter(char::is_ascii_alphanumeric).collect()
 }
 
+fn has_unwanted_variant(wanted_lower: &str, found_lower: &str) -> bool {
+    const VARIANTS: &[&str] = &[
+        "slowed", "reverb", "sped up", "speed up", "nightcore", "instrumental",
+        "karaoke", "acapella", "a capella", "cover", "live", "remix", "8d", "lofi",
+    ];
+    VARIANTS.iter().any(|tag| found_lower.contains(tag) && !wanted_lower.contains(tag))
+}
+
 fn close_match(wanted: &Track, found: &Track) -> bool {
     let wanted_title = normalize(&wanted.title);
     let found_title = normalize(&found.title);
@@ -311,12 +319,15 @@ fn close_match(wanted: &Track, found: &Track) -> bool {
         !(wanted_title == found_title || wanted_title.contains(&found_title) || found_title.contains(&wanted_title)) {
         return false;
     }
+    if has_unwanted_variant(&wanted.title.to_ascii_lowercase(), &found.title.to_ascii_lowercase()) {
+        return false;
+    }
     if !wanted_artist.is_empty() && !found_artist.is_empty() &&
         !(wanted_artist.contains(&found_artist) || found_artist.contains(&wanted_artist)) {
         return false;
     }
     match (wanted.duration, found.duration) {
-        (Some(a), Some(b)) => a.abs_diff(b) <= 3,
+        (Some(a), Some(b)) => a.abs_diff(b) <= 4,
         _ => true,
     }
 }
@@ -493,5 +504,14 @@ mod tests {
         assert_eq!(upgrade.track.quality, "flac 16/44");
         assert_eq!(upgrade.track.playback_url.as_deref(), Some("https://audio.example/temporary"));
         assert_eq!(mask_addon_url(&format!("http://{address}/private-test-token")), "127.0.0.1");
+    }
+
+    #[test]
+    fn close_match_rejects_unrequested_remix_or_slowed_variants() {
+        let wanted = track("Therefore I Am", "Billie Eilish", Some(175));
+        let slowed = track("Therefore I Am (Slowed + Reverb)", "Billie Eilish", Some(175));
+        let exact = track("Therefore I Am", "Billie Eilish", Some(175));
+        assert!(!close_match(&wanted, &slowed));
+        assert!(close_match(&wanted, &exact));
     }
 }

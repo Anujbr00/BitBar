@@ -38,6 +38,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
+        "queue" => queue_command(),
         "popup" => crate::popup::run(),
         "mini" => crate::native_popup::run_mini(),
         "login" => login(&args[1..]),
@@ -286,13 +287,30 @@ fn bar_command(args: &[String]) -> Result<(), String> {
 
 fn idle_status() -> daemon::Status {
     daemon::Status {
-        text: String::new(), class: "idle".into(), track: None, next_track: None, up_next: Vec::new(),
+        text: String::new(), class: "idle".into(), track: None, next_track: None, up_next: Vec::new(), queue: Vec::new(),
         shuffle: false, repeat: false, position: 0.0, duration: 0.0, paused: false, playing: false,
         queue_length: 0, queue_index: None, volume: 100.0, audio_backend: "none".into(),
         audio_backend_reason: String::new(), theme: String::new(), quality: String::new(),
         eq_preset: String::new(), eq_gains: [0; 5], logged_in: false, login_storage: String::new(),
         autoplay: true,
     }
+}
+
+fn queue_command() -> Result<(), String> {
+    let Some(status) = fetch_status()? else {
+        println!("Queue is empty");
+        return Ok(());
+    };
+    if status.queue.is_empty() {
+        println!("Queue is empty");
+        return Ok(());
+    }
+    for (index, track) in status.queue.iter().enumerate() {
+        let marker = if status.queue_index == Some(index) { "▶" } else { " " };
+        let quality = if track.quality.is_empty() { String::new() } else { format!(" [{}]", track.quality) };
+        println!("{marker} {:>2}. {}{quality} ({})", index + 1, track.label(), track.display_duration());
+    }
+    Ok(())
 }
 
 fn apply_bar_option(options: &mut crate::bar::Options, flag: &str, value: &str) -> Result<(), String> {
@@ -362,7 +380,7 @@ fn status(as_json: bool) -> Result<(), String> {
 }
 
 fn print_help() {
-    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
+    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
 }
 
 #[cfg(test)]

@@ -325,6 +325,7 @@ mod tests {
             track: Some(current),
             next_track: Some(upcoming.clone()),
             up_next: vec![upcoming],
+            queue: Vec::new(),
             shuffle: true,
             repeat: false,
             position: 50.0,

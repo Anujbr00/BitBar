@@ -71,7 +71,7 @@ enum PopupMode { Search, Mini }
 #[derive(Clone, Copy)]
 struct CommandEntry { name: &'static str, description: &'static str, badge: &'static str }
 
-const COMMANDS: [CommandEntry; 8] = [
+const COMMANDS: [CommandEntry; 9] = [
     CommandEntry { name: "/login", description: "Optional YouTube Music sign-in", badge: "optional" },
     CommandEntry { name: "/quality", description: "Choose audio quality", badge: "auto" },
     CommandEntry { name: "/eq", description: "Five-band equalizer", badge: "Flat" },
@@ -79,6 +79,7 @@ const COMMANDS: [CommandEntry; 8] = [
     CommandEntry { name: "/addons", description: "Manage configured add-ons", badge: "manage" },
     CommandEntry { name: "/theme", description: "Light or dark appearance", badge: "dark" },
     CommandEntry { name: "/settings", description: "Playback and interface settings", badge: "open" },
+    CommandEntry { name: "/queue", description: "View current & autoplay queue", badge: "open" },
     CommandEntry { name: "/mini", description: "Open floating mini-player", badge: "open" },
 ];
 
@@ -216,7 +217,7 @@ impl Drop for MiniControl {
 }
 
 fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
-    let initial_status = if mode == PopupMode::Mini { fetch_status() } else { None };
+    let initial_status = fetch_status();
     let mini_control = if mode == PopupMode::Mini { Some(MiniControl::bind()?) } else { None };
     let initial_cover = initial_status.as_ref().and_then(|status| status.track.as_ref())
         .and_then(|track| load_covers(std::slice::from_ref(track)).into_iter().next().flatten());
@@ -235,7 +236,18 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
     let mono_font = load_font("JetBrains Mono").unwrap_or_else(|| font.clone());
 
     let width = mode.width();
-    let height = if mode == PopupMode::Mini { mini_window_height(initial_status.as_ref()) } else { mode.height() };
+    let height = if mode == PopupMode::Mini {
+        mini_window_height(initial_status.as_ref())
+    } else {
+        let home_count = home_tracks(initial_status.as_ref()).len().min(MAX_ROWS) as u32;
+        if home_count == 0 {
+            mode.height()
+        } else if home_count > 1 {
+            (SONGS_START + (home_count - 1) * SONG_ROW_HEIGHT + FOOTER_HEIGHT + 2).min(MAX_HEIGHT)
+        } else {
+            (TOP_RESULT_Y + TOP_CARD_HEIGHT + 8 + FOOTER_HEIGHT + 2).min(MAX_HEIGHT)
+        }
+    };
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
     let fractional_scale = fractional_scale_manager.get_fractional_scale(&surface, &qh, ());
@@ -261,6 +273,11 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
 
     let pool = SlotPool::new((WIDTH * MAX_HEIGHT * 4 * 4) as usize, &shm)
         .map_err(|_| "could not allocate the popup drawing buffer".to_owned())?;
+    let initial_message = if mode == PopupMode::Mini || initial_status.as_ref().is_some_and(|s| s.track.is_some()) {
+        String::new()
+    } else {
+        "Type a song, artist, or album".into()
+    };
     let mut app = Spotlight {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -304,7 +321,7 @@ fn run_mode(mode: PopupMode) -> Result<Option<String>, String> {
         status: initial_status,
         last_status_poll: Instant::now(),
         selected: 0,
-        message: if mode == PopupMode::Mini { String::new() } else { "Type a song, artist, or album".into() },
+        message: initial_message,
         outcome: None,
     };
     while !app.exit {
@@ -439,7 +456,34 @@ struct Spotlight {
     outcome: Option<String>,
 }
 
+fn home_tracks(status: Option<&daemon::Status>) -> Vec<Track> {
+    let Some(status) = status else { return Vec::new(); };
+    let Some(current) = status.track.as_ref() else { return Vec::new(); };
+    let mut list = Vec::with_capacity(1 + status.up_next.len().min(MAX_ROWS - 1));
+    list.push(current.clone());
+    list.extend(status.up_next.iter().take(MAX_ROWS - 1).cloned());
+    list
+}
+
 impl Spotlight {
+    fn showing_home_queue(&self) -> bool {
+        self.mode == PopupMode::Search
+            && !self.command_palette
+            && self.query.trim().is_empty()
+            && self.results.is_empty()
+            && self.status.as_ref().is_some_and(|status| status.track.is_some())
+    }
+
+    fn visible_search_count(&self) -> usize {
+        if !self.results.is_empty() {
+            self.results.len().min(MAX_ROWS)
+        } else if self.showing_home_queue() {
+            home_tracks(self.status.as_ref()).len().min(MAX_ROWS)
+        } else {
+            0
+        }
+    }
+
     fn desired_height(&self) -> u32 {
         if self.mode == PopupMode::Mini { return mini_window_height(self.status.as_ref()); }
         if self.command_palette {
@@ -450,10 +494,11 @@ impl Spotlight {
             }};
             return (INPUT_HEIGHT + content + FOOTER_HEIGHT + 2).min(MAX_HEIGHT);
         }
-        if self.results.is_empty() {
+        let visible = self.visible_search_count();
+        if visible == 0 {
             return (INPUT_HEIGHT + SECTION_HEIGHT + 40 + FOOTER_HEIGHT + 2).min(MAX_HEIGHT);
         }
-        let rows = self.results.len().min(MAX_ROWS) as u32;
+        let rows = visible as u32;
         let content = if rows > 1 { SONGS_START + (rows - 1) * SONG_ROW_HEIGHT } else { TOP_RESULT_Y + TOP_CARD_HEIGHT + 8 };
         (content + FOOTER_HEIGHT + 2).min(MAX_HEIGHT)
     }
@@ -484,7 +529,7 @@ impl Spotlight {
                 filter: self.page_filter.as_deref(), input: self.palette_input.as_ref(),
             });
         } else {
-            render(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, &self.query, &self.results, &self.covers, self.selected, &self.message);
+            render(canvas, buffer_width, buffer_height, self.width, self.height, scale, &self.font, &self.mono_font, &theme, &self.query, &self.results, self.status.as_ref(), &self.covers, self.selected, &self.message);
         }
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, buffer_width as i32, buffer_height as i32);
@@ -610,6 +655,27 @@ impl Spotlight {
     }
 
     fn submit(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        if self.showing_home_queue() {
+            let Some(status) = self.status.clone() else { return; };
+            let result = if self.selected == 0 {
+                self.send_palette("toggle", "", None, 0)
+            } else if let Some(target) = daemon::upcoming_index(status.queue_index, status.queue_length, status.repeat, self.selected - 1) {
+                self.send_palette("queue-select", "", None, target)
+            } else {
+                Ok(())
+            };
+            match result {
+                Ok(()) => {
+                    self.selected = 0;
+                    self.refresh_status(qh);
+                }
+                Err(error) => {
+                    self.message = error;
+                    self.redraw(qh);
+                }
+            }
+            return;
+        }
         if self.results.is_empty() || self.searched_query != self.query.trim() {
             self.search(conn, qh);
             return;
@@ -731,6 +797,7 @@ impl Spotlight {
             "/login" if args.is_empty() => Ok(self.open_page(PaletteView::Login)),
             "/login" => Err("Use /login to open setup or /login logout to sign out".into()),
             "/settings" => Ok(self.open_page(PaletteView::Settings)),
+            "/queue" => Ok(self.open_page(PaletteView::Queue)),
             "/mini" => {
                 spawn_mini()?;
                 self.exit = true;
@@ -763,6 +830,21 @@ impl Spotlight {
                 Row::new("/account · YouTube Music", "Your account playlists", Action::AccountLibrary),
                 Row::new("/save", "Save the current queue", Action::Prompt(Field::PlaylistName)),
             ].into_iter().chain(playlist::list().into_iter().map(|item| Row::new(&item.name, format!("Local · {} tracks", item.tracks.len()), Action::Playlist(item.name.clone())))).collect(),
+            PaletteView::Queue => {
+                let status = fetch_status();
+                match status {
+                    Some(status) if !status.queue.is_empty() => status.queue.iter().enumerate().map(|(index, track)| {
+                        let prefix = if status.queue_index == Some(index) { "▶ " } else { "" };
+                        let detail = if status.queue_index == Some(index) {
+                            if track.quality.is_empty() { "Now playing".into() } else { format!("Playing · {}", track.quality) }
+                        } else {
+                            track.display_duration()
+                        };
+                        Row::new(format!("{prefix}{}. {}", index + 1, track.label()), detail, Action::QueueSelect(index))
+                    }).collect(),
+                    _ => Vec::new(),
+                }
+            }
             PaletteView::Addons => std::iter::once(Row::new("/add", "Add from a URL", Action::Prompt(Field::AddonUrl)))
                 .chain(addon::summaries().into_iter().map(|item| Row::new(&item.name, item.host, Action::Addon(item.name.clone())))).collect(),
             PaletteView::Login => {
@@ -866,6 +948,12 @@ impl Spotlight {
                 Ok("ENTER OPEN   / FILTER   ESC BACK".into())
             }
             Action::Play(name) => { self.send_palette("playlist-open", &name, None, 0)?; Ok("Playing saved playlist".into()) }
+            Action::QueueSelect(index) => {
+                self.send_palette("queue-select", "", None, index)?;
+                self.status = fetch_status();
+                self.palette_items = self.page_rows(PaletteView::Queue);
+                Ok("Playing selected queue track".into())
+            }
             Action::AccountLibrary => {
                 self.start_palette_job(|| account_library::playlists().map(PaletteCompletion::AccountLibrary));
                 Ok("Loading your YouTube Music playlists…".into())
@@ -1154,6 +1242,26 @@ impl Spotlight {
         }
     }
 
+    fn reset_home_view(&mut self) {
+        self.results.clear();
+        self.covers.clear();
+        self.searched_query.clear();
+        self.selected = 0;
+        if self.query.is_empty() {
+            self.status = fetch_status();
+            if let Some(track) = self.status.as_ref().and_then(|s| s.track.as_ref()) {
+                self.covers = load_covers(std::slice::from_ref(track));
+            }
+            self.message = if self.status.as_ref().is_some_and(|s| s.track.is_some()) {
+                String::new()
+            } else {
+                "Type a song, artist, or album".into()
+            };
+        } else {
+            self.message.clear();
+        }
+    }
+
     fn handle_key(&mut self, conn: &Connection, qh: &QueueHandle<Self>, event: KeyEvent) {
         if self.mode == PopupMode::Mini {
             match event.keysym {
@@ -1182,22 +1290,21 @@ impl Spotlight {
             Keysym::Return => self.submit(conn, qh),
             Keysym::BackSpace => {
                 self.query.pop();
-                self.results.clear();
-                self.covers.clear();
-                self.searched_query.clear();
-                self.selected = 0;
-                self.message = if self.query.is_empty() { "Type a song, artist, or album".into() } else { String::new() };
+                self.reset_home_view();
                 self.redraw(qh);
             }
             Keysym::Up => {
-                if !self.results.is_empty() { self.selected = self.selected.saturating_sub(1); self.redraw(qh); }
+                let count = self.visible_search_count();
+                if count > 0 { self.selected = self.selected.saturating_sub(1); self.redraw(qh); }
             }
             Keysym::Down => {
-                if !self.results.is_empty() { self.selected = (self.selected + 1).min(self.results.len() - 1); self.redraw(qh); }
+                let count = self.visible_search_count();
+                if count > 0 { self.selected = (self.selected + 1).min(count - 1); self.redraw(qh); }
             }
             _ => {
                 if self.modifiers.ctrl && event.keysym == Keysym::a {
-                    self.query.clear(); self.results.clear(); self.covers.clear(); self.searched_query.clear(); self.selected = 0;
+                    self.query.clear();
+                    self.reset_home_view();
                 } else if self.modifiers.ctrl && event.keysym == Keysym::m {
                     if let Err(error) = spawn_mini() { self.message = error; }
                     else { self.exit = true; }
@@ -1291,7 +1398,8 @@ impl PointerHandler for Spotlight {
                     self.click_palette(event.position.1, qh);
                 }
                 PointerEventKind::Press { button, .. } if button == 0x110 && self.mode == PopupMode::Search => {
-                    if let Some(index) = search_result_at(self.width, event.position.0, event.position.1, self.results.len()) {
+                    let count = self.visible_search_count();
+                    if let Some(index) = search_result_at(self.width, event.position.0, event.position.1, count) {
                         self.selected = index;
                         self.submit(conn, qh);
                     }
@@ -1370,7 +1478,7 @@ fn draw_key_hints(canvas: &mut [u8], width: usize, height: usize, ui_font: &Font
     }
 }
 
-fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, query: &str, results: &[Track], covers: &[Option<Vec<u8>>], selected: usize, message: &str) {
+fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_width: u32, logical_height: u32, scale_120: u32, ui_font: &Font, mono_font: &Font, theme: &Theme, query: &str, results: &[Track], status: Option<&daemon::Status>, covers: &[Option<Vec<u8>>], selected: usize, message: &str) {
     let width = buffer_width as usize;
     let height = buffer_height as usize;
     let scale = scale_120.max(1) as f32 / 120.0;
@@ -1388,17 +1496,24 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
         let caret_x = px(40) + text_width(ui_font, input, 17.0 * scale).min(px(logical_width as i32 - 70) as f32) as i32 + px(2);
         fill_rect(canvas, width, height, caret_x, px(14), px(1).max(1), px(18), theme.accent);
     }
+    let home = if results.is_empty() && query.trim().is_empty() { home_tracks(status) } else { Vec::new() };
+    let showing_home = !home.is_empty();
+    let display_tracks: &[Track] = if !results.is_empty() { results } else { &home };
+
     let footer_y = px(logical_height as i32 - FOOTER_HEIGHT as i32);
     fill_rect(canvas, width, height, px(1), footer_y, px(logical_width as i32 - 2), px(1).max(1), theme.border);
     fill_rect(canvas, width, height, px(1), footer_y + px(1), px(logical_width as i32 - 2), px(FOOTER_HEIGHT as i32 - 2), theme.background);
-    let actions: &[(&str, &str)] = if results.is_empty() {
-        &[("Search", "Enter"), ("Commands", "/"), ("Close", "Esc")]
+    let actions: &[(&str, &str)] = if display_tracks.is_empty() {
+        &[("Search", "Enter"), ("Mini", "Ctrl+M"), ("Commands", "/"), ("Close", "Esc")]
+    } else if showing_home {
+        let primary = if selected == 0 { ("Toggle", "Enter") } else { ("Play", "Enter") };
+        &[primary, ("Mini", "Ctrl+M"), ("Navigate", "↑↓"), ("Commands", "/")]
     } else {
         &[("Play", "Enter"), ("Queue", "Shift+Enter"), ("Navigate", "↑↓"), ("Commands", "/"), ("Close", "Esc")]
     };
     draw_key_hints(canvas, width, height, ui_font, mono_font, theme, footer_y, scale, actions);
 
-    if results.is_empty() {
+    if display_tracks.is_empty() {
         let text = if message.is_empty() { "Type a song, artist, or album" } else { message };
         let lower = message.to_ascii_lowercase();
         let color = if lower.contains("error") || lower.contains("failed") || lower.contains("offline") { theme.error } else { theme.text_dim };
@@ -1407,7 +1522,12 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
     }
 
     let top_label_y = INPUT_HEIGHT as i32 + 15;
-    draw_text(canvas, width, height, ui_font, "Top result", px(14), px(top_label_y), 10.0 * scale, theme.text_dim, px(logical_width as i32 - 28));
+    let top_label = if showing_home {
+        if status.is_some_and(|s| s.paused) { "Now playing · paused" } else { "Now playing" }
+    } else {
+        "Top result"
+    };
+    draw_text(canvas, width, height, ui_font, top_label, px(14), px(top_label_y), 10.0 * scale, theme.text_dim, px(logical_width as i32 - 28));
     let card_x = px(12);
     let card_y = px(TOP_RESULT_Y as i32);
     let card_w = px(logical_width as i32 - 24);
@@ -1415,7 +1535,7 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
     let card_fill = if selected == 0 { theme.hover } else { theme.elevated };
     fill_rounded(canvas, width, height, card_x, card_y, card_w, card_h, px(6), card_fill);
     stroke_rounded(canvas, width, height, card_x, card_y, card_w, card_h, px(6), px(1).max(1), if selected == 0 { theme.accent } else { theme.border_strong });
-    let top = &results[0];
+    let top = &display_tracks[0];
     let art_x = card_x + px(10);
     let art_y = card_y + px(10);
     let art_size = px(44);
@@ -1428,15 +1548,26 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
     stroke_rounded(canvas, width, height, art_x, art_y, art_size, art_size, px(4), px(1).max(1), theme.border);
     let top_text_x = card_x + px(66);
     draw_text(canvas, width, height, ui_font, &top.title, top_text_x, card_y + px(27), 13.5 * scale, theme.text, card_w - px(130));
-    let top_subtitle = if top.album.is_empty() { top.artist.clone() } else { format!("{} · {}", top.artist, top.album) };
+    let top_subtitle = if showing_home && !top.quality.is_empty() {
+        if top.artist.is_empty() { top.quality.clone() } else { format!("{} · {}", top.artist, top.quality) }
+    } else if top.album.is_empty() {
+        top.artist.clone()
+    } else {
+        format!("{} · {}", top.artist, top.album)
+    };
     draw_text(canvas, width, height, ui_font, &top_subtitle, top_text_x, card_y + px(45), 10.5 * scale, theme.text_dim, card_w - px(130));
     draw_text(canvas, width, height, mono_font, &top.display_duration(), card_x + card_w - px(48), card_y + px(36), 9.0 * scale, theme.text_dim, px(38));
 
-    if results.len() == 1 { return; }
+    if display_tracks.len() == 1 { return; }
     let songs_label_y = SONGS_START as i32 - 4;
-    draw_text(canvas, width, height, ui_font, "Songs", px(14), px(songs_label_y), 10.0 * scale, theme.text_dim, px(logical_width as i32 - 28));
+    let songs_label = if showing_home {
+        if status.is_some_and(|s| s.autoplay && !s.repeat) { "Up next · Autoplay" } else { "Up next" }
+    } else {
+        "Songs"
+    };
+    draw_text(canvas, width, height, ui_font, songs_label, px(14), px(songs_label_y), 10.0 * scale, theme.text_dim, px(logical_width as i32 - 28));
     let songs_y = SONGS_START as i32;
-    for (track_index, track) in results.iter().enumerate().skip(1).take(MAX_ROWS - 1) {
+    for (track_index, track) in display_tracks.iter().enumerate().skip(1).take(MAX_ROWS - 1) {
         let row = track_index - 1;
         let y = songs_y + row as i32 * SONG_ROW_HEIGHT as i32;
         if track_index == selected {
@@ -1448,7 +1579,7 @@ fn render(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical_widt
         let label = if track.artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.title, track.artist) };
         draw_text(canvas, width, height, ui_font, &label, px(38), px(y + 20), 11.5 * scale, theme.text, px(logical_width as i32 - 96));
         draw_text(canvas, width, height, mono_font, &track.display_duration(), px(logical_width as i32 - 50), px(y + 20), 9.0 * scale, theme.text_dim, px(38));
-        if track_index + 1 < results.len().min(MAX_ROWS) { fill_rect(canvas, width, height, px(38), px(y + SONG_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 52), px(1).max(1), theme.border); }
+        if track_index + 1 < display_tracks.len().min(MAX_ROWS) { fill_rect(canvas, width, height, px(38), px(y + SONG_ROW_HEIGHT as i32 - 1), px(logical_width as i32 - 52), px(1).max(1), theme.border); }
     }
 }
 
@@ -1703,7 +1834,8 @@ fn render_mini(canvas: &mut [u8], buffer_width: u32, buffer_height: u32, logical
     draw_text(canvas, width, height, mono_font, &format!("{volume:.0}%"), px(logical_width as i32 - 42), px(151), 8.0 * scale, theme.text_dim, px(36));
 
     fill_rect(canvas, width, height, px(1), px(160), px(logical_width as i32 - 2), px(1).max(1), theme.border);
-    draw_text(canvas, width, height, ui_font, "Up next", px(12), px(176), 10.0 * scale, theme.text_dim, px(90));
+    let queue_heading = if status.is_some_and(|s| s.autoplay && !s.repeat) { "Up next · autoplay" } else { "Up next" };
+    draw_text(canvas, width, height, ui_font, queue_heading, px(12), px(176), 10.0 * scale, theme.text_dim, px(140));
     if let Some(status) = status {
         draw_text(canvas, width, height, mono_font, &format!("{} queued", status.up_next.len()), px(logical_width as i32 - 74), px(176), 8.0 * scale, theme.text_muted, px(60));
         if status.up_next.is_empty() {
@@ -1777,7 +1909,7 @@ mod mini_player_tests {
     #[test]
     fn slash_palette_contains_and_filters_the_specified_commands() {
         let all: Vec<_> = filtered_commands("").into_iter().map(|index| COMMANDS[index].name).collect();
-        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings", "/mini"]);
+        assert_eq!(all, ["/login", "/quality", "/eq", "/playlist", "/addons", "/theme", "/settings", "/queue", "/mini"]);
         let eq: Vec<_> = filtered_commands("eq").into_iter().map(|index| COMMANDS[index].name).collect();
         assert_eq!(eq, ["/eq"]);
         let playlist = "playlist play Road trip";

@@ -130,7 +130,7 @@ enum AudioCommand {
     Volume(f64),
     SeekRelative(f64),
     SeekAbsolute(f64),
-    SeekTo(f64, bool),
+    SeekTo(f64, bool, std::sync::mpsc::SyncSender<()>),
     Eq([i8; 5]),
     Stop,
 }
@@ -174,7 +174,12 @@ impl NativeAudioHandle {
                     Ok(AudioCommand::Volume(volume)) => { player.set_volume(volume); false }
                     Ok(AudioCommand::SeekRelative(seconds)) => { player.seek_relative(seconds); false }
                     Ok(AudioCommand::SeekAbsolute(seconds)) => { player.seek_absolute(seconds); false }
-                    Ok(AudioCommand::SeekTo(seconds, paused)) => { player.seek_to(seconds, paused); false }
+                    Ok(AudioCommand::SeekTo(seconds, paused, ack)) => {
+                        player.seek_to(seconds, paused);
+                        if let Ok(mut state) = worker_state.write() { *state = player.state(); }
+                        let _ = ack.send(());
+                        false
+                    }
                     Ok(AudioCommand::Eq(gains)) => {
                         if let Ok(mut filter) = player.eq.lock() { filter.set_gains(gains); }
                         false
@@ -194,8 +199,15 @@ impl NativeAudioHandle {
         }
     }
 
-    pub fn seek_to(&self, seconds: f64, paused: bool) -> Result<(), String> {
-        self.send(AudioCommand::SeekTo(seconds, paused))
+    pub fn seek_to_sync(&self, seconds: f64, paused: bool) -> Result<(), String> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        self.send(AudioCommand::SeekTo(seconds, paused, ack_tx))?;
+        ack_rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "native audio seek timed out".to_owned())
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.state().duration
     }
 
     pub fn set_eq(&self, gains: [i8; 5]) -> Result<(), String> { self.send(AudioCommand::Eq(gains)) }

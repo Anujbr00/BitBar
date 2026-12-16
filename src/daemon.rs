@@ -37,6 +37,8 @@ pub struct Status {
     #[serde(default)]
     pub up_next: Vec<Track>,
     #[serde(default)]
+    pub queue: Vec<Track>,
+    #[serde(default)]
     pub shuffle: bool,
     #[serde(default)]
     pub repeat: bool,
@@ -439,6 +441,7 @@ impl DaemonState {
             track,
             next_track,
             up_next,
+            queue: self.queue.clone(),
             shuffle: self.shuffle,
             repeat: self.repeat,
             position: playback.position,
@@ -770,7 +773,7 @@ fn is_generation_active(weak: &Weak<Mutex<DaemonState>>, generation: u64, index:
 }
 
 fn with_active_upgrade<F>(weak: &Weak<Mutex<DaemonState>>, generation: u64, index: usize, video_id: &str, apply: F) -> bool
-where F: FnOnce(&mut DaemonState, f64, bool) -> bool {
+where F: FnOnce(&mut DaemonState, f64, f64, bool) -> bool {
     let Some(arc) = weak.upgrade() else { return false; };
     let Ok(mut state) = arc.lock() else { return false; };
     let active = !state.shutting_down
@@ -778,11 +781,11 @@ where F: FnOnce(&mut DaemonState, f64, bool) -> bool {
         && state.index == Some(index)
         && state.current().is_some_and(|track| track.video_id == video_id);
     if !active { return false; }
-    let Some((pos, was_paused)) = state.player.as_mut()
+    let Some((pos, dur, was_paused)) = state.player.as_mut()
         .and_then(|player| player.state().ok())
         .filter(|playback| !playback.idle)
-        .map(|playback| (playback.position.max(0.0), playback.paused)) else { return false; };
-    apply(&mut state, pos, was_paused)
+        .map(|playback| (playback.position.max(0.0), playback.duration.max(0.0), playback.paused)) else { return false; };
+    apply(&mut state, pos, dur, was_paused)
 }
 
 fn swap_to_mpv_upgrade(
@@ -795,7 +798,7 @@ fn swap_to_mpv_upgrade(
     stream_file: Option<PathBuf>,
     reason: String,
 ) -> bool {
-    with_active_upgrade(weak, generation, index, video_id, |state, pos, was_paused| {
+    with_active_upgrade(weak, generation, index, video_id, |state, pos, _dur, was_paused| {
         if state.load_with_mpv(source).is_err() { return false; }
         if let Some(player) = state.player.as_mut() {
             let _ = player.seek_absolute(pos);
@@ -829,8 +832,12 @@ fn spawn_lossless_upgrade(
                 }
                 match NativeAudioHandle::start_paused(addon_file.clone(), volume, eq_gains) {
                     Ok(handle) => {
-                        let swapped = with_active_upgrade(&weak, generation, index, &track.video_id, |state, pos, was_paused| {
-                            if handle.seek_to(pos, was_paused).is_err() { return false; }
+                        let addon_dur = handle.duration_secs();
+                        let swapped = with_active_upgrade(&weak, generation, index, &track.video_id, |state, pos, current_dur, was_paused| {
+                            if addon_dur < 10.0 || (current_dur > 0.0 && (addon_dur - current_dur).abs() > 8.0) {
+                                return false;
+                            }
+                            if handle.seek_to_sync(pos, was_paused).is_err() { return false; }
                             state.player = Some(AudioBackend::Native(handle));
                             state.backend_reason.clear();
                             state.commit_track(index, upgrade.track, Some(addon_file.clone()));

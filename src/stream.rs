@@ -207,12 +207,17 @@ fn download_native(client: &Client, stream: &ResolvedStream, directory: &Path, v
     if let Some(visitor) = &stream.visitor { request = request.header("X-Goog-Visitor-Id", visitor); }
     let mut response = request.send().map_err(|_| "could not fetch the resolved audio stream".to_owned())?;
     if !response.status().is_success() { return Err(format!("resolved audio stream returned HTTP {}", response.status().as_u16())); }
+    let expected_len = response.content_length();
     let path = unique_output_path(directory, video, "native");
     let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
         .map_err(|_| "could not create the temporary audio file".to_owned())?;
-    if response.copy_to(&mut file).is_err() {
+    let Ok(written) = response.copy_to(&mut file) else {
         let _ = fs::remove_file(&path);
         return Err("could not save the resolved audio stream".into());
+    };
+    if expected_len.is_some_and(|len| written < len) {
+        let _ = fs::remove_file(&path);
+        return Err("resolved audio stream was truncated".into());
     }
     file.flush().map_err(|_| "could not finish the temporary audio file".to_owned())?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| "could not secure the temporary audio file".to_owned())?;
