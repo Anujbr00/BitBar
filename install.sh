@@ -1420,15 +1420,35 @@ hover_repl = """    function hoverCard(key, anchorItem, hovered) {
         if (value === "media" && hovered && scene.isBitbarPlaying())
             return;"""
 
-if toggle_target not in text or hover_target not in text:
+hover_open_target = """    function openFromHover(key, anchorItem) {
+        const value = normalKey(key);
+        if (!scene.validCardKey(value) || value === "tray")
+            return;"""
+
+hover_open_repl = """    function openFromHover(key, anchorItem) {
+        const value = normalKey(key);
+        if (!scene.validCardKey(value) || value === "tray")
+            return;
+        if (value === "media" && scene.isBitbarPlaying())
+            return;"""
+
+if toggle_target not in text or hover_target not in text or hover_open_target not in text:
     sys.exit(1)
 
-text = text.replace(toggle_target, toggle_repl, 1).replace(hover_target, hover_repl, 1)
+text = (
+    text.replace(toggle_target, toggle_repl, 1)
+        .replace(hover_target, hover_repl, 1)
+        .replace(hover_open_target, hover_open_repl, 1)
+)
 with open(qml_path, "w", encoding="utf-8") as f:
     f.write(text)
 PY
         then
             say "Patched Ryoku Orpheus bar in $scene_qml to open bitbar mini when BitBar plays (backup: $scene_qml.bak)"
+            if have systemctl && systemctl --user is-active --quiet ryoku-shell.service 2>/dev/null; then
+                systemctl --user restart ryoku-shell.service >/dev/null 2>&1 || true
+                say "Reloaded Ryoku shell."
+            fi
             bar_status=patched
             return 0
         else
