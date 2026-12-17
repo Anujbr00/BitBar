@@ -1,7 +1,7 @@
 use crate::addon;
 use crate::ipc::{self, Listener, Stream};
 use crate::mpv::{Mpv, PlaybackEnd, PlaybackState};
-use crate::native_audio::NativeAudioHandle;
+use crate::native_audio::{NativeAudioHandle, WarmAudioEngine};
 use crate::stream::PreparedStream;
 use crate::stream_source::StreamingMediaSource;
 use crate::timing::{PlayTiming, BACKEND_MPV, SOURCE_ADDON, SOURCE_CACHE};
@@ -241,6 +241,7 @@ pub struct DaemonState {
     prefetched: Option<(String, StreamingMediaSource, Option<&'static str>)>,
     prefetching_video: Option<String>,
     scrobble_tracker: Option<ScrobbleTracker>,
+    warm_audio: Option<Arc<WarmAudioEngine>>,
     shutting_down: bool,
 }
 
@@ -278,6 +279,7 @@ impl DaemonState {
             prefetched: None,
             prefetching_video: None,
             scrobble_tracker: None,
+            warm_audio: None,
             shutting_down: false,
         }
     }
@@ -338,10 +340,12 @@ impl DaemonState {
         file: &Path,
         timing: Option<Arc<PlayTiming>>,
     ) -> Result<(), String> {
-        match NativeAudioHandle::start_timed(
+        match NativeAudioHandle::start_file_on_engine(
+            self.warm_audio.clone(),
             file.to_path_buf(),
             self.volume,
             self.settings.eq_gains,
+            false,
             timing.clone(),
         ) {
             Ok(player) => {
@@ -467,6 +471,7 @@ impl DaemonState {
         let directory = self.runtime_dir.join("streams");
         let volume = self.volume;
         let eq_gains = self.settings.eq_gains;
+        let warm_audio = self.warm_audio.clone();
         let has_addons = track.source == "ytmusic" && addon::has_addons();
         self.maybe_prefetch_similar();
         let timing = PlayTiming::new(&track.video_id);
@@ -536,20 +541,24 @@ impl DaemonState {
             update_pipeline(&weak, generation, "Decoding audio…");
             let (native_result, fallback_file) = match prepared {
                 PreparedStream::Streaming { source, hint_ext } => (
-                    NativeAudioHandle::start_stream_paused_timed(
+                    NativeAudioHandle::start_stream_on_engine(
+                        warm_audio.clone(),
                         Box::new(source),
                         hint_ext,
                         volume,
                         eq_gains,
+                        true,
                         Some(timing.clone()),
                     ),
                     None,
                 ),
                 PreparedStream::File(path) => (
-                    NativeAudioHandle::start_paused_timed(
+                    NativeAudioHandle::start_file_on_engine(
+                        warm_audio.clone(),
                         path.clone(),
                         volume,
                         eq_gains,
+                        true,
                         Some(timing.clone()),
                     ),
                     Some(path),
@@ -634,15 +643,16 @@ impl DaemonState {
                 pipeline_label_for(&active_track)
             };
             if check_addon {
-                spawn_lossless_upgrade(
-                    weak.clone(),
+                spawn_lossless_upgrade(LosslessUpgradeParams {
+                    weak: weak.clone(),
                     generation,
                     index,
-                    active_track,
+                    track: active_track,
                     directory,
-                    state.volume,
-                    state.settings.eq_gains,
-                );
+                    volume: state.volume,
+                    eq_gains: state.settings.eq_gains,
+                    warm_audio: state.warm_audio.clone(),
+                });
             }
             state.maybe_prefetch_similar();
             state.maybe_prefetch_next_track();
@@ -704,15 +714,16 @@ impl DaemonState {
         };
         if check_addon {
             if let Some(weak) = self.self_ref.clone() {
-                spawn_lossless_upgrade(
+                spawn_lossless_upgrade(LosslessUpgradeParams {
                     weak,
                     generation,
                     index,
-                    track.clone(),
+                    track: track.clone(),
                     directory,
-                    self.volume,
-                    self.settings.eq_gains,
-                );
+                    volume: self.volume,
+                    eq_gains: self.settings.eq_gains,
+                    warm_audio: self.warm_audio.clone(),
+                });
             }
         }
         self.maybe_prefetch_similar();
@@ -731,11 +742,13 @@ impl DaemonState {
             t.mark_resolved(SOURCE_ADDON);
         }
         if let Ok(source) = stream::open_addon_stream_timed(&url, timing) {
-            if let Ok(player) = NativeAudioHandle::start_stream_timed(
+            if let Ok(player) = NativeAudioHandle::start_stream_on_engine(
+                self.warm_audio.clone(),
                 Box::new(source),
                 None,
                 self.volume,
                 self.settings.eq_gains,
+                false,
                 timing.cloned(),
             ) {
                 self.player = Some(AudioBackend::Native(player));
@@ -765,11 +778,13 @@ impl DaemonState {
     ) -> Result<Option<PathBuf>, String> {
         match prepared {
             PreparedStream::Streaming { source, hint_ext } => {
-                match NativeAudioHandle::start_stream_timed(
+                match NativeAudioHandle::start_stream_on_engine(
+                    self.warm_audio.clone(),
                     Box::new(source),
                     hint_ext,
                     self.volume,
                     self.settings.eq_gains,
+                    false,
                     timing.clone(),
                 ) {
                     Ok(player) => {
@@ -1193,6 +1208,10 @@ pub fn run() -> Result<(), String> {
     if let Ok(mut state_guard) = state.lock() {
         state_guard.mpris_updates = Some(mpris_updates);
         state_guard.self_ref = Some(Arc::downgrade(&state));
+        state_guard.warm_audio = Some(Arc::new(WarmAudioEngine::spawn_init(
+            state_guard.volume,
+            state_guard.settings.eq_gains,
+        )));
     }
     let playback_state = Arc::downgrade(&state);
     thread::spawn(move || loop {
@@ -1397,6 +1416,9 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
                 .ok_or_else(|| "volume is missing".to_owned())?
                 .clamp(0.0, 130.0);
             state.volume = volume.round() as u8;
+            if let Some(warm) = state.warm_audio.as_ref() {
+                warm.set_volume_atomic(volume);
+            }
             if let Some(player) = state.player.as_mut() {
                 player.set_volume(volume)?;
             }
@@ -1454,6 +1476,9 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
             state.settings.set_eq_preset(&request.query)?;
             state.settings.save()?;
             let gains = state.settings.eq_gains;
+            if let Some(warm) = state.warm_audio.as_ref() {
+                warm.set_eq_atomic(gains);
+            }
             if let Some(player) = state.player.as_mut() {
                 player.set_eq(&gains)?;
             }
@@ -1468,6 +1493,9 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
             state.settings.set_band(request.index, gain)?;
             state.settings.save()?;
             let gains = state.settings.eq_gains;
+            if let Some(warm) = state.warm_audio.as_ref() {
+                warm.set_eq_atomic(gains);
+            }
             if let Some(player) = state.player.as_mut() {
                 player.set_eq(&gains)?;
             }
@@ -1778,7 +1806,7 @@ fn swap_to_mpv_upgrade(weak: &Weak<Mutex<DaemonState>>, req: MpvUpgrade<'_>) -> 
     )
 }
 
-fn spawn_lossless_upgrade(
+struct LosslessUpgradeParams {
     weak: Weak<Mutex<DaemonState>>,
     generation: u64,
     index: usize,
@@ -1786,7 +1814,20 @@ fn spawn_lossless_upgrade(
     directory: PathBuf,
     volume: u8,
     eq_gains: [i8; 5],
-) {
+    warm_audio: Option<Arc<WarmAudioEngine>>,
+}
+
+fn spawn_lossless_upgrade(params: LosslessUpgradeParams) {
+    let LosslessUpgradeParams {
+        weak,
+        generation,
+        index,
+        track,
+        directory,
+        volume,
+        eq_gains,
+        warm_audio,
+    } = params;
     thread::spawn(move || {
         let Some(upgrade) = addon::try_upgrade(&track) else {
             update_pipeline(&weak, generation, "YouTube Music");
@@ -1807,11 +1848,13 @@ fn spawn_lossless_upgrade(
                 if !is_generation_active(&weak, generation, index, &track.video_id) {
                     return;
                 }
-                match NativeAudioHandle::start_stream_paused_timed(
+                match NativeAudioHandle::start_stream_on_engine(
+                    warm_audio,
                     Box::new(addon_source),
                     None,
                     volume,
                     eq_gains,
+                    true,
                     None,
                 ) {
                     Ok(handle) => {

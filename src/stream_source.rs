@@ -14,7 +14,7 @@ use symphonia::core::io::MediaSource;
 
 use crate::timing::PlayTiming;
 
-pub const DEFAULT_INITIAL_CHUNK_BYTES: usize = 128 * 1024;
+pub const DEFAULT_INITIAL_CHUNK_BYTES: usize = 256 * 1024;
 pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_PREFETCH_CHUNK_BYTES: u64 = 256 * 1024;
 const READ_SLICE_BYTES: usize = 16 * 1024;
