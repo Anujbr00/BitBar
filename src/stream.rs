@@ -15,9 +15,58 @@ use crate::timing::{self, PlayTiming, SOURCE_YTDLP};
 use crate::track::Track;
 
 const YOUTUBE_PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YOUTUBE_VISITOR_EP: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const USER_AGENT_VISIONOS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const USER_AGENT_ANDROID_VR: &str =
     "com.google.android.apps.youtube.vr.pico/1.73.21 (Linux; U; Android 10; A8110 Build/QKQ1) gzip";
+
+static VISITOR_DATA: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn remember_visitor_data(visitor: &str) {
+    let trimmed = visitor.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return;
+    }
+    let cache = VISITOR_DATA.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(trimmed.to_owned());
+    }
+}
+
+fn cached_visitor_data() -> Option<String> {
+    let cache = VISITOR_DATA.get_or_init(|| std::sync::Mutex::new(None));
+    cache.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn fetch_visitor_data(client: &Client) -> Option<String> {
+    if let Some(cached) = cached_visitor_data() {
+        return Some(cached);
+    }
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00"
+            }
+        }
+    });
+    let response = client
+        .post(YOUTUBE_VISITOR_EP)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let json: Value = response.json().ok()?;
+    let visitor = json
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)?;
+    remember_visitor_data(visitor);
+    Some(visitor.to_owned())
+}
 
 #[derive(Clone, Copy)]
 struct PlayerProfile {
@@ -59,6 +108,7 @@ const NATIVE_PROFILES: &[PlayerProfile] = &[
 
 #[derive(Clone, Debug)]
 struct ResolvedStream {
+    profile_name: &'static str,
     url: String,
     user_agent: String,
     origin: String,
@@ -95,6 +145,45 @@ fn resolver_client() -> Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
+fn resolve_stream_native(
+    resolver: &Client,
+    video_id: &str,
+    quality: &str,
+) -> Option<ResolvedStream> {
+    let visitor = fetch_visitor_data(resolver);
+    // Try unauthenticated with visitor data first (VISIONOS -> ANDROID_VR).
+    for profile in NATIVE_PROFILES {
+        if let Ok(Some(stream)) = resolve_native_at(
+            resolver,
+            YOUTUBE_PLAYER,
+            video_id,
+            profile,
+            quality,
+            visitor.as_deref(),
+            None,
+        ) {
+            return Some(stream);
+        }
+    }
+    // Optional cookie fallback only when unauthenticated native resolution fails.
+    if let Some(cookie) = crate::auth::cookie_header() {
+        for profile in NATIVE_PROFILES {
+            if let Ok(Some(stream)) = resolve_native_at(
+                resolver,
+                YOUTUBE_PLAYER,
+                video_id,
+                profile,
+                quality,
+                visitor.as_deref(),
+                Some(&cookie),
+            ) {
+                return Some(stream);
+            }
+        }
+    }
+    None
+}
+
 pub fn download_track(track: &Track, directory: &Path) -> Result<PathBuf, String> {
     download_track_timed(track, directory, None)
 }
@@ -110,22 +199,18 @@ pub fn download_track_timed(
     let resolver = resolver_client()?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
     let quality = crate::settings::Settings::load().quality;
-    if crate::auth::status().logged_in {
-        for profile in NATIVE_PROFILES {
-            if let Ok(Some(stream)) = resolve_native(resolver, &track.video_id, profile, &quality) {
-                if let Some(t) = timing {
-                    t.mark_resolved(timing::source_from_profile(profile.name));
-                }
-                if let Ok(path) = download_native(
-                    client,
-                    &stream,
-                    directory,
-                    &track.video_id,
-                    timing.map(|t| t.as_ref()),
-                ) {
-                    return Ok(path);
-                }
-            }
+    if let Some(stream) = resolve_stream_native(resolver, &track.video_id, &quality) {
+        if let Some(t) = timing {
+            t.mark_resolved(timing::source_from_profile(stream.profile_name));
+        }
+        if let Ok(path) = download_native(
+            client,
+            &stream,
+            directory,
+            &track.video_id,
+            timing.map(|t| t.as_ref()),
+        ) {
+            return Ok(path);
         }
     }
     let path = download_ytdlp(&watch, directory, &track.video_id, &quality)?;
@@ -237,13 +322,16 @@ fn validate_video_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_native(
+fn resolve_native_at(
     client: &Client,
+    endpoint: &str,
     video: &str,
     profile: &PlayerProfile,
     quality: &str,
+    visitor_in: Option<&str>,
+    cookie: Option<&reqwest::header::HeaderValue>,
 ) -> Result<Option<ResolvedStream>, String> {
-    let client_context = json!({
+    let mut client_context = json!({
         "clientName": profile.name,
         "clientVersion": profile.version,
         "userAgent": profile.user_agent,
@@ -255,25 +343,30 @@ fn resolve_native(
         "deviceModel": profile.model,
         "androidSdkVersion": if profile.sdk == 0 { Value::Null } else { json!(profile.sdk) }
     });
+    if let Some(v) = visitor_in {
+        client_context["visitorData"] = Value::String(v.to_owned());
+    }
     let body = json!({
         "context": { "client": client_context, "user": {} },
         "videoId": video,
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let response = client
-        .post(YOUTUBE_PLAYER)
+    let mut req = client
+        .post(endpoint)
         .header("Content-Type", "application/json")
         .header("User-Agent", profile.user_agent)
         .header("Origin", "https://www.youtube.com")
         .header("Referer", "https://www.youtube.com/")
         .header("X-YouTube-Client-Name", profile.client_id)
-        .header("X-YouTube-Client-Version", profile.version)
-        .header(
-            "Cookie",
-            crate::auth::cookie_header()
-                .unwrap_or_else(|| reqwest::header::HeaderValue::from_static("SOCS=CAI")),
-        )
+        .header("X-YouTube-Client-Version", profile.version);
+    if let Some(v) = visitor_in {
+        req = req.header("X-Goog-Visitor-Id", v);
+    }
+    if let Some(cookie) = cookie {
+        req = req.header("Cookie", cookie.clone());
+    }
+    let response = req
         .json(&body)
         .send()
         .map_err(|_| format!("{} InnerTube request failed", profile.name))?;
@@ -283,6 +376,13 @@ fn resolve_native(
     let json: Value = response
         .json()
         .map_err(|_| "YouTube Player response was invalid JSON".to_owned())?;
+    let visitor_out = json
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(ref v) = visitor_out {
+        remember_visitor_data(v);
+    }
     if json
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -302,16 +402,13 @@ fn resolve_native(
     {
         return Ok(None);
     }
-    let visitor = json
-        .pointer("/responseContext/visitorData")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     Ok(Some(ResolvedStream {
+        profile_name: profile.name,
         url,
         user_agent: profile.user_agent.to_owned(),
         origin: "https://www.youtube.com".into(),
         referer: "https://www.youtube.com/".into(),
-        visitor,
+        visitor: visitor_out.or_else(|| visitor_in.map(str::to_owned)),
     }))
 }
 
@@ -597,5 +694,72 @@ mod tests {
     #[test]
     fn stream_filenames_do_not_include_paths_or_query_text() {
         assert_eq!(file_key("a/b?secret", "test"), "stream-test-a_b_secret");
+    }
+
+    #[test]
+    fn unauthenticated_native_resolver_uses_visitor_data_without_cookie() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp_body = serde_json::json!({
+                "playabilityStatus": { "status": "OK" },
+                "responseContext": { "visitorData": "vis-out-123" },
+                "streamingData": {
+                    "adaptiveFormats": [
+                        { "itag": 140, "mimeType": "audio/mp4", "url": "https://media.example/audio.m4a" }
+                    ]
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let endpoint = format!("http://{addr}/youtubei/v1/player");
+        let resolved = resolve_native_at(
+            &client,
+            &endpoint,
+            "LfgNorryffc",
+            &NATIVE_PROFILES[0],
+            "auto",
+            Some("vis-in-999"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let captured = handle.join().unwrap();
+        let lower = captured.to_ascii_lowercase();
+        assert!(lower.contains("x-goog-visitor-id: vis-in-999"));
+        assert!(!lower.contains("\ncookie:") && !lower.contains("\r\ncookie:"));
+        assert!(captured.contains("\"visitorData\":\"vis-in-999\""));
+        assert_eq!(resolved.profile_name, "VISIONOS");
+        assert_eq!(resolved.visitor.as_deref(), Some("vis-out-123"));
+    }
+
+    #[test]
+    #[ignore = "hits live YouTube Music search and player endpoints"]
+    fn live_search_resolves_audio_url() {
+        let tracks = crate::search::search_songs("Kavinsky Nightcall", 5).expect("live search");
+        assert!(!tracks.is_empty(), "search returned no tracks");
+        let resolver = resolver_client().expect("resolver client");
+        let resolved = resolve_stream_native(resolver, &tracks[0].video_id, "auto")
+            .expect("native resolver returned no stream");
+        assert!(resolved.url.starts_with("https://"));
     }
 }

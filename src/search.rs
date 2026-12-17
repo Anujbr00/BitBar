@@ -48,11 +48,21 @@ fn post_innertube(url: &str, body: &Value, label: &str) -> Result<Value, SearchE
         .send()
         .map_err(|_| SearchError(format!("YouTube Music {label} request failed")))?;
     if !response.status().is_success() {
-        return Err(SearchError(format!("YouTube Music {label} returned HTTP {}", response.status().as_u16())));
+        return Err(SearchError(format!(
+            "YouTube Music {label} returned HTTP {}",
+            response.status().as_u16()
+        )));
     }
-    response
+    let value: Value = response
         .json()
-        .map_err(|_| SearchError(format!("YouTube Music returned invalid {label} data")))
+        .map_err(|_| SearchError(format!("YouTube Music returned invalid {label} data")))?;
+    if let Some(visitor) = value
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+    {
+        crate::stream::remember_visitor_data(visitor);
+    }
+    Ok(value)
 }
 
 pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError> {
@@ -76,7 +86,10 @@ pub fn search_songs(query: &str, limit: usize) -> Result<Vec<Track>, SearchError
     let mut tracks = Vec::new();
     for item in items {
         if let Some(track) = parse_item(item) {
-            if !tracks.iter().any(|existing: &Track| existing.video_id == track.video_id) {
+            if !tracks
+                .iter()
+                .any(|existing: &Track| existing.video_id == track.video_id)
+            {
                 tracks.push(track);
                 if tracks.len() >= limit.max(1) {
                     break;
@@ -109,8 +122,14 @@ pub fn similar_songs(video_id: &str, limit: usize) -> Result<Vec<Track>, SearchE
     collect_keyed_items(&data, "playlistPanelVideoRenderer", &mut items);
     let mut tracks = Vec::new();
     for item in items {
-        let Some(track) = parse_panel_item(item) else { continue; };
-        if track.video_id == seed || tracks.iter().any(|existing: &Track| existing.video_id == track.video_id) {
+        let Some(track) = parse_panel_item(item) else {
+            continue;
+        };
+        if track.video_id == seed
+            || tracks
+                .iter()
+                .any(|existing: &Track| existing.video_id == track.video_id)
+        {
             continue;
         }
         tracks.push(track);
@@ -159,14 +178,23 @@ fn runs_text(value: Option<&Value>) -> String {
 }
 
 pub(crate) fn parse_panel_item(item: &Value) -> Option<Track> {
-    let video_id = item.get("videoId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+    let video_id = item
+        .get("videoId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
     let title = runs_text(item.get("title")).trim().to_owned();
     if title.is_empty() {
         return None;
     }
     let byline = {
         let long = runs_text(item.get("longBylineText"));
-        if long.trim().is_empty() { runs_text(item.get("shortBylineText")) } else { long }
+        if long.trim().is_empty() {
+            runs_text(item.get("shortBylineText"))
+        } else {
+            long
+        }
     };
     let mut names = Vec::new();
     for part in byline.split('•').map(str::trim).filter(|s| !s.is_empty()) {
@@ -270,7 +298,11 @@ fn find_watch_endpoint(node: &Value, result: &mut Option<String>) {
     }
     match node {
         Value::Object(map) => {
-            if let Some(id) = map.get("watchEndpoint").and_then(|endpoint| endpoint.get("videoId")).and_then(Value::as_str) {
+            if let Some(id) = map
+                .get("watchEndpoint")
+                .and_then(|endpoint| endpoint.get("videoId"))
+                .and_then(Value::as_str)
+            {
                 *result = Some(id.to_owned());
                 return;
             }
@@ -312,7 +344,10 @@ fn is_noise(text: &str) -> bool {
 }
 
 fn is_type_label(text: &str) -> bool {
-    matches!(text.to_ascii_lowercase().as_str(), "song" | "video" | "album" | "single" | "ep" | "playlist" | "artist")
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "song" | "video" | "album" | "single" | "ep" | "playlist" | "artist"
+    )
 }
 
 #[cfg(test)]
