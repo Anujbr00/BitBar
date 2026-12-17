@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 #[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -175,9 +175,13 @@ pub fn import_browser(id: &str) -> Result<LoginStatus, String> {
 
 pub fn clipboard_available() -> bool {
     #[cfg(unix)]
-    { crate::platform::on_path("wl-paste") }
+    {
+        crate::platform::on_path("wl-paste")
+    }
     #[cfg(windows)]
-    { true }
+    {
+        true
+    }
 }
 
 pub fn import_cookie(input: impl Read) -> Result<LoginStatus, String> {
@@ -416,13 +420,13 @@ fn reset_account_selection() -> Result<(), String> {
     }
 }
 
-fn write_fallback(path: &PathBuf, cookie: &str) -> Result<(), String> {
+fn write_fallback(path: &Path, cookie: &str) -> Result<(), String> {
     let data = serde_json::json!({ "cookie": cookie });
     crate::private_file::replace(path, data.to_string().as_bytes())
         .map_err(|_| "could not save the private login file".to_owned())
 }
 
-fn read_fallback(path: &PathBuf) -> Option<String> {
+fn read_fallback(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     validate_cookie(value.get("cookie")?.as_str()?).ok()

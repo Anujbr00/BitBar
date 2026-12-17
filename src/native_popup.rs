@@ -2,9 +2,9 @@
 //! All rendering, input handling, and scroll physics delegate to `popup_core::PopupCore`.
 
 use crate::popup_core::{
-    KeyMods, MAX_HEIGHT, MINI_BAR_GAP, MINI_SCALE_NUM, MINI_SCALE_DEN, MINI_WIDTH,
-    MiniControl, PopupCore, PopupKey, PopupMode, WIDTH, fetch_status, load_ui_fonts,
-    mini_logical_dim, toggle_existing_mini,
+    fetch_status, load_ui_fonts, mini_logical_dim, toggle_existing_mini, KeyMods, MiniControl,
+    PopupCore, PopupKey, PopupMode, MAX_HEIGHT, MINI_BAR_GAP, MINI_SCALE_DEN, MINI_SCALE_NUM,
+    MINI_WIDTH, WIDTH,
 };
 use crate::ui::scaled_dimension;
 use crate::updater;
@@ -16,18 +16,18 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
     },
     shell::{
-        WaylandSurface,
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
         },
+        WaylandSurface,
     },
-    shm::{Shm, ShmHandler, slot::SlotPool},
+    shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
@@ -35,8 +35,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop, globals::registry_queue_init,
+    delegate_noop,
+    globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, Dispatch, QueueHandle,
 };
 use wayland_protocols::wp::{
     fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
@@ -52,10 +54,14 @@ enum BarEdge {
 }
 
 fn mini_bar_edge() -> BarEdge {
-    let bottom = ["BITBAR_BAR_POSITION", "BITCHORD_BAR_POSITION"].into_iter().any(|name| {
-        std::env::var(name).is_ok_and(|value| value.eq_ignore_ascii_case("bottom"))
-    });
-    if bottom { BarEdge::Bottom } else { BarEdge::Top }
+    let bottom = ["BITBAR_BAR_POSITION", "BITCHORD_BAR_POSITION"]
+        .into_iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value.eq_ignore_ascii_case("bottom")));
+    if bottom {
+        BarEdge::Bottom
+    } else {
+        BarEdge::Top
+    }
 }
 
 fn mini_margins(
@@ -94,7 +100,9 @@ fn run_mode(mode: PopupMode, mini_options: MiniLaunchOptions) -> Result<Option<S
     let (outcome, restart_exe) = run_mode_inner(mode, mini_options)?;
     if let Some(exe_path) = restart_exe {
         let error = Command::new(&exe_path).arg("popup").exec();
-        return Err(format!("Updated BitBar, but could not restart popup: {error}"));
+        return Err(format!(
+            "Updated BitBar, but could not restart popup: {error}"
+        ));
     }
     Ok(outcome)
 }
@@ -134,15 +142,25 @@ fn run_mode_inner(
     mini_options: MiniLaunchOptions,
 ) -> Result<(Option<String>, Option<PathBuf>), String> {
     let initial_status = fetch_status();
-    let available_update = if mode == PopupMode::Search { updater::cached_update() } else { None };
+    let available_update = if mode == PopupMode::Search {
+        updater::cached_update()
+    } else {
+        None
+    };
     let update_check_rx = if mode == PopupMode::Search {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(updater::check_for_update().ok().flatten()); });
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check_for_update().ok().flatten());
+        });
         Some(rx)
     } else {
         None
     };
-    let mini_control = if mode == PopupMode::Mini { Some(MiniControl::bind()?) } else { None };
+    let mini_control = if mode == PopupMode::Mini {
+        Some(MiniControl::bind()?)
+    } else {
+        None
+    };
     let connection = Connection::connect_to_env()
         .map_err(|_| "Wayland display connection is unavailable".to_owned())?;
     let (globals, mut event_queue) = registry_queue_init(&connection)
@@ -155,13 +173,21 @@ fn run_mode_inner(
     let viewporter: wp_viewporter::WpViewporter = globals
         .bind(&qh, 1..=1, ())
         .map_err(|_| "Wayland viewporter is unavailable".to_owned())?;
-    let fractional_scale_manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|_| "Wayland fractional scaling is unavailable".to_owned())?;
+    let fractional_scale_manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 =
+        globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| "Wayland fractional scaling is unavailable".to_owned())?;
     let shm = Shm::bind(&globals, &qh)
         .map_err(|_| "Wayland shared-memory buffers are unavailable".to_owned())?;
     let (font, mono_font) = load_ui_fonts()?;
-    let core = PopupCore::new(mode, font, mono_font, initial_status, available_update, update_check_rx);
+    let core = PopupCore::new(
+        mode,
+        font,
+        mono_font,
+        initial_status,
+        available_update,
+        update_check_rx,
+    );
     let (width, height) = core.desired_logical_size();
 
     let backdrop = if mode == PopupMode::Mini {
@@ -183,7 +209,12 @@ fn run_mode_inner(
         b_layer.commit();
         let b_pool = SlotPool::new(16, &shm)
             .map_err(|_| "could not allocate mini-player backdrop buffer".to_owned())?;
-        Some(MiniBackdrop { layer: b_layer, viewport: b_viewport, pool: b_pool, configured: false })
+        Some(MiniBackdrop {
+            layer: b_layer,
+            viewport: b_viewport,
+            pool: b_pool,
+            configured: false,
+        })
     } else {
         None
     };
@@ -193,9 +224,18 @@ fn run_mode_inner(
     let fractional_scale = fractional_scale_manager.get_fractional_scale(&surface, &qh, ());
     surface.set_buffer_scale(1);
     viewport.set_destination(width as i32, height as i32);
-    let namespace = if mode == PopupMode::Mini { "bitbar-mini" } else { "bitbar-popup" };
-    let bar_edge = if mode == PopupMode::Mini { Some(mini_bar_edge()) } else { None };
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(namespace), None);
+    let namespace = if mode == PopupMode::Mini {
+        "bitbar-mini"
+    } else {
+        "bitbar-popup"
+    };
+    let bar_edge = if mode == PopupMode::Mini {
+        Some(mini_bar_edge())
+    } else {
+        None
+    };
+    let layer =
+        layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(namespace), None);
     if mini_options.anchor_x.is_some() || mini_options.anchor_y.is_some() {
         layer.set_exclusive_zone(-1);
     }
@@ -214,7 +254,11 @@ fn run_mode_inner(
     layer.set_size(width, height);
     layer.commit();
 
-    let pool_width = if mode == PopupMode::Mini { mini_logical_dim(MINI_WIDTH) } else { WIDTH };
+    let pool_width = if mode == PopupMode::Mini {
+        mini_logical_dim(MINI_WIDTH)
+    } else {
+        WIDTH
+    };
     let pool = SlotPool::new((pool_width * MAX_HEIGHT.max(600) * 4 * 2) as usize, &shm)
         .map_err(|_| "could not allocate the popup drawing buffer".to_owned())?;
 
@@ -244,11 +288,13 @@ fn run_mode_inner(
     while !app.core.exit {
         let needs_poll = app.core.needs_background_tick();
         if !needs_poll {
-            event_queue.blocking_dispatch(&mut app)
+            event_queue
+                .blocking_dispatch(&mut app)
                 .map_err(|_| "Wayland event loop failed".to_owned())?;
             continue;
         }
-        event_queue.dispatch_pending(&mut app)
+        event_queue
+            .dispatch_pending(&mut app)
             .map_err(|_| "Wayland event loop failed".to_owned())?;
         if app.core.tick_background() {
             app.request_redraw(&qh);
@@ -257,19 +303,33 @@ fn run_mode_inner(
             continue;
         }
         let _ = connection.flush();
-        let Some(read_guard) = event_queue.prepare_read() else { continue; };
+        let Some(read_guard) = event_queue.prepare_read() else {
+            continue;
+        };
         use std::os::fd::AsRawFd;
         let mut poll_fds = [
-            libc::pollfd { fd: connection.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd {
-                fd: app.mini_control.as_ref().map(|c| c.listener.as_raw_fd()).unwrap_or(-1),
+                fd: connection.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: app
+                    .mini_control
+                    .as_ref()
+                    .map(|c| c.listener.as_raw_fd())
+                    .unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
         let fd_count = if app.mini_control.is_some() { 2 } else { 1 };
         let is_actively_playing = mode == PopupMode::Mini
-            && app.core.status.as_ref().is_some_and(|s| s.playing && !s.paused);
+            && app
+                .core
+                .status
+                .as_ref()
+                .is_some_and(|s| s.playing && !s.paused);
         let timeout_ms = if app.core.has_active_scroll() || app.core.dirty {
             6
         } else if is_actively_playing {
@@ -281,7 +341,9 @@ fn run_mode_inner(
         if ready < 0 {
             let error = std::io::Error::last_os_error();
             drop(read_guard);
-            if error.kind() == std::io::ErrorKind::Interrupted { continue; }
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             return Err("Wayland event polling failed".into());
         }
         if fd_count == 2 && poll_fds[1].revents & libc::POLLIN != 0 {
@@ -293,7 +355,8 @@ fn run_mode_inner(
         if ready > 0 && poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match read_guard.read() {
                 Ok(_) => {
-                    event_queue.dispatch_pending(&mut app)
+                    event_queue
+                        .dispatch_pending(&mut app)
                         .map_err(|_| "Wayland event loop failed".to_owned())?;
                 }
                 Err(wayland_client::backend::WaylandError::Io(error))
@@ -321,7 +384,9 @@ impl Spotlight {
     }
 
     fn request_redraw(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured { return; }
+        if !self.configured {
+            return;
+        }
         if !self.frame_pending {
             self.redraw(qh);
         } else {
@@ -330,14 +395,43 @@ impl Spotlight {
     }
 
     fn redraw(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured { return; }
-        self.core.dirty = false;
+        if !self.configured {
+            return;
+        }
         self.sync_keyboard_interactivity();
-        let (base_w, base_h) = self.core.desired_base_size();
-        let (logical_w, logical_h) = self.core.desired_logical_size();
+        let mut target = RedrawTarget {
+            configured: self.configured,
+            layer: &self.layer,
+            viewport: &self.viewport,
+            pool: &mut self.pool,
+            scale_120: self.scale_120,
+            frame_pending: &mut self.frame_pending,
+        };
+        target.draw(qh, &mut self.core);
+    }
+}
+
+struct RedrawTarget<'a> {
+    configured: bool,
+    layer: &'a LayerSurface,
+    viewport: &'a wp_viewport::WpViewport,
+    pool: &'a mut SlotPool,
+    scale_120: u32,
+    frame_pending: &'a mut bool,
+}
+
+impl RedrawTarget<'_> {
+    fn draw(&mut self, qh: &QueueHandle<Spotlight>, core: &mut PopupCore) {
+        if !self.configured {
+            return;
+        }
+        core.dirty = false;
+        let (base_w, base_h) = core.desired_base_size();
+        let (logical_w, logical_h) = core.desired_logical_size();
         self.layer.set_size(logical_w, logical_h);
-        self.viewport.set_destination(logical_w as i32, logical_h as i32);
-        let scale = if self.core.mode == PopupMode::Mini {
+        self.viewport
+            .set_destination(logical_w as i32, logical_h as i32);
+        let scale = if core.mode == PopupMode::Mini {
             (self.scale_120.max(120) * MINI_SCALE_NUM) / MINI_SCALE_DEN
         } else {
             self.scale_120.max(120)
@@ -350,59 +444,18 @@ impl Spotlight {
             buffer_height as i32,
             stride,
             wl_shm::Format::Argb8888,
-        ) else { return; };
-
-        self.core.paint(canvas, buffer_width, buffer_height, self.scale_120);
-
+        ) else {
+            return;
+        };
+        core.paint(canvas, buffer_width, buffer_height, self.scale_120);
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, buffer_width as i32, buffer_height as i32);
         let _ = buffer.attach_to(surface);
-        if !self.frame_pending {
+        if !*self.frame_pending {
             surface.frame(qh, surface.clone());
-            self.frame_pending = true;
+            *self.frame_pending = true;
         }
         self.layer.commit();
-    }
-
-    fn redraw_raw(
-        configured: bool,
-        layer: &LayerSurface,
-        viewport: &wp_viewport::WpViewport,
-        pool: &mut SlotPool,
-        scale_120: u32,
-        frame_pending: &mut bool,
-        qh: &QueueHandle<Self>,
-        core: &mut PopupCore,
-    ) {
-        if !configured { return; }
-        core.dirty = false;
-        let (base_w, base_h) = core.desired_base_size();
-        let (logical_w, logical_h) = core.desired_logical_size();
-        layer.set_size(logical_w, logical_h);
-        viewport.set_destination(logical_w as i32, logical_h as i32);
-        let scale = if core.mode == PopupMode::Mini {
-            (scale_120.max(120) * MINI_SCALE_NUM) / MINI_SCALE_DEN
-        } else {
-            scale_120.max(120)
-        };
-        let buffer_width = scaled_dimension(base_w, scale);
-        let buffer_height = scaled_dimension(base_h, scale);
-        let stride = (buffer_width * 4) as i32;
-        let Ok((buffer, canvas)) = pool.create_buffer(
-            buffer_width as i32,
-            buffer_height as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) else { return; };
-        core.paint(canvas, buffer_width, buffer_height, scale_120);
-        let surface = layer.wl_surface();
-        surface.damage_buffer(0, 0, buffer_width as i32, buffer_height as i32);
-        let _ = buffer.attach_to(surface);
-        if !*frame_pending {
-            surface.frame(qh, surface.clone());
-            *frame_pending = true;
-        }
-        layer.commit();
     }
 }
 
@@ -432,25 +485,81 @@ fn keysym_to_popup_key(event: &KeyEvent) -> Option<PopupKey> {
 }
 
 impl CompositorHandler for Spotlight {
-    fn scale_factor_changed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _new_factor: i32) {}
-    fn transform_changed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _new_transform: wl_output::Transform) {}
-    fn frame(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _time: u32) {
-        if surface != self.layer.wl_surface() { return; }
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_factor: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        if surface != self.layer.wl_surface() {
+            return;
+        }
         self.frame_pending = false;
         let moved = self.core.step_animations();
         if moved || self.core.dirty {
             self.redraw(qh);
         }
     }
-    fn surface_enter(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _output: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _output: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for Spotlight {
-    fn output_state(&mut self) -> &mut OutputState { &mut self.output_state }
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl LayerShellHandler for Spotlight {
@@ -460,12 +569,23 @@ impl LayerShellHandler for Spotlight {
         }
     }
 
-    fn configure(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _serial: u32) {
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
         if let Some(backdrop) = self.backdrop.as_mut() {
             if backdrop.layer.wl_surface() == layer.wl_surface() {
                 let w = configure.new_size.0.max(1);
                 let h = configure.new_size.1.max(1);
-                if let Ok((buffer, canvas)) = backdrop.pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888) {
+                if let Ok((buffer, canvas)) =
+                    backdrop
+                        .pool
+                        .create_buffer(1, 1, 4, wl_shm::Format::Argb8888)
+                {
                     canvas.fill(0);
                     backdrop.viewport.set_destination(w as i32, h as i32);
                     let b_surface = backdrop.layer.wl_surface();
@@ -483,9 +603,17 @@ impl LayerShellHandler for Spotlight {
 }
 
 impl SeatHandler for Spotlight {
-    fn seat_state(&mut self) -> &mut SeatState { &mut self.seat_state }
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
     fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
@@ -493,44 +621,119 @@ impl SeatHandler for Spotlight {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
         }
     }
-    fn remove_capability(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Keyboard { if let Some(keyboard) = self.keyboard.take() { keyboard.release(); } }
-        if capability == Capability::Pointer { if let Some(pointer) = self.pointer.take() { pointer.release(); } }
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard {
+            if let Some(keyboard) = self.keyboard.take() {
+                keyboard.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(pointer) = self.pointer.take() {
+                pointer.release();
+            }
+        }
     }
-    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
 }
 
 impl KeyboardHandler for Spotlight {
-    fn enter(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _keyboard: &wl_keyboard::WlKeyboard, _surface: &wl_surface::WlSurface, _serial: u32, _raw: &[u32], _keysyms: &[Keysym]) {}
-    fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _keyboard: &wl_keyboard::WlKeyboard, _surface: &wl_surface::WlSurface, _serial: u32) {}
-    fn press_key(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _keyboard: &wl_keyboard::WlKeyboard, _serial: u32, event: KeyEvent) {
-        let Some(key) = keysym_to_popup_key(&event) else { return; };
-        let configured = self.configured;
-        let layer = &self.layer;
-        let viewport = &self.viewport;
-        let pool = &mut self.pool;
-        let scale_120 = self.scale_120;
-        let frame_pending = &mut self.frame_pending;
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+    }
+    fn press_key(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        let Some(key) = keysym_to_popup_key(&event) else {
+            return;
+        };
+        let mut target = RedrawTarget {
+            configured: self.configured,
+            layer: &self.layer,
+            viewport: &self.viewport,
+            pool: &mut self.pool,
+            scale_120: self.scale_120,
+            frame_pending: &mut self.frame_pending,
+        };
         let changed = self.core.handle_key(key, self.modifiers, &mut |core| {
-            Self::redraw_raw(configured, layer, viewport, pool, scale_120, frame_pending, qh, core);
+            target.draw(qh, core);
             let _ = conn.flush();
         });
         if changed {
             self.redraw(qh);
         }
     }
-    fn release_key(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _keyboard: &wl_keyboard::WlKeyboard, _serial: u32, _event: KeyEvent) {}
-    fn update_modifiers(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _keyboard: &wl_keyboard::WlKeyboard, _serial: u32, modifiers: smithay_client_toolkit::seat::keyboard::Modifiers, _layout: u32) {
-        self.modifiers = KeyMods { ctrl: modifiers.ctrl, shift: modifiers.shift, alt: modifiers.alt };
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        modifiers: smithay_client_toolkit::seat::keyboard::Modifiers,
+        _layout: u32,
+    ) {
+        self.modifiers = KeyMods {
+            ctrl: modifiers.ctrl,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+        };
     }
 }
 
 impl PointerHandler for Spotlight {
-    fn pointer_frame(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         for event in events {
-            let is_backdrop = self.backdrop.as_ref().is_some_and(|b| &event.surface == b.layer.wl_surface());
+            let is_backdrop = self
+                .backdrop
+                .as_ref()
+                .is_some_and(|b| &event.surface == b.layer.wl_surface());
             if is_backdrop {
-                if matches!(event.kind, PointerEventKind::Press { .. }) && self.core.drag_target.is_none() {
+                if matches!(event.kind, PointerEventKind::Press { .. })
+                    && self.core.drag_target.is_none()
+                {
                     self.core.exit = true;
                     return;
                 }
@@ -543,28 +746,35 @@ impl PointerHandler for Spotlight {
             }
             match event.kind {
                 PointerEventKind::Motion { .. } if self.core.drag_target.is_some() => {
-                    if self.core.handle_mouse_move(event.position.0, event.position.1) {
+                    if self
+                        .core
+                        .handle_mouse_move(event.position.0, event.position.1)
+                    {
                         self.request_redraw(qh);
                     }
                 }
-                PointerEventKind::Release { button, .. } if button == 0x110 && self.core.drag_target.is_some() => {
+                PointerEventKind::Release { button, .. }
+                    if button == 0x110 && self.core.drag_target.is_some() =>
+                {
                     if self.core.handle_left_up(event.position.0) {
                         self.redraw(qh);
                     }
                 }
-                PointerEventKind::Press { button, .. } if button == 0x110 => {
-                    let configured = self.configured;
-                    let layer = &self.layer;
-                    let viewport = &self.viewport;
-                    let pool = &mut self.pool;
-                    let scale_120 = self.scale_120;
-                    let frame_pending = &mut self.frame_pending;
+                PointerEventKind::Press { button: 0x110, .. } => {
+                    let mut target = RedrawTarget {
+                        configured: self.configured,
+                        layer: &self.layer,
+                        viewport: &self.viewport,
+                        pool: &mut self.pool,
+                        scale_120: self.scale_120,
+                        frame_pending: &mut self.frame_pending,
+                    };
                     let changed = self.core.handle_left_down(
                         event.position.0,
                         event.position.1,
                         self.modifiers,
                         &mut |core| {
-                            Self::redraw_raw(configured, layer, viewport, pool, scale_120, frame_pending, qh, core);
+                            target.draw(qh, core);
                             let _ = conn.flush();
                         },
                     );
@@ -573,7 +783,10 @@ impl PointerHandler for Spotlight {
                     }
                 }
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    if self.core.handle_mouse_move(event.position.0, event.position.1) {
+                    if self
+                        .core
+                        .handle_mouse_move(event.position.0, event.position.1)
+                    {
                         self.request_redraw(qh);
                     }
                 }
@@ -582,10 +795,12 @@ impl PointerHandler for Spotlight {
                         self.request_redraw(qh);
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
-                    if self.core.handle_scroll(vertical.absolute, vertical.discrete) {
-                        self.request_redraw(qh);
-                    }
+                PointerEventKind::Axis { vertical, .. }
+                    if self
+                        .core
+                        .handle_scroll(vertical.absolute, vertical.discrete) =>
+                {
+                    self.request_redraw(qh);
                 }
                 _ => {}
             }
@@ -594,7 +809,9 @@ impl PointerHandler for Spotlight {
 }
 
 impl ShmHandler for Spotlight {
-    fn shm_state(&mut self) -> &mut Shm { &mut self.shm }
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
 }
 
 delegate_compositor!(Spotlight);
@@ -628,7 +845,9 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Spotlight {
 }
 
 impl ProvidesRegistryState for Spotlight {
-    fn registry(&mut self) -> &mut RegistryState { &mut self.registry_state }
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
     registry_handlers![OutputState, SeatState];
 }
 
@@ -641,7 +860,11 @@ mod tests {
         let (anchor, (top, _, _, left)) = mini_margins(
             BarEdge::Top,
             450,
-            MiniLaunchOptions { anchor_x: Some(768), anchor_y: Some(46), screen_width: Some(1536) },
+            MiniLaunchOptions {
+                anchor_x: Some(768),
+                anchor_y: Some(46),
+                screen_width: Some(1536),
+            },
         );
         assert_eq!((top, left), (46, 543));
         assert!(anchor.contains(Anchor::LEFT));

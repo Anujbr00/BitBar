@@ -2,6 +2,7 @@
 name = "bitbar"
 version = "0.1.8"
 edition = "2021"
+rust-version = "1.89"
 description = "BitBar — keyboard-first YouTube Music for Linux/Wayland"
 license = "GPL-3.0-only"
 repository = "https://github.com/Anujbr00/BitBar"
@@ -58,4 +59,7 @@ windows-sys = { version = "0.52.0", features = [
 [dev-dependencies]
 
 [profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 strip = "symbols"

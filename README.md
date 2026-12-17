@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Anujbr00/BitBar/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Anujbr00/BitBar/ci.yml?branch=main&style=flat-square&label=CI"></a>
   <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-8B8E94?style=flat-square"></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/rust-stable-CE422B?style=flat-square&logo=rust&logoColor=white"></a>
   <a href="https://wayland.freedesktop.org/"><img alt="Wayland" src="https://img.shields.io/badge/Wayland-native-2D7D46?style=flat-square&logo=wayland&logoColor=white"></a>

@@ -13,7 +13,8 @@ use std::{
 
 const ORIGIN: &str = "https://music.youtube.com";
 const BROWSE: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
-const EDIT_PLAYLIST: &str = "https://music.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false";
+const EDIT_PLAYLIST: &str =
+    "https://music.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false";
 const ACCOUNTS: &str =
     "https://music.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false";
 const MAX_ACCOUNTS: u8 = 10;
@@ -76,10 +77,7 @@ fn authorization(cookie: &str, seconds: u64) -> Result<HeaderValue, String> {
         })?;
     // YouTube's authentication protocol requires SHA-1 here, not for password storage.
     let digest = sha1_bytes(format!("{seconds} {sid} {ORIGIN}").as_bytes());
-    let hex: String = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     sensitive(&format!("SAPISIDHASH {seconds}_{hex}"))
 }
 
@@ -92,10 +90,15 @@ fn sha1_bytes(input: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -108,7 +111,12 @@ fn sha1_bytes(input: &[u8]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
                 _ => (b ^ c ^ d, 0xCA62C1D6u32),
             };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -485,7 +493,11 @@ pub fn add_to_playlist(id: &str, video_id: &str) -> Result<(), String> {
     if !valid_id(id) {
         return Err("Invalid YouTube Music playlist ID".into());
     }
-    if video_id.trim().is_empty() || !video_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if video_id.trim().is_empty()
+        || !video_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err("Invalid track ID".into());
     }
     if id == "LM" || id == "SE" {

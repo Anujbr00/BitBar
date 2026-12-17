@@ -2,8 +2,8 @@ use crate::addon;
 use crate::ipc::{self, Listener, Stream};
 use crate::mpv::{Mpv, PlaybackEnd, PlaybackState};
 use crate::native_audio::NativeAudioHandle;
-use crate::{auth, playlist, search, settings, stream};
 use crate::track::Track;
+use crate::{auth, playlist, search, settings, stream};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -91,7 +91,9 @@ pub struct Status {
     pub audio_pipeline: Option<AudioPipelineInfo>,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Response {
@@ -103,8 +105,20 @@ pub struct Response {
 }
 
 impl Response {
-    fn success(status: Option<Status>) -> Self { Self { ok: true, error: None, status } }
-    fn failure(message: impl Into<String>) -> Self { Self { ok: false, error: Some(message.into()), status: None } }
+    fn success(status: Option<Status>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            status,
+        }
+    }
+    fn failure(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(message.into()),
+            status: None,
+        }
+    }
 }
 
 enum AudioBackend {
@@ -114,7 +128,10 @@ enum AudioBackend {
 
 impl AudioBackend {
     fn name(&self) -> &'static str {
-        match self { Self::Native(_) => "Symphonia + CPAL", Self::Mpv(_) => "MPV fallback" }
+        match self {
+            Self::Native(_) => "Symphonia + CPAL",
+            Self::Mpv(_) => "MPV fallback",
+        }
     }
 
     fn pipeline_info(&self) -> Option<AudioPipelineInfo> {
@@ -141,7 +158,10 @@ impl AudioBackend {
     fn toggle(&mut self) -> Result<(), String> {
         match self {
             Self::Native(player) => player.toggle(),
-            Self::Mpv(player) => { player.toggle()?; Ok(()) }
+            Self::Mpv(player) => {
+                player.toggle()?;
+                Ok(())
+            }
         }
     }
 
@@ -228,15 +248,32 @@ impl DaemonState {
         Self::with_config(runtime_dir, settings, login)
     }
 
-    fn with_config(runtime_dir: PathBuf, settings: settings::Settings, login: auth::LoginStatus) -> Self {
+    fn with_config(
+        runtime_dir: PathBuf,
+        settings: settings::Settings,
+        login: auth::LoginStatus,
+    ) -> Self {
         Self {
-            player: None, queue: Vec::new(), index: None, runtime_dir,
-            volume: settings.volume, shuffle: false, repeat: false,
-            stream_file: None, backend_reason: String::new(),
-            settings, logged_in: login.logged_in, login_storage: login.storage.to_owned(),
-            mpris_updates: None, self_ref: None, play_generation: 0,
-            played_history: Vec::new(), autoplay_fetching: false,
-            pipeline: String::new(), prefetched: None, prefetching_video: None,
+            player: None,
+            queue: Vec::new(),
+            index: None,
+            runtime_dir,
+            volume: settings.volume,
+            shuffle: false,
+            repeat: false,
+            stream_file: None,
+            backend_reason: String::new(),
+            settings,
+            logged_in: login.logged_in,
+            login_storage: login.storage.to_owned(),
+            mpris_updates: None,
+            self_ref: None,
+            play_generation: 0,
+            played_history: Vec::new(),
+            autoplay_fetching: false,
+            pipeline: String::new(),
+            prefetched: None,
+            prefetching_video: None,
             scrobble_tracker: None,
             shutting_down: false,
         }
@@ -244,8 +281,10 @@ impl DaemonState {
 
     #[cfg(test)]
     pub(crate) fn test_queue(queue: Vec<Track>) -> Self {
-        let mut settings = settings::Settings::default();
-        settings.autoplay = false;
+        let settings = settings::Settings {
+            autoplay: false,
+            ..settings::Settings::default()
+        };
         let mut state = Self::with_config(PathBuf::new(), settings, auth::LoginStatus::default());
         state.index = (!queue.is_empty()).then_some(0);
         state.queue = queue;
@@ -258,8 +297,14 @@ impl DaemonState {
 
     fn shuffle_upcoming(&mut self) {
         let start = self.index.map(|index| index + 1).unwrap_or(0);
-        if self.queue.len().saturating_sub(start) < 2 { return; }
-        let mut random = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 | 1;
+        if self.queue.len().saturating_sub(start) < 2 {
+            return;
+        }
+        let mut random = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+            | 1;
         for index in (start + 1..self.queue.len()).rev() {
             random ^= random << 13;
             random ^= random >> 7;
@@ -273,9 +318,13 @@ impl DaemonState {
         // Stage the replacement independently: an MPV load failure must not stop the current player.
         static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = self.runtime_dir.join(format!("mpv-{}-{id}.sock", std::process::id()));
+        let path = self
+            .runtime_dir
+            .join(format!("mpv-{}-{id}.sock", std::process::id()));
         let mut player = Mpv::start(path, self.volume)?;
-        if self.settings.eq_gains != [0; 5] { player.set_eq(&self.settings.eq_gains)?; }
+        if self.settings.eq_gains != [0; 5] {
+            player.set_eq(&self.settings.eq_gains)?;
+        }
         player.load(url)?;
         self.player = Some(AudioBackend::Mpv(player));
         Ok(())
@@ -307,7 +356,10 @@ impl DaemonState {
     }
 
     fn take_prefetched(&mut self, video_id: &str) -> Option<PathBuf> {
-        let matches = self.prefetched.as_ref().is_some_and(|(id, path)| id == video_id && path.is_file());
+        let matches = self
+            .prefetched
+            .as_ref()
+            .is_some_and(|(id, path)| id == video_id && path.is_file());
         if matches {
             self.prefetched.take().map(|(_, path)| path)
         } else {
@@ -316,34 +368,59 @@ impl DaemonState {
     }
 
     fn maybe_prefetch_next_track(&mut self) {
-        let Some(weak) = self.self_ref.clone() else { return; };
-        let Some(current_idx) = self.index else { return; };
-        let Some(next_idx) = next_queue_index(current_idx, self.queue.len(), self.repeat) else { return; };
-        let Some(next_track) = self.queue.get(next_idx).cloned() else { return; };
-        if next_track.video_id.is_empty() { return; }
-        if self.prefetched.as_ref().is_some_and(|(id, path)| id == &next_track.video_id && path.is_file()) { return; }
-        if self.prefetching_video.as_deref() == Some(next_track.video_id.as_str()) { return; }
+        let Some(weak) = self.self_ref.clone() else {
+            return;
+        };
+        let Some(current_idx) = self.index else {
+            return;
+        };
+        let Some(next_idx) = next_queue_index(current_idx, self.queue.len(), self.repeat) else {
+            return;
+        };
+        let Some(next_track) = self.queue.get(next_idx).cloned() else {
+            return;
+        };
+        if next_track.video_id.is_empty() {
+            return;
+        }
+        if self
+            .prefetched
+            .as_ref()
+            .is_some_and(|(id, path)| id == &next_track.video_id && path.is_file())
+        {
+            return;
+        }
+        if self.prefetching_video.as_deref() == Some(next_track.video_id.as_str()) {
+            return;
+        }
         self.clear_prefetched();
         self.prefetching_video = Some(next_track.video_id.clone());
         let directory = self.runtime_dir.join("streams");
         thread::spawn(move || {
             let file = stream::download_track(&next_track, &directory).ok();
             let Some(arc) = weak.upgrade() else {
-                if let Some(path) = file { let _ = fs::remove_file(path); }
+                if let Some(path) = file {
+                    let _ = fs::remove_file(path);
+                }
                 return;
             };
             let Ok(mut state) = arc.lock() else {
-                if let Some(path) = file { let _ = fs::remove_file(path); }
+                if let Some(path) = file {
+                    let _ = fs::remove_file(path);
+                }
                 return;
             };
             if state.prefetching_video.as_deref() == Some(next_track.video_id.as_str()) {
                 state.prefetching_video = None;
             }
             if state.shutting_down {
-                if let Some(path) = file { let _ = fs::remove_file(path); }
+                if let Some(path) = file {
+                    let _ = fs::remove_file(path);
+                }
                 return;
             }
-            let still_next = state.index
+            let still_next = state
+                .index
                 .and_then(|idx| next_queue_index(idx, state.queue.len(), state.repeat))
                 .and_then(|idx| state.queue.get(idx))
                 .is_some_and(|t| t.video_id == next_track.video_id);
@@ -360,8 +437,13 @@ impl DaemonState {
     }
 
     fn start_load_async(&mut self, index: usize) -> Result<(), String> {
-        let Some(mut track) = self.queue.get(index).cloned() else { return Err("queue position is invalid".into()); };
-        if track.playback_url.take().is_some() { track.source = "ytmusic".into(); track.quality.clear(); }
+        let Some(mut track) = self.queue.get(index).cloned() else {
+            return Err("queue position is invalid".into());
+        };
+        if track.playback_url.take().is_some() {
+            track.source = "ytmusic".into();
+            track.quality.clear();
+        }
         let Some(weak) = self.self_ref.clone() else {
             return self.load_index(index);
         };
@@ -390,19 +472,41 @@ impl DaemonState {
                         if active_track.source == "ytmusic" {
                             if let Some(upgrade) = addon::try_upgrade(&active_track) {
                                 let url = upgrade.track.playback_url();
-                                if let Ok(addon_file) = stream::download_addon_url(&url, &directory, &upgrade.track.video_id) {
+                                if let Ok(addon_file) = stream::download_addon_url(
+                                    &url,
+                                    &directory,
+                                    &upgrade.track.video_id,
+                                ) {
                                     active_track = upgrade.track;
                                     addon_file
                                 } else {
-                                    set_async_load_error(&weak, generation, index, &track.video_id, yt_error);
+                                    set_async_load_error(
+                                        &weak,
+                                        generation,
+                                        index,
+                                        &track.video_id,
+                                        yt_error,
+                                    );
                                     return;
                                 }
                             } else {
-                                set_async_load_error(&weak, generation, index, &track.video_id, yt_error);
+                                set_async_load_error(
+                                    &weak,
+                                    generation,
+                                    index,
+                                    &track.video_id,
+                                    yt_error,
+                                );
                                 return;
                             }
                         } else {
-                            set_async_load_error(&weak, generation, index, &track.video_id, yt_error);
+                            set_async_load_error(
+                                &weak,
+                                generation,
+                                index,
+                                &track.video_id,
+                                yt_error,
+                            );
                             return;
                         }
                     }
@@ -425,7 +529,9 @@ impl DaemonState {
             let valid = !state.shutting_down
                 && state.play_generation == generation
                 && state.index == Some(index)
-                && state.current().is_some_and(|t| t.video_id == track.video_id);
+                && state
+                    .current()
+                    .is_some_and(|t| t.video_id == track.video_id);
             if !valid {
                 let _ = fs::remove_file(&file);
                 return;
@@ -463,7 +569,15 @@ impl DaemonState {
                 pipeline_label_for(&active_track)
             };
             if check_addon {
-                spawn_lossless_upgrade(weak.clone(), generation, index, active_track, directory, state.volume, state.settings.eq_gains);
+                spawn_lossless_upgrade(
+                    weak.clone(),
+                    generation,
+                    index,
+                    active_track,
+                    directory,
+                    state.volume,
+                    state.settings.eq_gains,
+                );
             }
             state.maybe_prefetch_similar();
             state.maybe_prefetch_next_track();
@@ -473,9 +587,14 @@ impl DaemonState {
     }
 
     fn load_index(&mut self, index: usize) -> Result<(), String> {
-        let Some(mut track) = self.queue.get(index).cloned() else { return Err("queue position is invalid".into()); };
+        let Some(mut track) = self.queue.get(index).cloned() else {
+            return Err("queue position is invalid".into());
+        };
         // Never retry an expired signed URL from an earlier play of this queue entry.
-        if track.playback_url.take().is_some() { track.source = "ytmusic".into(); track.quality.clear(); }
+        if track.playback_url.take().is_some() {
+            track.source = "ytmusic".into();
+            track.quality.clear();
+        }
         self.play_generation = self.play_generation.wrapping_add(1);
         let generation = self.play_generation;
         let directory = self.runtime_dir.join("streams");
@@ -487,7 +606,9 @@ impl DaemonState {
                 Err(yt_error) => {
                     if track.source == "ytmusic" {
                         if let Some(upgrade) = addon::try_upgrade(&track) {
-                            if let Ok(addon_file) = self.load_addon_fallback(&upgrade.track, &directory) {
+                            if let Ok(addon_file) =
+                                self.load_addon_fallback(&upgrade.track, &directory)
+                            {
                                 self.commit_track(index, upgrade.track.clone(), addon_file);
                                 self.pipeline = pipeline_label_for(&upgrade.track);
                                 self.record_played(&upgrade.track.video_id);
@@ -513,7 +634,15 @@ impl DaemonState {
         };
         if check_addon {
             if let Some(weak) = self.self_ref.clone() {
-                spawn_lossless_upgrade(weak, generation, index, track.clone(), directory, self.volume, self.settings.eq_gains);
+                spawn_lossless_upgrade(
+                    weak,
+                    generation,
+                    index,
+                    track.clone(),
+                    directory,
+                    self.volume,
+                    self.settings.eq_gains,
+                );
             }
         }
         self.maybe_prefetch_similar();
@@ -521,7 +650,11 @@ impl DaemonState {
         Ok(())
     }
 
-    fn load_addon_fallback(&mut self, track: &Track, directory: &Path) -> Result<Option<PathBuf>, String> {
+    fn load_addon_fallback(
+        &mut self,
+        track: &Track,
+        directory: &Path,
+    ) -> Result<Option<PathBuf>, String> {
         let url = track.playback_url();
         if let Ok(file) = stream::download_addon_url(&url, directory, &track.video_id) {
             self.load_download(&file)?;
@@ -534,8 +667,16 @@ impl DaemonState {
     }
 
     fn record_played(&mut self, video_id: &str) {
-        if video_id.is_empty() { return; }
-        if self.played_history.last().is_some_and(|last| last == video_id) { return; }
+        if video_id.is_empty() {
+            return;
+        }
+        if self
+            .played_history
+            .last()
+            .is_some_and(|last| last == video_id)
+        {
+            return;
+        }
         self.played_history.push(video_id.to_owned());
         if self.played_history.len() > 50 {
             let excess = self.played_history.len() - 50;
@@ -546,9 +687,23 @@ impl DaemonState {
     fn append_similar_tracks(&mut self, similar: Vec<Track>) -> usize {
         let mut added = 0;
         for candidate in similar {
-            if candidate.video_id.is_empty() { continue; }
-            if self.queue.iter().any(|existing| existing.video_id == candidate.video_id) { continue; }
-            if self.played_history.iter().any(|seen| seen == &candidate.video_id) { continue; }
+            if candidate.video_id.is_empty() {
+                continue;
+            }
+            if self
+                .queue
+                .iter()
+                .any(|existing| existing.video_id == candidate.video_id)
+            {
+                continue;
+            }
+            if self
+                .played_history
+                .iter()
+                .any(|seen| seen == &candidate.video_id)
+            {
+                continue;
+            }
             self.queue.push(candidate);
             added += 1;
         }
@@ -556,19 +711,41 @@ impl DaemonState {
     }
 
     fn maybe_prefetch_similar(&mut self) {
-        if !self.settings.autoplay || self.repeat || self.autoplay_fetching { return; }
-        let Some(index) = self.index else { return; };
-        if index + 1 < self.queue.len() { return; }
-        let Some(seed) = self.current().map(|t| t.video_id.clone()).filter(|id| !id.is_empty()) else { return; };
-        let Some(weak) = self.self_ref.clone() else { return; };
+        if !self.settings.autoplay || self.repeat || self.autoplay_fetching {
+            return;
+        }
+        let Some(index) = self.index else {
+            return;
+        };
+        if index + 1 < self.queue.len() {
+            return;
+        }
+        let Some(seed) = self
+            .current()
+            .map(|t| t.video_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let Some(weak) = self.self_ref.clone() else {
+            return;
+        };
         self.autoplay_fetching = true;
         thread::spawn(move || {
             let similar = search::similar_songs(&seed, 12).ok();
-            let Some(arc) = weak.upgrade() else { return; };
-            let Ok(mut state) = arc.lock() else { return; };
+            let Some(arc) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut state) = arc.lock() else {
+                return;
+            };
             state.autoplay_fetching = false;
-            if state.shutting_down || !state.settings.autoplay || state.repeat { return; }
-            if !state.current().is_some_and(|t| t.video_id == seed) { return; }
+            if state.shutting_down || !state.settings.autoplay || state.repeat {
+                return;
+            }
+            if !state.current().is_some_and(|t| t.video_id == seed) {
+                return;
+            }
             if let Some(tracks) = similar {
                 if state.append_similar_tracks(tracks) > 0 {
                     // Only prefetch next track after the current track has actually started playing.
@@ -582,7 +759,13 @@ impl DaemonState {
     }
 
     fn fetch_and_append_similar(&mut self) -> usize {
-        let Some(seed) = self.current().map(|t| t.video_id.clone()).filter(|id| !id.is_empty()) else { return 0; };
+        let Some(seed) = self
+            .current()
+            .map(|t| t.video_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return 0;
+        };
         match search::similar_songs(&seed, 12) {
             Ok(tracks) => self.append_similar_tracks(tracks),
             Err(_) => 0,
@@ -590,12 +773,16 @@ impl DaemonState {
     }
 
     fn load_download(&mut self, file: &Path) -> Result<(), String> {
-        self.load_file_prefer_native(file).map_err(|error| { let _ = fs::remove_file(file); error })
+        self.load_file_prefer_native(file).inspect_err(|_| {
+            let _ = fs::remove_file(file);
+        })
     }
 
     fn commit_track(&mut self, index: usize, track: Track, new_stream_file: Option<PathBuf>) {
         let old_stream_file = std::mem::replace(&mut self.stream_file, new_stream_file);
-        if let Some(file) = old_stream_file { let _ = fs::remove_file(file); }
+        if let Some(file) = old_stream_file {
+            let _ = fs::remove_file(file);
+        }
         let is_same_play = self.scrobble_tracker.as_ref().is_some_and(|t| {
             t.play_generation == self.play_generation && t.video_id == track.video_id
         });
@@ -618,16 +805,24 @@ impl DaemonState {
         self.play_generation = self.play_generation.wrapping_add(1);
         self.player = None;
         self.scrobble_tracker = None;
-        if let Some(file) = self.stream_file.take() { let _ = fs::remove_file(file); }
+        if let Some(file) = self.stream_file.take() {
+            let _ = fs::remove_file(file);
+        }
     }
 
     fn notify_mpris(&self) {
-        if let Some(updates) = &self.mpris_updates { let _ = updates.try_send(()); }
+        if let Some(updates) = &self.mpris_updates {
+            let _ = updates.try_send(());
+        }
     }
 
     fn maybe_scrobble(&mut self, playback: Option<&PlaybackState>, finished: bool) {
-        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return; };
-        let Some(tracker) = self.scrobble_tracker.as_mut() else { return; };
+        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else {
+            return;
+        };
+        let Some(tracker) = self.scrobble_tracker.as_mut() else {
+            return;
+        };
         let now = std::time::Instant::now();
         let dt = now.duration_since(tracker.last_tick).as_secs_f64().min(2.0);
         tracker.last_tick = now;
@@ -636,7 +831,9 @@ impl DaemonState {
                 tracker.accumulated_secs += dt;
             }
         }
-        if tracker.scrobbled { return; }
+        if tracker.scrobbled {
+            return;
+        }
         let eff_dur = playback
             .map(|pb| pb.duration)
             .filter(|d| *d > 0.0)
@@ -652,7 +849,9 @@ impl DaemonState {
 
     fn watch_playback(&mut self) {
         let (playback, end_result) = {
-            let Some(player) = self.player.as_mut() else { return; };
+            let Some(player) = self.player.as_mut() else {
+                return;
+            };
             (player.state().ok(), player.take_end())
         };
         let finished = matches!(end_result, Ok(Some(PlaybackEnd::Finished)));
@@ -665,20 +864,32 @@ impl DaemonState {
         self.notify_mpris();
     }
 
-    fn handle_playback_end(&mut self, end: PlaybackEnd, load: impl FnOnce(&mut Self, usize) -> Result<(), String>) {
+    fn handle_playback_end(
+        &mut self,
+        end: PlaybackEnd,
+        load: impl FnOnce(&mut Self, usize) -> Result<(), String>,
+    ) {
         self.release_player();
         self.backend_reason.clear();
         if end == PlaybackEnd::Failed {
             self.backend_reason = "Audio stopped unexpectedly; use Play or Next to retry".into();
             return;
         }
-        let mut next = self.index.and_then(|index| next_queue_index(index, self.queue.len(), self.repeat));
-        if next.is_none() && self.settings.autoplay && !self.repeat {
-            if self.fetch_and_append_similar() > 0 {
-                next = self.index.and_then(|index| next_queue_index(index, self.queue.len(), self.repeat));
-            }
+        let mut next = self
+            .index
+            .and_then(|index| next_queue_index(index, self.queue.len(), self.repeat));
+        if next.is_none()
+            && self.settings.autoplay
+            && !self.repeat
+            && self.fetch_and_append_similar() > 0
+        {
+            next = self
+                .index
+                .and_then(|index| next_queue_index(index, self.queue.len(), self.repeat));
         }
-        let Some(next) = next else { return; };
+        let Some(next) = next else {
+            return;
+        };
         if let Err(error) = load(self, next) {
             // Leave the prior queue position intact so Next can retry; do not spin on unavailable media.
             self.backend_reason = format!("Could not advance queue: {error}");
@@ -693,17 +904,25 @@ impl DaemonState {
             self.index = previous_index;
             return Err(error);
         }
-        if self.shuffle { self.shuffle_upcoming(); }
+        if self.shuffle {
+            self.shuffle_upcoming();
+        }
         Ok(())
     }
 
     fn play_or_toggle(&mut self, toggle: bool) -> Result<(), String> {
         if let Some(player) = self.player.as_mut() {
             if !player.state()?.idle {
-                return if toggle { player.toggle() } else { player.set_paused(false) };
+                return if toggle {
+                    player.toggle()
+                } else {
+                    player.set_paused(false)
+                };
             }
         }
-        if self.queue.is_empty() { return Err("the queue is empty".into()); }
+        if self.queue.is_empty() {
+            return Err("the queue is empty".into());
+        }
         self.load_index(self.index.unwrap_or(0))
     }
 
@@ -711,19 +930,41 @@ impl DaemonState {
         let track = self.current().cloned();
         let up_next: Vec<Track> = (0..4)
             .map_while(|row| upcoming_index(self.index, self.queue.len(), self.repeat, row))
-            .map(|index| self.queue[index].clone()).collect();
+            .map(|index| self.queue[index].clone())
+            .collect();
         let next_track = up_next.first().cloned();
-        let mut playback = if let Some(player) = self.player.as_mut() { player.state()? } else { PlaybackState::default() };
-        if self.player.is_none() { playback.volume = self.volume as f64; }
+        let mut playback = if let Some(player) = self.player.as_mut() {
+            player.state()?
+        } else {
+            PlaybackState::default()
+        };
+        if self.player.is_none() {
+            playback.volume = self.volume as f64;
+        }
         let playing = track.is_some() && !playback.idle;
-        let text = track.as_ref().map(|track| if track.artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.artist, track.title) }).unwrap_or_default();
+        let text = track
+            .as_ref()
+            .map(|track| {
+                if track.artist.is_empty() {
+                    track.title.clone()
+                } else {
+                    format!("{} — {}", track.artist, track.title)
+                }
+            })
+            .unwrap_or_default();
         let mut audio_pipeline = self.player.as_ref().and_then(AudioBackend::pipeline_info);
         if let (Some(info), Some(t)) = (audio_pipeline.as_mut(), track.as_ref()) {
             info.source = pipeline_label_for(t);
         }
         Ok(Status {
             text,
-            class: if !playing { "idle".into() } else if playback.paused { "paused".into() } else { "playing".into() },
+            class: if !playing {
+                "idle".into()
+            } else if playback.paused {
+                "paused".into()
+            } else {
+                "playing".into()
+            },
             track,
             next_track,
             up_next,
@@ -737,7 +978,12 @@ impl DaemonState {
             queue_length: self.queue.len(),
             queue_index: self.index,
             volume: playback.volume,
-            audio_backend: self.player.as_ref().map(AudioBackend::name).unwrap_or("none").to_owned(),
+            audio_backend: self
+                .player
+                .as_ref()
+                .map(AudioBackend::name)
+                .unwrap_or("none")
+                .to_owned(),
             audio_backend_reason: self.backend_reason.clone(),
             theme: self.settings.theme.clone(),
             quality: self.settings.quality.clone(),
@@ -754,9 +1000,13 @@ impl DaemonState {
 
 impl Drop for DaemonState {
     fn drop(&mut self) {
-        if let Some(player) = self.player.as_mut() { let _ = player.stop(); }
+        if let Some(player) = self.player.as_mut() {
+            let _ = player.stop();
+        }
         self.player = None;
-        if let Some(file) = self.stream_file.take() { let _ = fs::remove_file(file); }
+        if let Some(file) = self.stream_file.take() {
+            let _ = fs::remove_file(file);
+        }
         self.clear_prefetched();
     }
 }
@@ -767,9 +1017,13 @@ pub fn runtime_dir() -> Result<PathBuf, String> {
 
 pub fn socket_path() -> Result<PathBuf, String> {
     #[cfg(unix)]
-    { Ok(runtime_dir()?.join("daemon.sock")) }
+    {
+        Ok(runtime_dir()?.join("daemon.sock"))
+    }
     #[cfg(windows)]
-    { Ok(runtime_dir()?.join("daemon.addr")) }
+    {
+        Ok(runtime_dir()?.join("daemon.addr"))
+    }
 }
 
 pub fn run() -> Result<(), String> {
@@ -780,8 +1034,8 @@ pub fn run() -> Result<(), String> {
     let _lock = acquire_daemon_lock(&dir)?;
     let socket = socket_path()?;
     let _ = ipc::check_stale_socket(&socket)?;
-    let listener = Listener::bind(&socket)
-        .map_err(|_| "could not bind the daemon socket".to_owned())?;
+    let listener =
+        Listener::bind(&socket).map_err(|_| "could not bind the daemon socket".to_owned())?;
     #[cfg(windows)]
     let _pid_cleanup = {
         struct PidCleanup(PathBuf);
@@ -794,7 +1048,8 @@ pub fn run() -> Result<(), String> {
         let _ = crate::private_file::replace(&pid_path, std::process::id().to_string().as_bytes());
         PidCleanup(pid_path)
     };
-    listener.set_nonblocking(true)
+    listener
+        .set_nonblocking(true)
         .map_err(|_| "could not configure the daemon socket".to_owned())?;
     let state = Arc::new(Mutex::new(DaemonState::new(dir)));
     let mpris_updates = crate::mpris::start(Arc::clone(&state));
@@ -805,27 +1060,41 @@ pub fn run() -> Result<(), String> {
     let playback_state = Arc::downgrade(&state);
     thread::spawn(move || loop {
         thread::sleep(std::time::Duration::from_millis(400));
-        let Some(state) = playback_state.upgrade() else { break; };
-        if let Ok(mut state) = state.try_lock() { state.watch_playback(); };
+        let Some(state) = playback_state.upgrade() else {
+            break;
+        };
+        if let Ok(mut state) = state.try_lock() {
+            state.watch_playback();
+        };
     });
     let exit_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     while !exit_ready.load(std::sync::atomic::Ordering::Acquire) {
         #[cfg(unix)]
         {
-            let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
             if ready < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return Err("daemon socket poll failed".into());
             }
-            if ready == 0 { continue; }
+            if ready == 0 {
+                continue;
+            }
         }
         loop {
             match listener.accept() {
                 Ok(stream) => {
                     let state = Arc::clone(&state);
                     let exit_ready = Arc::clone(&exit_ready);
-                    thread::spawn(move || { let _ = serve_client(stream, state, exit_ready); });
+                    thread::spawn(move || {
+                        let _ = serve_client(stream, state, exit_ready);
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -846,8 +1115,14 @@ fn acquire_daemon_lock(dir: &Path) -> Result<fs::File, String> {
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
-        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(lock_path)
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)
             .map_err(|_| "could not open the daemon lock".to_owned())?;
         if !lock.metadata().is_ok_and(|info| info.is_file()) {
             return Err("daemon lock is not a regular file".into());
@@ -872,10 +1147,20 @@ fn acquire_daemon_lock(dir: &Path) -> Result<fs::File, String> {
     }
 }
 
-fn serve_client(mut stream: Stream, state: Arc<Mutex<DaemonState>>, exit_ready: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|_| "could not read daemon request")?);
+fn serve_client(
+    mut stream: Stream,
+    state: Arc<Mutex<DaemonState>>,
+    exit_ready: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|_| "could not read daemon request")?,
+    );
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|_| "could not read daemon request")?;
+    reader
+        .read_line(&mut line)
+        .map_err(|_| "could not read daemon request")?;
     let (response, shutdown) = match serde_json::from_str::<Request>(&line) {
         Ok(request) if request.cmd == "shutdown-idle" => {
             let response = shutdown_idle(&state);
@@ -886,16 +1171,23 @@ fn serve_client(mut stream: Stream, state: Arc<Mutex<DaemonState>>, exit_ready: 
         Err(_) => (Response::failure("invalid request"), false),
     };
     let result = (|| {
-        serde_json::to_writer(&mut stream, &response).map_err(|_| "could not encode daemon response")?;
-        stream.write_all(b"\n").map_err(|_| "could not write daemon response")?;
+        serde_json::to_writer(&mut stream, &response)
+            .map_err(|_| "could not encode daemon response")?;
+        stream
+            .write_all(b"\n")
+            .map_err(|_| "could not write daemon response")?;
         Ok(())
     })();
-    if shutdown { exit_ready.store(true, std::sync::atomic::Ordering::Release); }
+    if shutdown {
+        exit_ready.store(true, std::sync::atomic::Ordering::Release);
+    }
     result
 }
 
 fn shutdown_idle(state: &Arc<Mutex<DaemonState>>) -> Response {
-    let Ok(mut state) = state.try_lock() else { return Response::failure("BitBar is busy; retry when idle"); };
+    let Ok(mut state) = state.try_lock() else {
+        return Response::failure("BitBar is busy; retry when idle");
+    };
     if state.player.is_some() || !state.queue.is_empty() {
         return Response::failure("BitBar has an active, paused, or queued track; stop and clear the queue before restarting");
     }
@@ -914,37 +1206,60 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
             state.status().map(Some)
         }),
         "mpris-pause" => with_state(state, |state| {
-            let player = state.player.as_mut().ok_or_else(|| "nothing is playing".to_owned())?;
+            let player = state
+                .player
+                .as_mut()
+                .ok_or_else(|| "nothing is playing".to_owned())?;
             player.set_paused(true)?;
             state.status().map(Some)
         }),
         "mpris-seek-relative" => with_state(state, |state| {
-            let seconds = request.value.ok_or_else(|| "seek offset is missing".to_owned())?;
-            let player = state.player.as_mut().ok_or_else(|| "nothing is playing".to_owned())?;
+            let seconds = request
+                .value
+                .ok_or_else(|| "seek offset is missing".to_owned())?;
+            let player = state
+                .player
+                .as_mut()
+                .ok_or_else(|| "nothing is playing".to_owned())?;
             player.seek_relative(seconds)?;
             state.status().map(Some)
         }),
         "mpris-set-position" => with_state(state, |state| {
             if !request.query.is_empty()
-                && !state.current().is_some_and(|track| crate::mpris::track_path(&track.video_id) == request.query) {
+                && !state
+                    .current()
+                    .is_some_and(|track| crate::mpris::track_path(&track.video_id) == request.query)
+            {
                 return Ok(None);
             }
-            let seconds = request.value.ok_or_else(|| "seek position is missing".to_owned())?;
-            let player = state.player.as_mut().ok_or_else(|| "nothing is playing".to_owned())?;
+            let seconds = request
+                .value
+                .ok_or_else(|| "seek position is missing".to_owned())?;
+            let player = state
+                .player
+                .as_mut()
+                .ok_or_else(|| "nothing is playing".to_owned())?;
             player.seek_absolute(seconds)?;
             state.status().map(Some)
         }),
         "mpris-volume" => with_state(state, |state| {
-            let volume = request.value.ok_or_else(|| "volume is missing".to_owned())?.clamp(0.0, 130.0);
+            let volume = request
+                .value
+                .ok_or_else(|| "volume is missing".to_owned())?
+                .clamp(0.0, 130.0);
             state.volume = volume.round() as u8;
-            if let Some(player) = state.player.as_mut() { player.set_volume(volume)?; }
+            if let Some(player) = state.player.as_mut() {
+                player.set_volume(volume)?;
+            }
             state.settings.volume = state.volume;
             state.settings.save()?;
             state.status().map(Some)
         }),
         "shuffle" => with_state(state, |state| {
             state.shuffle = !state.shuffle;
-            if state.shuffle { state.shuffle_upcoming(); }
+            if state.shuffle {
+                state.shuffle_upcoming();
+            }
             state.status().map(Some)
         }),
         "repeat" => with_state(state, |state| {
@@ -953,7 +1268,9 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
         }),
         "shuffle-set" => with_state(state, |state| {
             let wanted = parse_toggle(&request.query, state.shuffle)?;
-            if wanted && !state.shuffle { state.shuffle_upcoming(); }
+            if wanted && !state.shuffle {
+                state.shuffle_upcoming();
+            }
             state.shuffle = wanted;
             state.status().map(Some)
         }),
@@ -972,25 +1289,39 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
             state.status().map(Some)
         }),
         "autoplay" | "autoplay-set" => with_state(state, |state| {
-            let query = if request.cmd == "autoplay" && request.query.trim().is_empty() { "toggle" } else { &request.query };
+            let query = if request.cmd == "autoplay" && request.query.trim().is_empty() {
+                "toggle"
+            } else {
+                &request.query
+            };
             state.settings.set_autoplay(query)?;
             state.settings.save()?;
-            if state.settings.autoplay { state.maybe_prefetch_similar(); }
+            if state.settings.autoplay {
+                state.maybe_prefetch_similar();
+            }
             state.status().map(Some)
         }),
         "eq-set" => with_state(state, |state| {
             state.settings.set_eq_preset(&request.query)?;
             state.settings.save()?;
             let gains = state.settings.eq_gains;
-            if let Some(player) = state.player.as_mut() { player.set_eq(&gains)?; }
+            if let Some(player) = state.player.as_mut() {
+                player.set_eq(&gains)?;
+            }
             state.status().map(Some)
         }),
         "eq-band" => with_state(state, |state| {
-            let gain = request.value.ok_or_else(|| "equalizer gain is missing".to_owned())?.round().clamp(-12.0, 12.0) as i8;
+            let gain = request
+                .value
+                .ok_or_else(|| "equalizer gain is missing".to_owned())?
+                .round()
+                .clamp(-12.0, 12.0) as i8;
             state.settings.set_band(request.index, gain)?;
             state.settings.save()?;
             let gains = state.settings.eq_gains;
-            if let Some(player) = state.player.as_mut() { player.set_eq(&gains)?; }
+            if let Some(player) = state.player.as_mut() {
+                player.set_eq(&gains)?;
+            }
             state.status().map(Some)
         }),
         "logout" => with_state(state, |state| {
@@ -1021,23 +1352,29 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
         }),
         "playlist-open" => with_state(state, |state| {
             let saved = playlist::load(&request.query)?;
-            if saved.tracks.is_empty() { return Err("the saved playlist has no tracks".into()); }
+            if saved.tracks.is_empty() {
+                return Err("the saved playlist has no tracks".into());
+            }
             state.replace_queue(saved.tracks, 0)?;
             state.status().map(Some)
         }),
         "queue-select" => with_state(state, |state| {
             let index = request.index;
-            if index >= state.queue.len() { return Err("queue position is unavailable".into()); }
+            if index >= state.queue.len() {
+                return Err("queue position is unavailable".into());
+            }
             state.start_load_async(index)?;
             state.status().map(Some)
         }),
         "next" => with_state(state, |state| {
             let index = state.index.ok_or_else(|| "nothing is playing".to_owned())?;
             let mut next = next_queue_index(index, state.queue.len(), state.repeat);
-            if next.is_none() && state.settings.autoplay && !state.repeat {
-                if state.fetch_and_append_similar() > 0 {
-                    next = next_queue_index(index, state.queue.len(), state.repeat);
-                }
+            if next.is_none()
+                && state.settings.autoplay
+                && !state.repeat
+                && state.fetch_and_append_similar() > 0
+            {
+                next = next_queue_index(index, state.queue.len(), state.repeat);
             }
             let next = next.ok_or_else(|| "there is no next track".to_owned())?;
             state.start_load_async(next)?;
@@ -1045,20 +1382,25 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
         }),
         "prev" => with_state(state, |state| {
             let index = state.index.ok_or_else(|| "nothing is playing".to_owned())?;
-            let previous = previous_queue_index(index, state.queue.len(), state.repeat).ok_or_else(|| "there is no previous track".to_owned())?;
+            let previous = previous_queue_index(index, state.queue.len(), state.repeat)
+                .ok_or_else(|| "there is no previous track".to_owned())?;
             state.start_load_async(previous)?;
             state.status().map(Some)
         }),
         "stop" => with_state(state, |state| {
             state.play_generation = state.play_generation.wrapping_add(1);
-            if let Some(player) = state.player.as_mut() { player.stop()?; }
+            if let Some(player) = state.player.as_mut() {
+                player.stop()?;
+            }
             state.player = None;
             state.scrobble_tracker = None;
             state.queue.clear();
             state.index = None;
             state.pipeline.clear();
             state.backend_reason.clear();
-            if let Some(file) = state.stream_file.take() { let _ = fs::remove_file(file); }
+            if let Some(file) = state.stream_file.take() {
+                let _ = fs::remove_file(file);
+            }
             state.clear_prefetched();
             state.status().map(Some)
         }),
@@ -1075,57 +1417,124 @@ fn parse_toggle(query: &str, current: bool) -> Result<bool, String> {
     }
 }
 
-pub(crate) fn upcoming_index(current: Option<usize>, len: usize, repeat: bool, row: usize) -> Option<usize> {
-    if row >= len { return None; }
-    let Some(current) = current else { return Some(row); };
+pub(crate) fn upcoming_index(
+    current: Option<usize>,
+    len: usize,
+    repeat: bool,
+    row: usize,
+) -> Option<usize> {
+    if row >= len {
+        return None;
+    }
+    let Some(current) = current else {
+        return Some(row);
+    };
     let index = current.checked_add(1)?.checked_add(row)?;
-    if repeat { Some(index % len) } else { (index < len).then_some(index) }
+    if repeat {
+        Some(index % len)
+    } else {
+        (index < len).then_some(index)
+    }
 }
 
 fn next_queue_index(current: usize, len: usize, repeat: bool) -> Option<usize> {
     let next = current.saturating_add(1);
-    if next < len { Some(next) } else if repeat && len > 0 { Some(0) } else { None }
+    if next < len {
+        Some(next)
+    } else if repeat && len > 0 {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 fn previous_queue_index(current: usize, len: usize, repeat: bool) -> Option<usize> {
-    if current > 0 { Some(current - 1) } else if repeat && len > 0 { Some(len - 1) } else { None }
+    if current > 0 {
+        Some(current - 1)
+    } else if repeat && len > 0 {
+        Some(len - 1)
+    } else {
+        None
+    }
 }
 
 fn play_query(query: &str, state: &Arc<Mutex<DaemonState>>) -> Response {
-    if query.trim().is_empty() { return Response::failure("give a song search query"); }
+    if query.trim().is_empty() {
+        return Response::failure("give a song search query");
+    }
     let mut tracks = match search::search_songs(query, 8) {
         Ok(tracks) => tracks,
         Err(error) => return Response::failure(error.to_string()),
     };
-    if tracks.is_empty() { return Response::failure(format!("no songs found for: {}", query.trim())); }
+    if tracks.is_empty() {
+        return Response::failure(format!("no songs found for: {}", query.trim()));
+    }
     if settings::Settings::load().autoplay {
         tracks.truncate(1);
     }
     play_tracks(tracks, 0, state)
 }
 
-fn is_generation_active(weak: &Weak<Mutex<DaemonState>>, generation: u64, index: usize, video_id: &str) -> bool {
-    let Some(arc) = weak.upgrade() else { return false; };
-    let Ok(state) = arc.lock() else { return false; };
+fn is_generation_active(
+    weak: &Weak<Mutex<DaemonState>>,
+    generation: u64,
+    index: usize,
+    video_id: &str,
+) -> bool {
+    let Some(arc) = weak.upgrade() else {
+        return false;
+    };
+    let Ok(state) = arc.lock() else {
+        return false;
+    };
     !state.shutting_down
         && state.play_generation == generation
         && state.index == Some(index)
-        && state.current().is_some_and(|track| track.video_id == video_id)
+        && state
+            .current()
+            .is_some_and(|track| track.video_id == video_id)
 }
 
-fn with_active_upgrade<F>(weak: &Weak<Mutex<DaemonState>>, generation: u64, index: usize, video_id: &str, apply: F) -> bool
-where F: FnOnce(&mut DaemonState, f64, f64, bool) -> bool {
-    let Some(arc) = weak.upgrade() else { return false; };
-    let Ok(mut state) = arc.lock() else { return false; };
+fn with_active_upgrade<F>(
+    weak: &Weak<Mutex<DaemonState>>,
+    generation: u64,
+    index: usize,
+    video_id: &str,
+    apply: F,
+) -> bool
+where
+    F: FnOnce(&mut DaemonState, f64, f64, bool) -> bool,
+{
+    let Some(arc) = weak.upgrade() else {
+        return false;
+    };
+    let Ok(mut state) = arc.lock() else {
+        return false;
+    };
     let active = !state.shutting_down
         && state.play_generation == generation
         && state.index == Some(index)
-        && state.current().is_some_and(|track| track.video_id == video_id);
-    if !active { return false; }
-    let Some((pos, dur, was_paused)) = state.player.as_mut()
+        && state
+            .current()
+            .is_some_and(|track| track.video_id == video_id);
+    if !active {
+        return false;
+    }
+    let Some((pos, dur, was_paused)) = state
+        .player
+        .as_mut()
         .and_then(|player| player.state().ok())
         .filter(|playback| !playback.idle)
-        .map(|playback| (playback.position.max(0.0), playback.duration.max(0.0), playback.paused)) else { return false; };
+        .map(|playback| {
+            (
+                playback.position.max(0.0),
+                playback.duration.max(0.0),
+                playback.paused,
+            )
+        })
+    else {
+        return false;
+    };
     apply(&mut state, pos, dur, was_paused)
 }
 
@@ -1140,46 +1549,84 @@ fn pipeline_label_for(track: &Track) -> String {
 }
 
 fn update_pipeline(weak: &Weak<Mutex<DaemonState>>, generation: u64, label: &str) {
-    let Some(arc) = weak.upgrade() else { return; };
-    let Ok(mut state) = arc.lock() else { return; };
+    let Some(arc) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut state) = arc.lock() else {
+        return;
+    };
     if !state.shutting_down && state.play_generation == generation {
         state.pipeline = label.to_owned();
         state.notify_mpris();
     }
 }
 
-fn set_async_load_error(weak: &Weak<Mutex<DaemonState>>, generation: u64, index: usize, video_id: &str, error: String) {
-    let Some(arc) = weak.upgrade() else { return; };
-    let Ok(mut state) = arc.lock() else { return; };
-    if !state.shutting_down && state.play_generation == generation && state.index == Some(index) && state.current().is_some_and(|t| t.video_id == video_id) {
+fn set_async_load_error(
+    weak: &Weak<Mutex<DaemonState>>,
+    generation: u64,
+    index: usize,
+    video_id: &str,
+    error: String,
+) {
+    let Some(arc) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut state) = arc.lock() else {
+        return;
+    };
+    if !state.shutting_down
+        && state.play_generation == generation
+        && state.index == Some(index)
+        && state.current().is_some_and(|t| t.video_id == video_id)
+    {
         state.pipeline.clear();
         state.backend_reason = error;
         state.notify_mpris();
     }
 }
 
-fn swap_to_mpv_upgrade(
-    weak: &Weak<Mutex<DaemonState>>,
+struct MpvUpgrade<'a> {
     generation: u64,
     index: usize,
-    video_id: &str,
+    video_id: &'a str,
     upgrade_track: Track,
-    source: &str,
+    source: &'a str,
     stream_file: Option<PathBuf>,
     reason: String,
-) -> bool {
-    with_active_upgrade(weak, generation, index, video_id, |state, pos, _dur, was_paused| {
-        if state.load_with_mpv(source).is_err() { return false; }
-        if let Some(player) = state.player.as_mut() {
-            let _ = player.seek_absolute(pos);
-            if was_paused { let _ = player.set_paused(true); }
-        }
-        state.backend_reason = reason;
-        state.pipeline = pipeline_label_for(&upgrade_track);
-        state.commit_track(index, upgrade_track, stream_file);
-        state.notify_mpris();
-        true
-    })
+}
+
+fn swap_to_mpv_upgrade(weak: &Weak<Mutex<DaemonState>>, req: MpvUpgrade<'_>) -> bool {
+    let MpvUpgrade {
+        generation,
+        index,
+        video_id,
+        upgrade_track,
+        source,
+        stream_file,
+        reason,
+    } = req;
+    with_active_upgrade(
+        weak,
+        generation,
+        index,
+        video_id,
+        |state, pos, _dur, was_paused| {
+            if state.load_with_mpv(source).is_err() {
+                return false;
+            }
+            if let Some(player) = state.player.as_mut() {
+                let _ = player.seek_absolute(pos);
+                if was_paused {
+                    let _ = player.set_paused(true);
+                }
+            }
+            state.backend_reason = reason;
+            state.pipeline = pipeline_label_for(&upgrade_track);
+            state.commit_track(index, upgrade_track, stream_file);
+            state.notify_mpris();
+            true
+        },
+    )
 }
 
 fn spawn_lossless_upgrade(
@@ -1196,7 +1643,9 @@ fn spawn_lossless_upgrade(
             update_pipeline(&weak, generation, "YouTube Music");
             return;
         };
-        if !is_generation_active(&weak, generation, index, &track.video_id) { return; }
+        if !is_generation_active(&weak, generation, index, &track.video_id) {
+            return;
+        }
         let loading_label = if upgrade.track.quality.is_empty() {
             "YouTube Music · loading lossless…".to_owned()
         } else {
@@ -1214,18 +1663,28 @@ fn spawn_lossless_upgrade(
                     Ok(handle) => {
                         let addon_dur = handle.duration_secs();
                         let label = pipeline_label_for(&upgrade.track);
-                        let swapped = with_active_upgrade(&weak, generation, index, &track.video_id, |state, pos, current_dur, was_paused| {
-                            if addon_dur < 10.0 || (current_dur > 0.0 && (addon_dur - current_dur).abs() > 8.0) {
-                                return false;
-                            }
-                            if handle.seek_to_sync(pos, was_paused).is_err() { return false; }
-                            state.player = Some(AudioBackend::Native(handle));
-                            state.backend_reason.clear();
-                            state.pipeline = label;
-                            state.commit_track(index, upgrade.track, Some(addon_file.clone()));
-                            state.notify_mpris();
-                            true
-                        });
+                        let swapped = with_active_upgrade(
+                            &weak,
+                            generation,
+                            index,
+                            &track.video_id,
+                            |state, pos, current_dur, was_paused| {
+                                if addon_dur < 10.0
+                                    || (current_dur > 0.0 && (addon_dur - current_dur).abs() > 8.0)
+                                {
+                                    return false;
+                                }
+                                if handle.seek_to_sync(pos, was_paused).is_err() {
+                                    return false;
+                                }
+                                state.player = Some(AudioBackend::Native(handle));
+                                state.backend_reason.clear();
+                                state.pipeline = label;
+                                state.commit_track(index, upgrade.track, Some(addon_file.clone()));
+                                state.notify_mpris();
+                                true
+                            },
+                        );
                         if !swapped {
                             let _ = fs::remove_file(&addon_file);
                             update_pipeline(&weak, generation, "YouTube Music");
@@ -1233,7 +1692,18 @@ fn spawn_lossless_upgrade(
                     }
                     Err(native_error) => {
                         let file_path = addon_file.to_string_lossy().into_owned();
-                        if !swap_to_mpv_upgrade(&weak, generation, index, &track.video_id, upgrade.track, &file_path, Some(addon_file.clone()), native_error) {
+                        if !swap_to_mpv_upgrade(
+                            &weak,
+                            MpvUpgrade {
+                                generation,
+                                index,
+                                video_id: &track.video_id,
+                                upgrade_track: upgrade.track,
+                                source: &file_path,
+                                stream_file: Some(addon_file.clone()),
+                                reason: native_error,
+                            },
+                        ) {
                             let _ = fs::remove_file(&addon_file);
                             update_pipeline(&weak, generation, "YouTube Music");
                         }
@@ -1244,7 +1714,18 @@ fn spawn_lossless_upgrade(
                 // Manifest streams (.m3u8/.mpd) cannot be downloaded directly; hand off to MPV at current timestamp.
                 let lower = url.to_ascii_lowercase();
                 if lower.ends_with(".m3u8") || lower.ends_with(".mpd") {
-                    if !swap_to_mpv_upgrade(&weak, generation, index, &track.video_id, upgrade.track, &url, None, "add-on stream opened directly by MPV".into()) {
+                    if !swap_to_mpv_upgrade(
+                        &weak,
+                        MpvUpgrade {
+                            generation,
+                            index,
+                            video_id: &track.video_id,
+                            upgrade_track: upgrade.track,
+                            source: &url,
+                            stream_file: None,
+                            reason: "add-on stream opened directly by MPV".into(),
+                        },
+                    ) {
                         update_pipeline(&weak, generation, "YouTube Music");
                     }
                 } else {
@@ -1256,17 +1737,29 @@ fn spawn_lossless_upgrade(
 }
 
 fn play_tracks(tracks: Vec<Track>, selected: usize, state: &Arc<Mutex<DaemonState>>) -> Response {
-    if tracks.is_empty() { return Response::failure("there are no playable search results"); }
-    if selected >= tracks.len() { return Response::failure("the selected search result is no longer available"); }
+    if tracks.is_empty() {
+        return Response::failure("there are no playable search results");
+    }
+    if selected >= tracks.len() {
+        return Response::failure("the selected search result is no longer available");
+    }
     with_state(state, |state| {
         state.replace_queue(tracks, selected)?;
         state.status().map(Some)
     })
 }
 
-fn enqueue_track(mut tracks: Vec<Track>, selected: usize, state: &Arc<Mutex<DaemonState>>) -> Response {
-    if tracks.is_empty() { return Response::failure("there are no search results to queue"); }
-    if selected >= tracks.len() { return Response::failure("the selected search result is no longer available"); }
+fn enqueue_track(
+    mut tracks: Vec<Track>,
+    selected: usize,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Response {
+    if tracks.is_empty() {
+        return Response::failure("there are no search results to queue");
+    }
+    if selected >= tracks.len() {
+        return Response::failure("the selected search result is no longer available");
+    }
     let track = tracks.swap_remove(selected);
     with_state(state, |state| {
         state.queue.push(track);
@@ -1275,17 +1768,25 @@ fn enqueue_track(mut tracks: Vec<Track>, selected: usize, state: &Arc<Mutex<Daem
 }
 
 fn with_state<F>(state: &Arc<Mutex<DaemonState>>, action: F) -> Response
-where F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String> {
+where
+    F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String>,
+{
     with_state_mode(state, true, action)
 }
 
 fn with_state_mode<F>(state: &Arc<Mutex<DaemonState>>, notify: bool, action: F) -> Response
-where F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String> {
+where
+    F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String>,
+{
     match state.lock() {
-        Ok(state) if state.shutting_down => Response::failure("BitBar is shutting down; retry in a moment"),
+        Ok(state) if state.shutting_down => {
+            Response::failure("BitBar is shutting down; retry in a moment")
+        }
         Ok(mut state) => match action(&mut state) {
             Ok(status) => {
-                if notify { state.notify_mpris(); }
+                if notify {
+                    state.notify_mpris();
+                }
                 Response::success(status)
             }
             Err(error) => Response::failure(error),
@@ -1301,22 +1802,30 @@ pub fn send(request: &Request) -> Result<Response, String> {
 }
 
 pub(crate) fn exchange(mut stream: Stream, request: &Request) -> Result<Response, String> {
-    serde_json::to_writer(&mut stream, request).map_err(|_| "could not encode request".to_owned())?;
-    stream.write_all(b"\n").map_err(|_| "could not send request")?;
+    serde_json::to_writer(&mut stream, request)
+        .map_err(|_| "could not encode request".to_owned())?;
+    stream
+        .write_all(b"\n")
+        .map_err(|_| "could not send request")?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|_| "daemon did not reply")?;
+    reader
+        .read_line(&mut line)
+        .map_err(|_| "daemon did not reply")?;
     serde_json::from_str(&line).map_err(|_| "daemon returned an invalid response".to_owned())
 }
 
 pub fn start_if_needed() -> Result<(), String> {
-    let executable = std::env::current_exe().map_err(|_| "could not locate the bitbar executable")?;
+    let executable =
+        std::env::current_exe().map_err(|_| "could not locate the bitbar executable")?;
     start_exe_if_needed(&executable)
 }
 
 pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     if let Ok(path) = socket_path() {
-        if ipc::connect(&path).is_ok() { return Ok(()); }
+        if ipc::connect(&path).is_ok() {
+            return Ok(());
+        }
     }
     let mut cmd = std::process::Command::new(executable);
     crate::platform::configure_detached(&mut cmd);
@@ -1329,9 +1838,15 @@ pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(path) = socket_path() {
-            if ipc::connect(&path).is_ok() { return Ok(()); }
+            if ipc::connect(&path).is_ok() {
+                return Ok(());
+            }
         }
-        if std::time::Instant::now() >= deadline { return Err("background daemon did not start; run `bitbar daemon run` to see the error".into()); }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "background daemon did not start; run `bitbar daemon run` to see the error".into(),
+            );
+        }
         thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -1353,8 +1868,15 @@ mod tests {
     #[test]
     fn status_includes_the_upcoming_track_for_the_mini_player() {
         let track = |video_id: &str, title: &str| Track {
-            video_id: video_id.into(), title: title.into(), artist: "Artist".into(), album: String::new(),
-            duration: Some(120), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+            video_id: video_id.into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: Some(120),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         };
         let mut state = DaemonState::new(PathBuf::from("/tmp/bitchord-status-test"));
         state.queue = vec![track("current", "Current song"), track("next", "Next song")];
@@ -1362,7 +1884,14 @@ mod tests {
         let status = state.status().unwrap();
         assert_eq!(status.text, "Artist — Current song");
         assert_eq!(status.next_track.as_ref().unwrap().title, "Next song");
-        assert_eq!(status.up_next.iter().map(|track| track.title.as_str()).collect::<Vec<_>>(), ["Next song"]);
+        assert_eq!(
+            status
+                .up_next
+                .iter()
+                .map(|track| track.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Next song"]
+        );
         assert!(!status.shuffle);
         assert!(!status.repeat);
     }
@@ -1389,60 +1918,115 @@ mod tests {
     #[test]
     fn natural_end_advances_wraps_and_preserves_position_on_failure() {
         let track = |id: &str| Track {
-            video_id: id.into(), title: id.into(), artist: String::new(), album: String::new(),
-            duration: Some(1), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+            video_id: id.into(),
+            title: id.into(),
+            artist: String::new(),
+            album: String::new(),
+            duration: Some(1),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         };
         let mut state = DaemonState::test_queue(vec![track("first"), track("second")]);
-        let loaded = |state: &mut DaemonState, index| { state.index = Some(index); Ok(()) };
+        let loaded = |state: &mut DaemonState, index| {
+            state.index = Some(index);
+            Ok(())
+        };
         state.handle_playback_end(PlaybackEnd::Finished, loaded);
         assert_eq!(state.index, Some(1));
         state.handle_playback_end(PlaybackEnd::Finished, |_, _| panic!("repeat is off"));
         assert_eq!(state.index, Some(1));
         state.repeat = true;
-        state.handle_playback_end(PlaybackEnd::Finished, |_, index| { assert_eq!(index, 0); Err("fixture unavailable".into()) });
+        state.handle_playback_end(PlaybackEnd::Finished, |_, index| {
+            assert_eq!(index, 0);
+            Err("fixture unavailable".into())
+        });
         assert_eq!(state.index, Some(1));
         assert!(state.backend_reason.contains("Could not advance queue"));
         state.handle_playback_end(PlaybackEnd::Finished, loaded);
         assert_eq!(state.index, Some(0));
-        state.handle_playback_end(PlaybackEnd::Failed, |_, _| panic!("a backend error is not natural EOF"));
+        state.handle_playback_end(PlaybackEnd::Failed, |_, _| {
+            panic!("a backend error is not natural EOF")
+        });
         assert_eq!(state.index, Some(0));
     }
 
     #[test]
     fn shuffle_keeps_the_current_track_and_toggles_status() {
         let track = |id: &str| Track {
-            video_id: id.into(), title: id.into(), artist: "Artist".into(), album: String::new(),
-            duration: Some(120), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+            video_id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: Some(120),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         };
         let mut state = DaemonState::new(PathBuf::from("/tmp/bitchord-shuffle-test"));
         state.queue = vec![track("current"), track("a"), track("b"), track("c")];
         state.index = Some(0);
         state.shuffle_upcoming();
         assert_eq!(state.current().unwrap().video_id, "current");
-        let mut upcoming: Vec<_> = state.queue.iter().skip(1).map(|track| track.video_id.as_str()).collect();
+        let mut upcoming: Vec<_> = state
+            .queue
+            .iter()
+            .skip(1)
+            .map(|track| track.video_id.as_str())
+            .collect();
         upcoming.sort_unstable();
         assert_eq!(upcoming, ["a", "b", "c"]);
     }
 
     #[test]
     fn shuffle_and_repeat_commands_toggle_status_flags() {
-        let state = Arc::new(Mutex::new(DaemonState::new(PathBuf::from("/tmp/bitchord-toggle-test"))));
+        let state = Arc::new(Mutex::new(DaemonState::new(PathBuf::from(
+            "/tmp/bitchord-toggle-test",
+        ))));
         for command in ["shuffle", "repeat"] {
-            let response = dispatch(Request { cmd: command.into(), query: String::new(), value: None, tracks: Vec::new(), index: 0 }, &state);
+            let response = dispatch(
+                Request {
+                    cmd: command.into(),
+                    query: String::new(),
+                    value: None,
+                    tracks: Vec::new(),
+                    index: 0,
+                },
+                &state,
+            );
             let status = response.status.expect("toggle returns status");
-            if command == "shuffle" { assert!(status.shuffle); } else { assert!(status.repeat); }
+            if command == "shuffle" {
+                assert!(status.shuffle);
+            } else {
+                assert!(status.repeat);
+            }
         }
     }
 
     #[test]
     fn append_similar_tracks_deduplicates_queue_and_recent_history() {
         let track = |id: &str| Track {
-            video_id: id.into(), title: id.into(), artist: "Artist".into(), album: String::new(),
-            duration: Some(120), source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+            video_id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: Some(120),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         };
         let mut state = DaemonState::test_queue(vec![track("q1"), track("q2")]);
         state.record_played("hist1");
-        let added = state.append_similar_tracks(vec![track("q1"), track("hist1"), track("new1"), track("new2"), track("new1")]);
+        let added = state.append_similar_tracks(vec![
+            track("q1"),
+            track("hist1"),
+            track("new1"),
+            track("new2"),
+            track("new1"),
+        ]);
         assert_eq!(added, 2);
         let ids: Vec<_> = state.queue.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, ["q1", "q2", "new1", "new2"]);

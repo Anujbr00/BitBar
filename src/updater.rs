@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc::Sender};
+use std::sync::{mpsc::Sender, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_REPO: &str = "Anujbr00/BitBar";
@@ -21,8 +21,14 @@ pub struct ReleaseInfo {
 #[derive(Clone, Debug)]
 pub enum UpdateProgress {
     Stage(String),
-    Download { downloaded: u64, total: Option<u64> },
-    ReadyToRestart { info: ReleaseInfo, exe_path: PathBuf },
+    Download {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    ReadyToRestart {
+        info: ReleaseInfo,
+        exe_path: PathBuf,
+    },
     UpToDate(String),
     Failed(String),
 }
@@ -75,11 +81,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 fn format_release(tag: &str) -> Option<ReleaseInfo> {
     let (maj, min, pat) = parse_semver(tag)?;
     let clean_ver = format!("{maj}.{min}.{pat}");
-    let norm_tag = if tag.trim().starts_with(['v', 'V']) {
-        format!("v{clean_ver}")
-    } else {
-        format!("v{clean_ver}")
-    };
+    let norm_tag = format!("v{clean_ver}");
     Some(ReleaseInfo {
         tag: norm_tag,
         version: clean_ver,
@@ -110,7 +112,9 @@ pub fn cached_update() -> Option<ReleaseInfo> {
 }
 
 fn write_cache(tag: &str) {
-    let Some(path) = cache_path() else { return; };
+    let Some(path) = cache_path() else {
+        return;
+    };
     if let Ok(payload) = serde_json::to_string(&CachedCheck {
         tag: tag.to_owned(),
         checked_at: now_secs(),
@@ -170,13 +174,20 @@ fn fetch_latest_tag() -> Result<String, String> {
                 .get(&url)
                 .send()
                 .map_err(|e| format!("Could not check updates: {e}"))?;
-            if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+            if let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
                 if let Some(tag) = extract_tag_from_location(loc) {
                     return Ok(tag);
                 }
             }
             if !resp.status().is_success() {
-                return Err(format!("Update check returned HTTP {}", resp.status().as_u16()));
+                return Err(format!(
+                    "Update check returned HTTP {}",
+                    resp.status().as_u16()
+                ));
             }
             let parsed: TagResponse = resp
                 .json()
@@ -191,7 +202,11 @@ fn fetch_latest_tag() -> Result<String, String> {
         .send()
         .map_err(|_| "Could not reach GitHub releases".to_owned())?;
 
-    if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+    if let Some(loc) = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(tag) = extract_tag_from_location(loc) {
             return Ok(tag);
         }
@@ -225,8 +240,12 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
 pub fn parse_sha256sums(body: &str, asset: &str) -> Option<String> {
     for line in body.lines() {
         let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else { continue; };
-        let Some(name) = parts.next() else { continue; };
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
         let clean_name = name.trim_start_matches('*');
         if clean_name == asset && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
@@ -239,19 +258,20 @@ fn asset_name() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("bitbar-linux-x86_64"),
         ("windows", "x86_64") => Ok("bitbar-windows-x86_64.exe"),
-        (os, arch) => Err(format!("No prebuilt release binary for {os}/{arch}; run install script")),
+        (os, arch) => Err(format!(
+            "No prebuilt release binary for {os}/{arch}; run install script"
+        )),
     }
 }
 
 /// Resolves the clean current executable path before replacing it (Linux appends ` (deleted)`
 /// to `/proc/self/exe`; Windows canonicalize adds `\\?\`).
 pub fn current_exe_clean() -> Result<PathBuf, String> {
-    let path = std::env::current_exe().map_err(|_| "Could not locate the BitBar executable path".to_owned())?;
+    let path = std::env::current_exe()
+        .map_err(|_| "Could not locate the BitBar executable path".to_owned())?;
     let canonical = fs::canonicalize(&path).unwrap_or(path);
     let raw = canonical.to_string_lossy();
-    let trimmed = raw
-        .strip_suffix(" (deleted)")
-        .unwrap_or(&raw);
+    let trimmed = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
     #[cfg(windows)]
     let trimmed = trimmed.strip_prefix("\\\\?\\").unwrap_or(trimmed);
     Ok(PathBuf::from(trimmed))
@@ -330,14 +350,20 @@ fn perform_self_update(exe_path: &Path, tx: &Sender<UpdateProgress>) -> Result<(
     let mut guard = RemoveOnDrop(&staged, false);
 
     let base = release_asset_base(&info.tag);
-    let _ = tx.send(UpdateProgress::Stage(format!("Fetching SHA256SUMS ({})…", info.tag)));
+    let _ = tx.send(UpdateProgress::Stage(format!(
+        "Fetching SHA256SUMS ({})…",
+        info.tag
+    )));
     let sums_url = format!("{base}/SHA256SUMS");
     let sums_resp = download_client()?
         .get(&sums_url)
         .send()
         .map_err(|e| format!("Could not download checksums: {e}"))?;
     if !sums_resp.status().is_success() {
-        return Err(format!("Checksum download failed (HTTP {})", sums_resp.status().as_u16()));
+        return Err(format!(
+            "Checksum download failed (HTTP {})",
+            sums_resp.status().as_u16()
+        ));
     }
     let sums_body = sums_resp
         .text()
@@ -345,17 +371,26 @@ fn perform_self_update(exe_path: &Path, tx: &Sender<UpdateProgress>) -> Result<(
     let expected_hash = parse_sha256sums(&sums_body, asset)
         .ok_or_else(|| format!("SHA256SUMS is missing an entry for {asset}"))?;
 
-    let _ = tx.send(UpdateProgress::Stage(format!("Downloading bitbar {}…", info.tag)));
+    let _ = tx.send(UpdateProgress::Stage(format!(
+        "Downloading bitbar {}…",
+        info.tag
+    )));
     let bin_url = format!("{base}/{asset}");
     let mut bin_resp = download_client()?
         .get(&bin_url)
         .send()
         .map_err(|e| format!("Could not download {asset}: {e}"))?;
     if !bin_resp.status().is_success() {
-        return Err(format!("Binary download failed (HTTP {})", bin_resp.status().as_u16()));
+        return Err(format!(
+            "Binary download failed (HTTP {})",
+            bin_resp.status().as_u16()
+        ));
     }
     let total = bin_resp.content_length();
-    let _ = tx.send(UpdateProgress::Download { downloaded: 0, total });
+    let _ = tx.send(UpdateProgress::Download {
+        downloaded: 0,
+        total,
+    });
 
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
@@ -381,7 +416,10 @@ fn perform_self_update(exe_path: &Path, tx: &Sender<UpdateProgress>) -> Result<(
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("Failed syncing staged binary: {e}"))?;
     drop(file);
-    let _ = tx.send(UpdateProgress::Download { downloaded, total: total.or(Some(downloaded)) });
+    let _ = tx.send(UpdateProgress::Download {
+        downloaded,
+        total: total.or(Some(downloaded)),
+    });
 
     let _ = tx.send(UpdateProgress::Stage("Verifying SHA-256 checksum…".into()));
     let actual_hash = hex_lower(&hasher.finalize());
@@ -412,7 +450,7 @@ fn perform_self_update(exe_path: &Path, tx: &Sender<UpdateProgress>) -> Result<(
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{mpsc, Mutex};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -460,7 +498,9 @@ mod tests {
         let srv_asset_path = format!("/{expected_asset}");
         let server = std::thread::spawn(move || {
             for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept() else { break; };
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
                 let mut req_buf = [0u8; 2048];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
@@ -483,7 +523,8 @@ mod tests {
             }
         });
 
-        let temp_dir = std::env::temp_dir().join(format!("bitbar-updater-test-{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("bitbar-updater-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
         let target_exe = temp_dir.join("bitbar");
@@ -502,7 +543,9 @@ mod tests {
         perform_self_update(&target_exe, &tx).unwrap();
         let events: Vec<_> = rx.try_iter().collect();
         assert!(events.iter().any(|ev| matches!(ev, UpdateProgress::Download { downloaded, .. } if *downloaded == payload.len() as u64)));
-        assert!(events.iter().any(|ev| matches!(ev, UpdateProgress::ReadyToRestart { info, .. } if info.tag == "v9.9.9")));
+        assert!(events.iter().any(
+            |ev| matches!(ev, UpdateProgress::ReadyToRestart { info, .. } if info.tag == "v9.9.9")
+        ));
         assert_eq!(fs::read(&target_exe).unwrap(), payload);
 
         match prev_release {

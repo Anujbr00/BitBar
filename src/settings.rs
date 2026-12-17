@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 #[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const EQ_LABELS: [&str; 5] = ["60", "230", "910", "3.6k", "14k"];
 pub const EQ_PRESETS: [&str; 4] = ["flat", "bass", "vocal", "custom"];
@@ -37,12 +37,24 @@ pub struct Settings {
     pub autoplay: bool,
 }
 
-fn default_theme() -> String { "dark".into() }
-fn default_quality() -> String { "auto".into() }
-fn default_eq_preset() -> String { "flat".into() }
-fn default_eq_gains() -> [i8; 5] { PRESET_GAINS[3] }
-fn default_volume() -> u8 { 100 }
-fn default_autoplay() -> bool { true }
+fn default_theme() -> String {
+    "dark".into()
+}
+fn default_quality() -> String {
+    "auto".into()
+}
+fn default_eq_preset() -> String {
+    "flat".into()
+}
+fn default_eq_gains() -> [i8; 5] {
+    PRESET_GAINS[3]
+}
+fn default_volume() -> u8 {
+    100
+}
+fn default_autoplay() -> bool {
+    true
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -60,18 +72,28 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let Ok(path) = settings_path() else { return Self::default(); };
+        let Ok(path) = settings_path() else {
+            return Self::default();
+        };
         Self::load_from(&path)
     }
 
     pub fn load_from(path: &PathBuf) -> Self {
-        let Ok(bytes) = fs::read(path) else { return Self::default(); };
-        serde_json::from_slice::<Settings>(&bytes).map(Self::normalize).unwrap_or_default()
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice::<Settings>(&bytes)
+            .map(Self::normalize)
+            .unwrap_or_default()
     }
 
     pub fn normalize(mut self) -> Self {
-        if !matches!(self.theme.as_str(), "dark" | "light" | "glass") { self.theme = default_theme(); }
-        if !QUALITY_MODES.contains(&self.quality.as_str()) { self.quality = default_quality(); }
+        if !matches!(self.theme.as_str(), "dark" | "light" | "glass") {
+            self.theme = default_theme();
+        }
+        if !QUALITY_MODES.contains(&self.quality.as_str()) {
+            self.quality = default_quality();
+        }
         for gain in self.eq_gains.iter_mut().chain(self.eq_custom.iter_mut()) {
             *gain = (*gain).clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
         }
@@ -79,7 +101,9 @@ impl Settings {
             self.eq_preset = default_eq_preset();
             self.eq_gains = [0; 5];
         }
-        if self.eq_preset == "custom" { self.eq_gains = self.eq_custom; }
+        if self.eq_preset == "custom" {
+            self.eq_gains = self.eq_custom;
+        }
         self.volume = self.volume.min(130);
         self
     }
@@ -89,8 +113,9 @@ impl Settings {
         self.save_to(&path)
     }
 
-    pub fn save_to(&self, path: &PathBuf) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|_| "could not encode settings".to_owned())?;
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|_| "could not encode settings".to_owned())?;
         crate::private_file::replace(path, &bytes).map_err(|_| "could not save settings".to_owned())
     }
 
@@ -106,9 +131,18 @@ impl Settings {
 
     pub fn set_theme(&mut self, value: &str) -> Result<&'static str, String> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "dark" => { self.theme = "dark".into(); Ok("dark") }
-            "light" => { self.theme = "light".into(); Ok("light") }
-            "glass" | "liquid" | "liquid-glass" | "liquid_glass" => { self.theme = "glass".into(); Ok("glass") }
+            "dark" => {
+                self.theme = "dark".into();
+                Ok("dark")
+            }
+            "light" => {
+                self.theme = "light".into();
+                Ok("light")
+            }
+            "glass" | "liquid" | "liquid-glass" | "liquid_glass" => {
+                self.theme = "glass".into();
+                Ok("glass")
+            }
             "toggle" | "next" | "cycle" | "" => Ok(self.toggle_theme()),
             _ => Err("theme must be dark, light, glass or toggle".into()),
         }
@@ -119,17 +153,27 @@ impl Settings {
         let selected = match wanted.as_str() {
             "auto" | "high" | "low" => wanted,
             "cycle" | "next" | "" => {
-                let index = QUALITY_MODES.iter().position(|mode| *mode == self.quality).unwrap_or(0);
+                let index = QUALITY_MODES
+                    .iter()
+                    .position(|mode| *mode == self.quality)
+                    .unwrap_or(0);
                 QUALITY_MODES[(index + 1) % QUALITY_MODES.len()].to_owned()
             }
             _ => return Err("quality must be auto, high, low or cycle".into()),
         };
         self.quality = selected;
-        Ok(QUALITY_MODES.iter().find(|mode| **mode == self.quality).copied().unwrap_or("auto"))
+        Ok(QUALITY_MODES
+            .iter()
+            .find(|mode| **mode == self.quality)
+            .copied()
+            .unwrap_or("auto"))
     }
 
     pub fn preset_index(&self) -> usize {
-        EQ_PRESETS.iter().position(|preset| *preset == self.eq_preset).unwrap_or(0)
+        EQ_PRESETS
+            .iter()
+            .position(|preset| *preset == self.eq_preset)
+            .unwrap_or(0)
     }
 
     pub fn preset_label(&self) -> &'static str {
@@ -146,12 +190,18 @@ impl Settings {
             _ => return Err("equalizer preset must be flat, bass, vocal, custom or cycle".into()),
         };
         self.eq_preset = EQ_PRESETS[index].into();
-        self.eq_gains = if index == 3 { self.eq_custom } else { PRESET_GAINS[index] };
+        self.eq_gains = if index == 3 {
+            self.eq_custom
+        } else {
+            PRESET_GAINS[index]
+        };
         Ok(EQ_PRESETS[index])
     }
 
     pub fn set_band(&mut self, band: usize, gain: i8) -> Result<(), String> {
-        if band >= 5 { return Err("equalizer band is out of range".into()); }
+        if band >= 5 {
+            return Err("equalizer band is out of range".into());
+        }
         let gain = gain.clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
         self.eq_custom = self.eq_gains;
         self.eq_custom[band] = gain;
@@ -185,7 +235,10 @@ mod tests {
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bitchord-settings-{name}-{}.json", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "bitchord-settings-{name}-{}.json",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -236,9 +289,16 @@ mod tests {
         settings.set_eq_preset("vocal").unwrap();
         settings.save_to(&path).unwrap();
         #[cfg(unix)]
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(Settings::load_from(&path), settings);
-        fs::write(&path, b"{\"theme\":\"neon\",\"quality\":\"ultra\",\"eq_preset\":\"loud\",\"volume\":250}").unwrap();
+        fs::write(
+            &path,
+            b"{\"theme\":\"neon\",\"quality\":\"ultra\",\"eq_preset\":\"loud\",\"volume\":250}",
+        )
+        .unwrap();
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.quality, "auto");

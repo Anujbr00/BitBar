@@ -1,25 +1,25 @@
 //! Native offline-file playback through Symphonia decoding and CPAL output.
 //! MPV remains the fallback when a codec or audio-device format is unsupported.
 
+use crate::eq::Equalizer;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use crate::eq::Equalizer;
+use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
-    CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32BE,
-    CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE,
-    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_VORBIS,
-    CodecType, DecoderOptions,
+    CodecType, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3,
+    CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE,
+    CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE,
+    CODEC_TYPE_VORBIS,
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::audio::SampleBuffer;
 
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
@@ -58,7 +58,10 @@ fn codec_labels(codec: CodecType) -> (&'static str, &'static str) {
             || c == CODEC_TYPE_PCM_S32LE
             || c == CODEC_TYPE_PCM_S32BE
             || c == CODEC_TYPE_PCM_F32LE
-            || c == CODEC_TYPE_PCM_F32BE => ("PCM", "Symphonia PCM"),
+            || c == CODEC_TYPE_PCM_F32BE =>
+        {
+            ("PCM", "Symphonia PCM")
+        }
         _ => ("Audio", "Symphonia"),
     }
 }
@@ -66,14 +69,20 @@ fn codec_labels(codec: CodecType) -> (&'static str, &'static str) {
 impl NativePlayer {
     pub fn open(path: &Path, volume: u8, gains: [i8; 5]) -> Result<Self, String> {
         let (decoded, meta) = decode_file(path)?;
-        if decoded.is_empty() { return Err("decoded audio file is empty".into()); }
+        if decoded.is_empty() {
+            return Err("decoded audio file is empty".into());
+        }
         let input_rate = meta.sample_rate;
         let input_channels = meta.channels;
 
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| "no default audio output device".to_owned())?;
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "no default audio output device".to_owned())?;
         let device_name = device.name().unwrap_or_else(|_| "Default Output".into());
-        let supported = device.default_output_config().map_err(|_| "could not read the default audio format".to_owned())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|_| "could not read the default audio format".to_owned())?;
         let format = supported.sample_format();
         let buffer_info = match supported.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } => format!("{min}-{max} frames"),
@@ -89,64 +98,142 @@ impl NativePlayer {
             resample_interleaved(&decoded, input_rate, input_channels, sample_rate, channels)?
         };
         let samples = Arc::new(raw_samples);
-        if samples.is_empty() { return Err("decoded audio is too short for the output format".into()); }
+        if samples.is_empty() {
+            return Err("decoded audio is too short for the output format".into());
+        }
         let cursor = Arc::new(AtomicUsize::new(0));
         // Keep the callback silent until the daemon accepts this worker's startup handshake.
         let paused = Arc::new(AtomicBool::new(true));
-        let volume = Arc::new(AtomicU32::new((f32::from(volume.min(130)) / 100.0).to_bits()));
+        let volume = Arc::new(AtomicU32::new(
+            (f32::from(volume.min(130)) / 100.0).to_bits(),
+        ));
         let eq = Arc::new(Mutex::new(Equalizer::new(sample_rate, channels, gains)));
         let (out_fmt_name, stream) = match format {
             SampleFormat::F32 => {
-                let (data, pos, pause, gain) = (samples.clone(), cursor.clone(), paused.clone(), volume.clone());
+                let (data, pos, pause, gain) = (
+                    samples.clone(),
+                    cursor.clone(),
+                    paused.clone(),
+                    volume.clone(),
+                );
                 let filter = eq.clone();
-                ("Float32", device.build_output_stream::<f32, _, _>(&config,
-                    move |output, _| fill_f32(output, &data, &pos, &pause, &gain, &filter),
-                    |_| {}, None))
+                (
+                    "Float32",
+                    device.build_output_stream::<f32, _, _>(
+                        &config,
+                        move |output, _| fill_f32(output, &data, &pos, &pause, &gain, &filter),
+                        |_| {},
+                        None,
+                    ),
+                )
             }
             SampleFormat::I16 => {
-                let (data, pos, pause, gain) = (samples.clone(), cursor.clone(), paused.clone(), volume.clone());
+                let (data, pos, pause, gain) = (
+                    samples.clone(),
+                    cursor.clone(),
+                    paused.clone(),
+                    volume.clone(),
+                );
                 let filter = eq.clone();
-                ("PCM16", device.build_output_stream::<i16, _, _>(&config,
-                    move |output, _| fill_i16(output, &data, &pos, &pause, &gain, &filter),
-                    |_| {}, None))
+                (
+                    "PCM16",
+                    device.build_output_stream::<i16, _, _>(
+                        &config,
+                        move |output, _| fill_i16(output, &data, &pos, &pause, &gain, &filter),
+                        |_| {},
+                        None,
+                    ),
+                )
             }
             SampleFormat::U16 => {
-                let (data, pos, pause, gain) = (samples.clone(), cursor.clone(), paused.clone(), volume.clone());
+                let (data, pos, pause, gain) = (
+                    samples.clone(),
+                    cursor.clone(),
+                    paused.clone(),
+                    volume.clone(),
+                );
                 let filter = eq.clone();
-                ("U16", device.build_output_stream::<u16, _, _>(&config,
-                    move |output, _| fill_u16(output, &data, &pos, &pause, &gain, &filter),
-                    |_| {}, None))
+                (
+                    "U16",
+                    device.build_output_stream::<u16, _, _>(
+                        &config,
+                        move |output, _| fill_u16(output, &data, &pos, &pause, &gain, &filter),
+                        |_| {},
+                        None,
+                    ),
+                )
             }
-            _ => return Err(format!("unsupported native output sample format: {format:?}")),
+            _ => {
+                return Err(format!(
+                    "unsupported native output sample format: {format:?}"
+                ))
+            }
         };
-        let stream = stream.map_err(|_| "could not open the default audio output stream".to_owned())?;
-        stream.play().map_err(|_| "could not start the default audio output stream".to_owned())?;
+        let stream =
+            stream.map_err(|_| "could not open the default audio output stream".to_owned())?;
+        stream
+            .play()
+            .map_err(|_| "could not start the default audio output stream".to_owned())?;
 
-        let bits = if meta.bits_per_sample > 0 { meta.bits_per_sample } else { 16 };
-        let pcm_kbps = (u64::from(input_rate) * u64::from(bits) * input_channels as u64 / 1000) as u32;
+        let bits = if meta.bits_per_sample > 0 {
+            meta.bits_per_sample
+        } else {
+            16
+        };
+        let pcm_kbps =
+            (u64::from(input_rate) * u64::from(bits) * input_channels as u64 / 1000) as u32;
         let pipeline = crate::daemon::AudioPipelineInfo {
             source: String::new(),
             format: meta.codec_label.into(),
-            bit_depth: if meta.bits_per_sample > 0 { format!("{}-bit", meta.bits_per_sample) } else { "Float32".into() },
+            bit_depth: if meta.bits_per_sample > 0 {
+                format!("{}-bit", meta.bits_per_sample)
+            } else {
+                "Float32".into()
+            },
             sample_rate_in: input_rate,
             bitrate_kbps: meta.bitrate_kbps,
             pcm_kbps: Some(pcm_kbps),
             channels_in: input_channels as u8,
             decoder_name: meta.decoder_name.into(),
-            decoder_format: if meta.bits_per_sample > 0 { format!("{}-bit PCM", meta.bits_per_sample) } else { "Float32 PCM".into() },
+            decoder_format: if meta.bits_per_sample > 0 {
+                format!("{}-bit PCM", meta.bits_per_sample)
+            } else {
+                "Float32 PCM".into()
+            },
             sample_rate_out: sample_rate,
             channels_out: channels as u8,
-            resampler_type: if passthrough { "None".into() } else { "Linear".into() },
-            resampler_quality: if passthrough { "Passthrough".into() } else { "Resampled".into() },
+            resampler_type: if passthrough {
+                "None".into()
+            } else {
+                "Linear".into()
+            },
+            resampler_quality: if passthrough {
+                "Passthrough".into()
+            } else {
+                "Resampled".into()
+            },
             dsp_format: "Float32".into(),
             buffer_info,
             output_api: "CPAL (Linux)".into(),
             device_name,
             transport: "CPAL".into(),
-            output_format: format!("{out_fmt_name} / {:.1} kHz", f64::from(sample_rate) / 1000.0),
+            output_format: format!(
+                "{out_fmt_name} / {:.1} kHz",
+                f64::from(sample_rate) / 1000.0
+            ),
         };
 
-        Ok(Self { _stream: stream, samples, cursor, paused, volume, eq, sample_rate, channels, pipeline })
+        Ok(Self {
+            _stream: stream,
+            samples,
+            cursor,
+            paused,
+            volume,
+            eq,
+            sample_rate,
+            channels,
+            pipeline,
+        })
     }
 
     pub fn state(&self) -> super::mpv::PlaybackState {
@@ -154,8 +241,16 @@ impl NativePlayer {
         let sample_position = self.cursor.load(Ordering::Relaxed).min(total_samples);
         let samples_per_second = self.sample_rate as usize * self.channels;
         super::mpv::PlaybackState {
-            position: if samples_per_second == 0 { 0.0 } else { sample_position as f64 / samples_per_second as f64 },
-            duration: if samples_per_second == 0 { 0.0 } else { total_samples as f64 / samples_per_second as f64 },
+            position: if samples_per_second == 0 {
+                0.0
+            } else {
+                sample_position as f64 / samples_per_second as f64
+            },
+            duration: if samples_per_second == 0 {
+                0.0
+            } else {
+                total_samples as f64 / samples_per_second as f64
+            },
             paused: self.paused.load(Ordering::Relaxed),
             idle: sample_position >= total_samples,
             volume: f32::from_bits(self.volume.load(Ordering::Relaxed)) as f64 * 100.0,
@@ -168,10 +263,15 @@ impl NativePlayer {
         next
     }
 
-    pub fn set_paused(&self, paused: bool) { self.paused.store(paused, Ordering::Relaxed); }
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
 
     pub fn set_volume(&self, volume: f64) {
-        self.volume.store((volume.clamp(0.0, 130.0) as f32 / 100.0).to_bits(), Ordering::Relaxed);
+        self.volume.store(
+            (volume.clamp(0.0, 130.0) as f32 / 100.0).to_bits(),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn seek_relative(&self, seconds: f64) {
@@ -186,7 +286,8 @@ impl NativePlayer {
     pub fn seek_to(&self, seconds: f64, paused: bool) {
         let samples_per_second = self.sample_rate as usize * self.channels;
         let target = (seconds.max(0.0) * samples_per_second as f64) as usize;
-        self.cursor.store(target.min(self.samples.len()), Ordering::Relaxed);
+        self.cursor
+            .store(target.min(self.samples.len()), Ordering::Relaxed);
         self.paused.store(paused, Ordering::Relaxed);
     }
 
@@ -233,8 +334,16 @@ impl AtomicSnapshot {
         let sample_position = self.cursor.load(Ordering::Relaxed).min(self.total_samples);
         let samples_per_second = self.sample_rate as usize * self.channels;
         super::mpv::PlaybackState {
-            position: if samples_per_second == 0 { 0.0 } else { sample_position as f64 / samples_per_second as f64 },
-            duration: if samples_per_second == 0 { 0.0 } else { self.total_samples as f64 / samples_per_second as f64 },
+            position: if samples_per_second == 0 {
+                0.0
+            } else {
+                sample_position as f64 / samples_per_second as f64
+            },
+            duration: if samples_per_second == 0 {
+                0.0
+            } else {
+                self.total_samples as f64 / samples_per_second as f64
+            },
             paused: self.paused.load(Ordering::Relaxed),
             idle: sample_position >= self.total_samples,
             volume: f32::from_bits(self.volume.load(Ordering::Relaxed)) as f64 * 100.0,
@@ -255,45 +364,87 @@ impl NativeAudioHandle {
         Self::start_mode(path, volume, gains, false)
     }
 
-    pub fn start_paused(path: std::path::PathBuf, volume: u8, gains: [i8; 5]) -> Result<Self, String> {
+    pub fn start_paused(
+        path: std::path::PathBuf,
+        volume: u8,
+        gains: [i8; 5],
+    ) -> Result<Self, String> {
         Self::start_mode(path, volume, gains, true)
     }
 
-    fn start_mode(path: std::path::PathBuf, volume: u8, gains: [i8; 5], initial_paused: bool) -> Result<Self, String> {
+    fn start_mode(
+        path: std::path::PathBuf,
+        volume: u8,
+        gains: [i8; 5],
+        initial_paused: bool,
+    ) -> Result<Self, String> {
         let (commands, receiver) = std::sync::mpsc::channel();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(AtomicSnapshot, crate::daemon::AudioPipelineInfo), String>>(0);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
+            Result<(AtomicSnapshot, crate::daemon::AudioPipelineInfo), String>,
+        >(0);
         let worker = std::thread::spawn(move || {
             let player = match NativePlayer::open(&path, volume, gains) {
                 Ok(player) => player,
-                Err(error) => { let _ = ready_tx.send(Err(error)); return; }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
             };
             if !initial_paused {
                 player.set_paused(false);
             }
-            let ready_info = (AtomicSnapshot::from_player(&player), player.pipeline.clone());
-            if ready_tx.send(Ok(ready_info)).is_err() { return; }
+            let ready_info = (
+                AtomicSnapshot::from_player(&player),
+                player.pipeline.clone(),
+            );
+            if ready_tx.send(Ok(ready_info)).is_err() {
+                return;
+            }
             while let Ok(command) = receiver.recv() {
                 match command {
-                    AudioCommand::Toggle => { player.toggle(); }
-                    AudioCommand::Pause(paused) => { player.set_paused(paused); }
-                    AudioCommand::Volume(volume) => { player.set_volume(volume); }
-                    AudioCommand::SeekRelative(seconds) => { player.seek_relative(seconds); }
-                    AudioCommand::SeekAbsolute(seconds) => { player.seek_absolute(seconds); }
+                    AudioCommand::Toggle => {
+                        player.toggle();
+                    }
+                    AudioCommand::Pause(paused) => {
+                        player.set_paused(paused);
+                    }
+                    AudioCommand::Volume(volume) => {
+                        player.set_volume(volume);
+                    }
+                    AudioCommand::SeekRelative(seconds) => {
+                        player.seek_relative(seconds);
+                    }
+                    AudioCommand::SeekAbsolute(seconds) => {
+                        player.seek_absolute(seconds);
+                    }
                     AudioCommand::SeekTo(seconds, paused, ack) => {
                         player.seek_to(seconds, paused);
                         let _ = ack.send(());
                     }
                     AudioCommand::Eq(gains) => {
-                        if let Ok(mut filter) = player.eq.lock() { filter.set_gains(gains); }
+                        if let Ok(mut filter) = player.eq.lock() {
+                            filter.set_gains(gains);
+                        }
                     }
-                    AudioCommand::Stop => { player.stop(); return; }
+                    AudioCommand::Stop => {
+                        player.stop();
+                        return;
+                    }
                 }
             }
             player.stop();
         });
         match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
-            Ok(Ok((snapshot, pipeline))) => Ok(Self { commands, snapshot, pipeline, worker: Some(worker) }),
-            Ok(Err(error)) => { let _ = worker.join(); Err(error) }
+            Ok(Ok((snapshot, pipeline))) => Ok(Self {
+                commands,
+                snapshot,
+                pipeline,
+                worker: Some(worker),
+            }),
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                Err(error)
+            }
             Err(_) => Err("native audio initialization timed out".into()),
         }
     }
@@ -305,7 +456,8 @@ impl NativeAudioHandle {
     pub fn seek_to_sync(&self, seconds: f64, paused: bool) -> Result<(), String> {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
         self.send(AudioCommand::SeekTo(seconds, paused, ack_tx))?;
-        ack_rx.recv_timeout(std::time::Duration::from_secs(2))
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
             .map_err(|_| "native audio seek timed out".to_owned())
     }
 
@@ -313,38 +465,71 @@ impl NativeAudioHandle {
         self.state().duration
     }
 
-    pub fn set_eq(&self, gains: [i8; 5]) -> Result<(), String> { self.send(AudioCommand::Eq(gains)) }
+    pub fn set_eq(&self, gains: [i8; 5]) -> Result<(), String> {
+        self.send(AudioCommand::Eq(gains))
+    }
 
     pub fn state(&self) -> super::mpv::PlaybackState {
         self.snapshot.read()
     }
 
     fn send(&self, command: AudioCommand) -> Result<(), String> {
-        self.commands.send(command).map_err(|_| "native audio worker stopped".to_owned())
+        self.commands
+            .send(command)
+            .map_err(|_| "native audio worker stopped".to_owned())
     }
 
-    pub fn toggle(&self) -> Result<(), String> { self.send(AudioCommand::Toggle) }
-    pub fn set_paused(&self, paused: bool) -> Result<(), String> { self.send(AudioCommand::Pause(paused)) }
-    pub fn set_volume(&self, volume: f64) -> Result<(), String> { self.send(AudioCommand::Volume(volume)) }
-    pub fn seek_relative(&self, seconds: f64) -> Result<(), String> { self.send(AudioCommand::SeekRelative(seconds)) }
-    pub fn seek_absolute(&self, seconds: f64) -> Result<(), String> { self.send(AudioCommand::SeekAbsolute(seconds)) }
-    pub fn stop(&self) -> Result<(), String> { self.send(AudioCommand::Stop) }
+    pub fn toggle(&self) -> Result<(), String> {
+        self.send(AudioCommand::Toggle)
+    }
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.send(AudioCommand::Pause(paused))
+    }
+    pub fn set_volume(&self, volume: f64) -> Result<(), String> {
+        self.send(AudioCommand::Volume(volume))
+    }
+    pub fn seek_relative(&self, seconds: f64) -> Result<(), String> {
+        self.send(AudioCommand::SeekRelative(seconds))
+    }
+    pub fn seek_absolute(&self, seconds: f64) -> Result<(), String> {
+        self.send(AudioCommand::SeekAbsolute(seconds))
+    }
+    pub fn stop(&self) -> Result<(), String> {
+        self.send(AudioCommand::Stop)
+    }
 }
 
 impl Drop for NativeAudioHandle {
     fn drop(&mut self) {
         let _ = self.commands.send(AudioCommand::Stop);
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
-fn resample_interleaved(input: &[f32], input_rate: u32, input_channels: usize, output_rate: u32, output_channels: usize) -> Result<Vec<f32>, String> {
-    if input_rate == 0 || output_rate == 0 || input_channels == 0 || output_channels == 0 || input_channels > 2 || output_channels > 2 {
+fn resample_interleaved(
+    input: &[f32],
+    input_rate: u32,
+    input_channels: usize,
+    output_rate: u32,
+    output_channels: usize,
+) -> Result<Vec<f32>, String> {
+    if input_rate == 0
+        || output_rate == 0
+        || input_channels == 0
+        || output_channels == 0
+        || input_channels > 2
+        || output_channels > 2
+    {
         return Err("native audio supports non-zero mono/stereo sample rates".into());
     }
     let input_frames = input.len() / input_channels;
-    if input_frames == 0 { return Ok(Vec::new()); }
-    let output_frames = ((input_frames as u128 * output_rate as u128) / input_rate as u128) as usize;
+    if input_frames == 0 {
+        return Ok(Vec::new());
+    }
+    let output_frames =
+        ((input_frames as u128 * output_rate as u128) / input_rate as u128) as usize;
     let output_len = output_frames.saturating_mul(output_channels);
     if output_len.saturating_mul(std::mem::size_of::<f32>()) > MAX_DECODED_BYTES {
         return Err("resampled audio is too large for native playback".into());
@@ -372,46 +557,74 @@ fn resample_interleaved(input: &[f32], input_rate: u32, input_channels: usize, o
 }
 
 fn decode_file(path: &Path) -> Result<(Vec<f32>, DecodedMeta), String> {
-    let file = File::open(path).map_err(|_| "could not open the downloaded audio file".to_owned())?;
+    let file =
+        File::open(path).map_err(|_| "could not open the downloaded audio file".to_owned())?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) { hint.with_extension(extension); }
+    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
+        hint.with_extension(extension);
+    }
     let source = MediaSourceStream::new(Box::new(file), Default::default());
     let probed = symphonia::default::get_probe()
-        .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|_| "Symphonia could not identify the audio format".to_owned())?;
     let mut format = probed.format;
-    let track = format.default_track().ok_or_else(|| "audio file has no audio track".to_owned())?;
+    let track = format
+        .default_track()
+        .ok_or_else(|| "audio file has no audio track".to_owned())?;
     let track_id = track.id;
     let codec_id = track.codec_params.codec;
     let (codec_label, decoder_name) = codec_labels(codec_id);
     let bits_per_sample = track.codec_params.bits_per_sample.unwrap_or(0);
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
-    let mut channels = track.codec_params.channels.map(|channels| channels.count() as usize).unwrap_or(0);
-    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+    let mut channels = track
+        .codec_params
+        .channels
+        .map(|channels| channels.count())
+        .unwrap_or(0);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|_| "Symphonia could not create an audio decoder".to_owned())?;
     let mut sample_buffer: Option<SampleBuffer<f32>> = None;
     let mut samples = Vec::new();
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
-            Err(SymphoniaError::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break
+            }
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => return Err("Symphonia could not read the downloaded audio".into()),
         };
-        if packet.track_id() != track_id { continue; }
+        if packet.track_id() != track_id {
+            continue;
+        }
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => return Err("Symphonia could not decode the downloaded audio".into()),
         };
-        if sample_rate == 0 { sample_rate = decoded.spec().rate; }
-        if channels == 0 { channels = decoded.spec().channels.count() as usize; }
+        if sample_rate == 0 {
+            sample_rate = decoded.spec().rate;
+        }
+        if channels == 0 {
+            channels = decoded.spec().channels.count() as usize;
+        }
         if channels == 0 || channels > 2 {
             return Err(format!("native playback supports mono/stereo audio; decoded track reports {channels} channels"));
         }
         if sample_buffer.is_none() {
-            sample_buffer = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec()));
+            sample_buffer = Some(SampleBuffer::<f32>::new(
+                decoded.capacity() as u64,
+                *decoded.spec(),
+            ));
         }
         let buffer = sample_buffer.as_mut().expect("sample buffer initialized");
         buffer.copy_interleaved_ref(decoded);
@@ -420,43 +633,96 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, DecodedMeta), String> {
             return Err("decoded audio is too large for native playback".into());
         }
     }
-    if sample_rate == 0 || channels == 0 { return Err("Symphonia found no decoded audio format".into()); }
+    if sample_rate == 0 || channels == 0 {
+        return Err("Symphonia found no decoded audio format".into());
+    }
     samples.shrink_to_fit();
     let duration_secs = samples.len() as f64 / (sample_rate as f64 * channels as f64);
     let bitrate_kbps = (file_len > 0 && duration_secs > 0.5)
         .then(|| ((file_len as f64 * 8.0) / duration_secs / 1000.0).round() as u32);
-    Ok((samples, DecodedMeta {
-        sample_rate,
-        channels,
-        codec_label,
-        decoder_name,
-        bits_per_sample,
-        bitrate_kbps,
-    }))
+    Ok((
+        samples,
+        DecodedMeta {
+            sample_rate,
+            channels,
+            codec_label,
+            decoder_name,
+            bits_per_sample,
+            bitrate_kbps,
+        },
+    ))
 }
 
-fn next_sample(samples: &[f32], cursor: &AtomicUsize, paused: &AtomicBool, volume: &AtomicU32, eq: Option<&mut Equalizer>) -> f32 {
-    if paused.load(Ordering::Relaxed) { return 0.0; }
+fn next_sample(
+    samples: &[f32],
+    cursor: &AtomicUsize,
+    paused: &AtomicBool,
+    volume: &AtomicU32,
+    eq: Option<&mut Equalizer>,
+) -> f32 {
+    if paused.load(Ordering::Relaxed) {
+        return 0.0;
+    }
     let index = cursor.fetch_add(1, Ordering::Relaxed);
     let raw = samples.get(index).copied().unwrap_or(0.0);
-    let filtered = match eq { Some(filter) => filter.process_sample(index, raw), None => raw };
+    let filtered = match eq {
+        Some(filter) => filter.process_sample(index, raw),
+        None => raw,
+    };
     let output = filtered * f32::from_bits(volume.load(Ordering::Relaxed));
-    if output.is_finite() { output.clamp(-1.0, 1.0) } else { 0.0 }
+    if output.is_finite() {
+        output.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
-fn fill_f32(output: &mut [f32], samples: &[f32], cursor: &AtomicUsize, paused: &AtomicBool, volume: &AtomicU32, eq: &Arc<Mutex<Equalizer>>) {
+fn fill_f32(
+    output: &mut [f32],
+    samples: &[f32],
+    cursor: &AtomicUsize,
+    paused: &AtomicBool,
+    volume: &AtomicU32,
+    eq: &Arc<Mutex<Equalizer>>,
+) {
     let mut guard = eq.try_lock().ok();
-    for sample in output { *sample = next_sample(samples, cursor, paused, volume, guard.as_deref_mut()); }
+    for sample in output {
+        *sample = next_sample(samples, cursor, paused, volume, guard.as_deref_mut());
+    }
 }
 
-fn fill_i16(output: &mut [i16], samples: &[f32], cursor: &AtomicUsize, paused: &AtomicBool, volume: &AtomicU32, eq: &Arc<Mutex<Equalizer>>) {
+fn fill_i16(
+    output: &mut [i16],
+    samples: &[f32],
+    cursor: &AtomicUsize,
+    paused: &AtomicBool,
+    volume: &AtomicU32,
+    eq: &Arc<Mutex<Equalizer>>,
+) {
     let mut guard = eq.try_lock().ok();
-    for sample in output { *sample = (next_sample(samples, cursor, paused, volume, guard.as_deref_mut()).clamp(-1.0, 1.0) * i16::MAX as f32) as i16; }
+    for sample in output {
+        *sample = (next_sample(samples, cursor, paused, volume, guard.as_deref_mut())
+            .clamp(-1.0, 1.0)
+            * i16::MAX as f32) as i16;
+    }
 }
 
-fn fill_u16(output: &mut [u16], samples: &[f32], cursor: &AtomicUsize, paused: &AtomicBool, volume: &AtomicU32, eq: &Arc<Mutex<Equalizer>>) {
+fn fill_u16(
+    output: &mut [u16],
+    samples: &[f32],
+    cursor: &AtomicUsize,
+    paused: &AtomicBool,
+    volume: &AtomicU32,
+    eq: &Arc<Mutex<Equalizer>>,
+) {
     let mut guard = eq.try_lock().ok();
-    for sample in output { *sample = ((next_sample(samples, cursor, paused, volume, guard.as_deref_mut()).clamp(-1.0, 1.0) + 1.0) * 0.5 * u16::MAX as f32) as u16; }
+    for sample in output {
+        *sample = ((next_sample(samples, cursor, paused, volume, guard.as_deref_mut())
+            .clamp(-1.0, 1.0)
+            + 1.0)
+            * 0.5
+            * u16::MAX as f32) as u16;
+    }
 }
 
 #[cfg(test)]
@@ -466,7 +732,8 @@ mod tests {
 
     #[test]
     fn symphonia_decodes_a_local_pcm_wav() {
-        let path = std::env::temp_dir().join(format!("bitchord-native-audio-{}.wav", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("bitchord-native-audio-{}.wav", std::process::id()));
         let sample_count = 800_u32;
         let data_len = sample_count * 2;
         let mut wav = Vec::new();
@@ -486,7 +753,10 @@ mod tests {
             let sample = if n % 2 == 0 { 1200_i16 } else { -1200_i16 };
             wav.extend_from_slice(&sample.to_le_bytes());
         }
-        std::fs::File::create(&path).unwrap().write_all(&wav).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&wav)
+            .unwrap();
 
         let (samples, meta) = decode_file(&path).unwrap();
         assert_eq!(meta.sample_rate, 8_000);
@@ -505,15 +775,33 @@ mod tests {
         let eq = Arc::new(Mutex::new(Equalizer::new(48_000, 2, [12; 5])));
         let output = {
             let mut buffer = vec![0.0_f32; 128];
-            fill_f32(&mut buffer, &samples, &AtomicUsize::new(0), &AtomicBool::new(false), &AtomicU32::new(1.0_f32.to_bits()), &eq);
+            fill_f32(
+                &mut buffer,
+                &samples,
+                &AtomicUsize::new(0),
+                &AtomicBool::new(false),
+                &AtomicU32::new(1.0_f32.to_bits()),
+                &eq,
+            );
             buffer
         };
-        assert!(output.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0));
+        assert!(output
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() <= 1.0));
         assert!(output.iter().any(|sample| sample.abs() > 0.8));
         let flat = Arc::new(Mutex::new(Equalizer::new(48_000, 2, [0; 5])));
         let mut passthrough = vec![0.0_f32; 16];
-        fill_f32(&mut passthrough, &samples, &AtomicUsize::new(0), &AtomicBool::new(false), &AtomicU32::new(0.5_f32.to_bits()), &flat);
-        assert!(passthrough.iter().all(|sample| (*sample - 0.4).abs() < 1e-6));
+        fill_f32(
+            &mut passthrough,
+            &samples,
+            &AtomicUsize::new(0),
+            &AtomicBool::new(false),
+            &AtomicU32::new(0.5_f32.to_bits()),
+            &flat,
+        );
+        assert!(passthrough
+            .iter()
+            .all(|sample| (*sample - 0.4).abs() < 1e-6));
     }
 
     #[test]
