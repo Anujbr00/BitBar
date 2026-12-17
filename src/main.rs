@@ -2,6 +2,7 @@ mod account_library;
 mod addon;
 mod auth;
 mod bar;
+mod cipher;
 mod cli;
 mod clipboard;
 mod daemon;

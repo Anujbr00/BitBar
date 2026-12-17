@@ -13,8 +13,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+use crate::cipher;
 use crate::stream_source::{HttpStreamConfig, StreamingMediaSource, DEFAULT_PREFETCH_CHUNK_BYTES};
-use crate::timing::{self, PlayTiming, SOURCE_YTDLP};
+use crate::timing::{
+    self, PlayTiming, PATH_NATIVE_CIPHER, PATH_NATIVE_READY, PATH_YTDLP, SOURCE_YTDLP,
+};
 use crate::track::Track;
 
 const YOUTUBE_PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -109,9 +112,35 @@ const NATIVE_PROFILES: &[PlayerProfile] = &[
     },
 ];
 
+const CIPHER_PROFILES: &[PlayerProfile] = &[
+    PlayerProfile {
+        name: "TVHTML5",
+        version: "7.20250101.00.00",
+        client_id: "7",
+        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        os_name: "Linux",
+        os_version: "0",
+        make: "Generic",
+        model: "SmartTV",
+        sdk: 0,
+    },
+    PlayerProfile {
+        name: "WEB_REMIX",
+        version: "1.20250101.01.00",
+        client_id: "67",
+        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+        os_name: "Linux",
+        os_version: "0",
+        make: "",
+        model: "",
+        sdk: 0,
+    },
+];
+
 #[derive(Clone, Debug)]
 struct ResolvedStream {
     profile_name: &'static str,
+    path_code: u8,
     url: String,
     user_agent: String,
     origin: String,
@@ -355,8 +384,17 @@ fn resolve_stream_native(
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
+    resolve_stream_ready(resolver, video_id, quality)
+        .or_else(|| resolve_stream_deciphered(resolver, video_id, quality))
+}
+
+fn resolve_stream_ready(
+    resolver: &Client,
+    video_id: &str,
+    quality: &str,
+) -> Option<ResolvedStream> {
     let visitor = fetch_visitor_data(resolver);
-    // Try unauthenticated with visitor data first (VISIONOS -> ANDROID_VR).
+    // Stage 1: native ready-URLs (VISIONOS -> ANDROID_VR), unauthenticated then optional cookie.
     for profile in NATIVE_PROFILES {
         if let Ok(Some(stream)) = resolve_native_at(
             resolver,
@@ -366,11 +404,12 @@ fn resolve_stream_native(
             quality,
             visitor.as_deref(),
             None,
+            false,
+            None,
         ) {
             return Some(stream);
         }
     }
-    // Optional cookie fallback only when unauthenticated native resolution fails.
     if let Some(cookie) = crate::auth::cookie_header() {
         for profile in NATIVE_PROFILES {
             if let Ok(Some(stream)) = resolve_native_at(
@@ -381,6 +420,52 @@ fn resolve_stream_native(
                 quality,
                 visitor.as_deref(),
                 Some(&cookie),
+                false,
+                None,
+            ) {
+                return Some(stream);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_stream_deciphered(
+    resolver: &Client,
+    video_id: &str,
+    quality: &str,
+) -> Option<ResolvedStream> {
+    let visitor = fetch_visitor_data(resolver);
+    let sts = cipher::load_player_program(resolver)
+        .ok()
+        .and_then(|p| p.sts);
+    let cookie = crate::auth::cookie_header();
+
+    for profile in NATIVE_PROFILES.iter().chain(CIPHER_PROFILES.iter()) {
+        if let Ok(Some(stream)) = resolve_native_at(
+            resolver,
+            YOUTUBE_PLAYER,
+            video_id,
+            profile,
+            quality,
+            visitor.as_deref(),
+            None,
+            true,
+            sts,
+        ) {
+            return Some(stream);
+        }
+        if let Some(ref c) = cookie {
+            if let Ok(Some(stream)) = resolve_native_at(
+                resolver,
+                YOUTUBE_PLAYER,
+                video_id,
+                profile,
+                quality,
+                visitor.as_deref(),
+                Some(c),
+                true,
+                sts,
             ) {
                 return Some(stream);
             }
@@ -434,7 +519,10 @@ pub fn open_track_timed(
     let quality = crate::settings::Settings::load().quality;
     if let Some(cached_stream) = url_cache_get(&track.video_id, &quality) {
         if let Some(t) = timing {
-            t.mark_resolved(timing::source_from_profile(cached_stream.profile_name));
+            t.mark_resolved_path(
+                timing::source_from_profile(cached_stream.profile_name),
+                cached_stream.path_code,
+            );
         }
         if let Ok(source) = open_resolved_stream(client, &cached_stream, timing, None) {
             return Ok(PreparedStream::Streaming {
@@ -444,22 +532,46 @@ pub fn open_track_timed(
         }
         url_cache_invalidate(&track.video_id, &quality);
     }
-    if let Some(stream) = resolve_stream_native(resolver, &track.video_id, &quality) {
+    // Fallback chain: (1) native ready-URL -> (2) native with deciphering -> (3) yt-dlp -> (4) mpv.
+    for stage in 0..2 {
+        let stream_opt = if stage == 0 {
+            resolve_stream_ready(resolver, &track.video_id, &quality)
+        } else {
+            resolve_stream_deciphered(resolver, &track.video_id, &quality)
+        };
+        let Some(stream) = stream_opt else {
+            continue;
+        };
         url_cache_put(&track.video_id, &quality, stream.clone());
         if let Some(t) = timing {
-            t.mark_resolved(timing::source_from_profile(stream.profile_name));
+            t.mark_resolved_path(
+                timing::source_from_profile(stream.profile_name),
+                stream.path_code,
+            );
         }
         if let Ok(source) = open_resolved_stream(client, &stream, timing, None) {
+            timing::log_debug(&format!(
+                "resolve video={} path={} client={}",
+                track.video_id,
+                if stream.path_code == PATH_NATIVE_CIPHER {
+                    "native-cipher"
+                } else {
+                    "native-ready"
+                },
+                stream.profile_name
+            ));
             return Ok(PreparedStream::Streaming {
                 source,
                 hint_ext: stream.hint_ext,
             });
         }
+        url_cache_invalidate(&track.video_id, &quality);
     }
     prepare_directory(directory)?;
+    timing::log_debug(&format!("resolve video={} path=yt-dlp", track.video_id));
     let path = download_ytdlp(&watch, directory, &track.video_id, &quality)?;
     if let Some(t) = timing {
-        t.mark_resolved(SOURCE_YTDLP);
+        t.mark_resolved_path(SOURCE_YTDLP, PATH_YTDLP);
         t.mark_first_byte();
     }
     Ok(PreparedStream::File(path))
@@ -559,6 +671,7 @@ fn validate_video_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_native_at(
     client: &Client,
     endpoint: &str,
@@ -567,6 +680,8 @@ fn resolve_native_at(
     quality: &str,
     visitor_in: Option<&str>,
     cookie: Option<&reqwest::header::HeaderValue>,
+    allow_cipher: bool,
+    sts: Option<u32>,
 ) -> Result<Option<ResolvedStream>, String> {
     let mut client_context = json!({
         "clientName": profile.name,
@@ -583,12 +698,17 @@ fn resolve_native_at(
     if let Some(v) = visitor_in {
         client_context["visitorData"] = Value::String(v.to_owned());
     }
-    let body = json!({
+    let mut body = json!({
         "context": { "client": client_context, "user": {} },
         "videoId": video,
         "contentCheckOk": true,
         "racyCheckOk": true
     });
+    if let Some(ts) = sts {
+        body["playbackContext"] = json!({
+            "contentPlaybackContext": { "signatureTimestamp": ts }
+        });
+    }
     let mut req = client
         .post(endpoint)
         .header("Content-Type", "application/json")
@@ -627,7 +747,11 @@ fn resolve_native_at(
     {
         return Ok(None);
     }
-    let Some((url, hint_ext)) = choose_audio_format(&json, quality) else {
+    let Some((url, hint_ext, path_code)) =
+        choose_audio_format(&json, quality, allow_cipher, || {
+            cipher::load_player_program(client)
+        })
+    else {
         return Ok(None);
     };
     let parsed =
@@ -641,6 +765,7 @@ fn resolve_native_at(
     }
     Ok(Some(ResolvedStream {
         profile_name: profile.name,
+        path_code,
         url,
         user_agent: profile.user_agent.to_owned(),
         origin: "https://www.youtube.com".into(),
@@ -652,10 +777,21 @@ fn resolve_native_at(
 
 #[cfg(test)]
 fn choose_audio_url(response: &Value, quality: &str) -> Option<String> {
-    choose_audio_format(response, quality).map(|(url, _)| url)
+    choose_audio_format(response, quality, false, || {
+        Err("no cipher in ready-url helper".into())
+    })
+    .map(|(url, _, _)| url)
 }
 
-fn choose_audio_format(response: &Value, quality: &str) -> Option<(String, Option<&'static str>)> {
+fn choose_audio_format<F>(
+    response: &Value,
+    quality: &str,
+    allow_cipher: bool,
+    load_program: F,
+) -> Option<(String, Option<&'static str>, u8)>
+where
+    F: FnOnce() -> Result<cipher::PlayerCipherProgram, String>,
+{
     let streaming = response.get("streamingData")?;
     let rank = |format: &Value| -> u64 {
         let itag = format.get("itag").and_then(Value::as_u64).unwrap_or(0);
@@ -674,6 +810,13 @@ fn choose_audio_format(response: &Value, quality: &str) -> Option<(String, Optio
             .or_else(|| format.get("bitrate"))
             .and_then(Value::as_u64)
             .unwrap_or(0)
+    };
+    let has_direct_url = |f: &&Value| f.get("url").and_then(Value::as_str).is_some();
+    let has_cipher = |f: &&Value| {
+        f.get("signatureCipher")
+            .or_else(|| f.get("cipher"))
+            .and_then(Value::as_str)
+            .is_some()
     };
     let mut formats: Vec<&Value> = streaming
         .get("adaptiveFormats")
@@ -694,7 +837,7 @@ fn choose_audio_format(response: &Value, quality: &str) -> Option<(String, Optio
                 .unwrap_or_default()
                 .starts_with("audio/")
         })
-        .filter(|format| format.get("url").and_then(Value::as_str).is_some())
+        .filter(|format| has_direct_url(format) || (allow_cipher && has_cipher(format)))
         .collect();
     match quality {
         "high" => formats.sort_by(|a, b| bitrate(a).cmp(&bitrate(b)).then(rank(a).cmp(&rank(b)))),
@@ -702,7 +845,6 @@ fn choose_audio_format(response: &Value, quality: &str) -> Option<(String, Optio
         _ => formats.sort_by(|a, b| rank(a).cmp(&rank(b)).then(bitrate(a).cmp(&bitrate(b)))),
     }
     let chosen = formats.last()?;
-    let url = chosen.get("url").and_then(Value::as_str)?.to_owned();
     let mime = chosen
         .get("mimeType")
         .and_then(Value::as_str)
@@ -714,7 +856,11 @@ fn choose_audio_format(response: &Value, quality: &str) -> Option<(String, Optio
     } else {
         None
     };
-    Some((url, hint_ext))
+    if let Some(direct) = chosen.get("url").and_then(Value::as_str) {
+        return Some((direct.to_owned(), hint_ext, PATH_NATIVE_READY));
+    }
+    let deciphered = cipher::decipher_format_url(chosen, load_program).ok()?;
+    Some((deciphered, hint_ext, PATH_NATIVE_CIPHER))
 }
 
 fn download_ytdlp(
@@ -1000,6 +1146,8 @@ mod tests {
             "auto",
             Some("vis-in-999"),
             None,
+            false,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -1040,6 +1188,7 @@ mod tests {
         let mut cache = UrlLruCache::new();
         let dummy = |n: usize| ResolvedStream {
             profile_name: "VISIONOS",
+            path_code: PATH_NATIVE_READY,
             url: format!("https://media.example/{n}"),
             user_agent: "ua".into(),
             origin: "https://www.youtube.com".into(),
@@ -1067,6 +1216,27 @@ mod tests {
         assert!(cache
             .get("expired", "auto", now + Duration::from_secs(6))
             .is_none());
+    }
+
+    #[test]
+    fn decipher_fallback_resolves_signature_cipher_when_ready_url_absent() {
+        let response = json!({"streamingData":{"adaptiveFormats":[
+            {"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","signatureCipher":"s=ABCDE&sp=sig&url=https%3A%2F%2Fmedia.example%2Faudio%3Fitag%3D140"}
+        ]}});
+        // Ready-URL pass discards cipher formats.
+        assert!(choose_audio_url(&response, "auto").is_none());
+
+        // Cipher pass deciphers the URL cleanly and tags PATH_NATIVE_CIPHER.
+        let prog = cipher::PlayerCipherProgram {
+            player_id: "test".into(),
+            sts: Some(20000),
+            ops: vec![cipher::CipherOp::Reverse, cipher::CipherOp::Splice(1)],
+        };
+        let (url, hint, path) = choose_audio_format(&response, "auto", true, || Ok(prog))
+            .expect("cipher fallback resolved");
+        assert_eq!(url, "https://media.example/audio?itag=140&sig=DCBA");
+        assert_eq!(hint, Some("m4a"));
+        assert_eq!(path, PATH_NATIVE_CIPHER);
     }
 
     #[test]

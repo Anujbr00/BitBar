@@ -13,6 +13,16 @@ pub const SOURCE_VISIONOS: u8 = 2;
 pub const SOURCE_ANDROID_VR: u8 = 3;
 pub const SOURCE_YTDLP: u8 = 4;
 pub const SOURCE_ADDON: u8 = 5;
+pub const SOURCE_TVHTML5: u8 = 6;
+pub const SOURCE_WEB_REMIX: u8 = 7;
+
+pub const PATH_UNKNOWN: u8 = 0;
+pub const PATH_CACHE: u8 = 1;
+pub const PATH_NATIVE_READY: u8 = 2;
+pub const PATH_NATIVE_CIPHER: u8 = 3;
+pub const PATH_YTDLP: u8 = 4;
+pub const PATH_ADDON: u8 = 5;
+pub const PATH_MPV: u8 = 6;
 
 pub const BACKEND_UNKNOWN: u8 = 0;
 pub const BACKEND_NATIVE: u8 = 1;
@@ -43,6 +53,8 @@ pub fn source_from_profile(name: &str) -> u8 {
     match name {
         "VISIONOS" => SOURCE_VISIONOS,
         "ANDROID_VR" => SOURCE_ANDROID_VR,
+        "TVHTML5" => SOURCE_TVHTML5,
+        "WEB_REMIX" => SOURCE_WEB_REMIX,
         _ => SOURCE_UNKNOWN,
     }
 }
@@ -54,6 +66,20 @@ fn source_label(code: u8) -> &'static str {
         SOURCE_ANDROID_VR => "android_vr",
         SOURCE_YTDLP => "yt-dlp",
         SOURCE_ADDON => "addon",
+        SOURCE_TVHTML5 => "tvhtml5",
+        SOURCE_WEB_REMIX => "web_remix",
+        _ => "unknown",
+    }
+}
+
+fn path_label(code: u8) -> &'static str {
+    match code {
+        PATH_CACHE => "cache",
+        PATH_NATIVE_READY => "native-ready",
+        PATH_NATIVE_CIPHER => "native-cipher",
+        PATH_YTDLP => "yt-dlp",
+        PATH_ADDON => "addon",
+        PATH_MPV => "mpv",
         _ => "unknown",
     }
 }
@@ -84,6 +110,7 @@ pub struct PlayTiming {
     started_at: Instant,
     video_id: String,
     source: AtomicU8,
+    resolve_path: AtomicU8,
     backend: AtomicU8,
     resolve_ms: AtomicU64,
     first_byte_ms: AtomicU64,
@@ -98,6 +125,7 @@ impl PlayTiming {
             started_at: Instant::now(),
             video_id: sanitize_id(video_id),
             source: AtomicU8::new(SOURCE_UNKNOWN),
+            resolve_path: AtomicU8::new(PATH_UNKNOWN),
             backend: AtomicU8::new(BACKEND_UNKNOWN),
             resolve_ms: AtomicU64::new(UNSET),
             first_byte_ms: AtomicU64::new(UNSET),
@@ -116,8 +144,22 @@ impl PlayTiming {
     }
 
     pub fn mark_resolved(&self, source: u8) {
+        let default_path = match source {
+            SOURCE_CACHE => PATH_CACHE,
+            SOURCE_YTDLP => PATH_YTDLP,
+            SOURCE_ADDON => PATH_ADDON,
+            SOURCE_VISIONOS | SOURCE_ANDROID_VR => PATH_NATIVE_READY,
+            _ => PATH_UNKNOWN,
+        };
+        self.mark_resolved_path(source, default_path);
+    }
+
+    pub fn mark_resolved_path(&self, source: u8, path: u8) {
         if source != SOURCE_UNKNOWN {
             self.source.store(source, Ordering::Relaxed);
+        }
+        if path != PATH_UNKNOWN {
+            self.resolve_path.store(path, Ordering::Relaxed);
         }
         Self::record_once(&self.resolve_ms, self.elapsed_ms());
     }
@@ -137,6 +179,9 @@ impl PlayTiming {
         }
         if backend != BACKEND_UNKNOWN {
             self.backend.store(backend, Ordering::Relaxed);
+            if backend == BACKEND_MPV && self.resolve_path.load(Ordering::Relaxed) == PATH_UNKNOWN {
+                self.resolve_path.store(PATH_MPV, Ordering::Relaxed);
+            }
         }
         Self::record_once(&self.first_sample_ms, self.elapsed_ms());
     }
@@ -153,9 +198,10 @@ impl PlayTiming {
             }
         };
         format!(
-            "play video={} source={} backend={} resolve_ms={} first_byte_ms={} decode_start_ms={} first_sample_ms={}",
+            "play video={} source={} path={} backend={} resolve_ms={} first_byte_ms={} decode_start_ms={} first_sample_ms={}",
             self.video_id,
             source_label(self.source.load(Ordering::Relaxed)),
+            path_label(self.resolve_path.load(Ordering::Relaxed)),
             backend_label(self.backend.load(Ordering::Relaxed)),
             fmt_ms(&self.resolve_ms),
             fmt_ms(&self.first_byte_ms),
