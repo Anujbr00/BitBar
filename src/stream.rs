@@ -840,9 +840,24 @@ where
         .filter(|format| has_direct_url(format) || (allow_cipher && has_cipher(format)))
         .collect();
     match quality {
-        "high" => formats.sort_by(|a, b| bitrate(a).cmp(&bitrate(b)).then(rank(a).cmp(&rank(b)))),
-        "low" => formats.sort_by(|a, b| bitrate(b).cmp(&bitrate(a)).then(rank(a).cmp(&rank(b)))),
-        _ => formats.sort_by(|a, b| rank(a).cmp(&rank(b)).then(bitrate(a).cmp(&bitrate(b)))),
+        "high" => formats.sort_by(|a, b| {
+            has_direct_url(a)
+                .cmp(&has_direct_url(b))
+                .then(bitrate(a).cmp(&bitrate(b)))
+                .then(rank(a).cmp(&rank(b)))
+        }),
+        "low" => formats.sort_by(|a, b| {
+            has_direct_url(a)
+                .cmp(&has_direct_url(b))
+                .then(bitrate(b).cmp(&bitrate(a)))
+                .then(rank(a).cmp(&rank(b)))
+        }),
+        _ => formats.sort_by(|a, b| {
+            has_direct_url(a)
+                .cmp(&has_direct_url(b))
+                .then(rank(a).cmp(&rank(b)))
+                .then(bitrate(a).cmp(&bitrate(b)))
+        }),
     }
     let chosen = formats.last()?;
     let mime = chosen
@@ -1237,6 +1252,51 @@ mod tests {
         assert_eq!(url, "https://media.example/audio?itag=140&sig=DCBA");
         assert_eq!(hint, Some("m4a"));
         assert_eq!(path, PATH_NATIVE_CIPHER);
+    }
+
+    #[test]
+    fn fallback_order_tries_ready_then_cipher_then_ytdlp_then_mpv() {
+        // 1. Both ready URL and cipher present -> ready URL wins (PATH_NATIVE_READY).
+        let both = json!({"streamingData":{"adaptiveFormats":[
+            {"itag":140,"mimeType":"audio/mp4","url":"https://media.example/ready"},
+            {"itag":140,"mimeType":"audio/mp4","signatureCipher":"s=ABC&sp=sig&url=https%3A%2F%2Fmedia.example%2Fcipher"}
+        ]}});
+        let (u1, _, p1) =
+            choose_audio_format(&both, "auto", true, || unreachable!("cipher unused"))
+                .expect("ready URL stage");
+        assert_eq!(u1, "https://media.example/ready");
+        assert_eq!(p1, PATH_NATIVE_READY);
+
+        // 2. Only cipher present -> ready stage returns None, cipher stage resolves PATH_NATIVE_CIPHER.
+        let cipher_only = json!({"streamingData":{"adaptiveFormats":[
+            {"itag":140,"mimeType":"audio/mp4","signatureCipher":"s=ABCD&sp=sig&url=https%3A%2F%2Fmedia.example%2Fcipher"}
+        ]}});
+        assert!(choose_audio_url(&cipher_only, "auto").is_none());
+        let (u2, _, p2) = choose_audio_format(&cipher_only, "auto", true, || {
+            Ok(cipher::PlayerCipherProgram {
+                player_id: "t".into(),
+                sts: None,
+                ops: vec![cipher::CipherOp::Reverse],
+            })
+        })
+        .expect("cipher stage");
+        assert_eq!(u2, "https://media.example/cipher?sig=DCBA");
+        assert_eq!(p2, PATH_NATIVE_CIPHER);
+
+        // 3. Cipher decode fails -> returns None so caller falls through to yt-dlp -> mpv.
+        let failed = choose_audio_format(&cipher_only, "auto", true, || {
+            Err("unsupported player script".into())
+        });
+        assert!(failed.is_none());
+
+        // Verify timing milestone labels reflect exact chain without exposing URLs.
+        let t_ytdlp = PlayTiming::new("abc");
+        t_ytdlp.mark_resolved_path(SOURCE_YTDLP, PATH_YTDLP);
+        t_ytdlp.mark_first_sample(crate::timing::BACKEND_MPV);
+        let summary = t_ytdlp.summary_line();
+        assert!(summary.contains("path=yt-dlp"));
+        assert!(summary.contains("backend=mpv"));
+        assert!(!summary.contains("https://"));
     }
 
     #[test]

@@ -379,6 +379,7 @@ struct TrackCounters {
     total_samples: AtomicUsize,
     paused: AtomicBool,
     finished: AtomicBool,
+    panicked: AtomicBool,
     sample_rate: u32,
     channels: usize,
     timing: Option<Arc<PlayTiming>>,
@@ -1001,14 +1002,21 @@ impl NativeAudioHandle {
         let worker_engine = Arc::clone(&engine);
         let warm_volume = Arc::clone(&engine.volume);
         let worker = std::thread::spawn(move || {
-            run_decode_worker(
-                worker_engine,
-                input,
-                initial_paused,
-                timing,
-                receiver,
-                ready_tx,
-            );
+            let ready_fallback = ready_tx.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                run_decode_worker(
+                    worker_engine,
+                    input,
+                    initial_paused,
+                    timing,
+                    receiver,
+                    ready_tx,
+                );
+            }))
+            .is_err()
+            {
+                let _ = ready_fallback.send(Err("native audio decoder panicked".into()));
+            }
         });
 
         match ready_rx.recv_timeout(std::time::Duration::from_secs(20)) {
@@ -1050,6 +1058,10 @@ impl NativeAudioHandle {
 
     pub fn state(&self) -> super::mpv::PlaybackState {
         self.counters.read_state(&self.warm_volume)
+    }
+
+    pub fn take_panicked(&self) -> bool {
+        self.counters.panicked.swap(false, Ordering::AcqRel)
     }
 
     fn send(&self, command: AudioCommand) -> Result<(), String> {
@@ -1451,6 +1463,7 @@ fn run_decode_worker(
         total_samples: AtomicUsize::new(est_total_samples),
         paused: AtomicBool::new(initial_paused),
         finished: AtomicBool::new(false),
+        panicked: AtomicBool::new(false),
         sample_rate: sample_rate_out,
         channels: channels_out,
         timing: timing.clone(),
@@ -1583,6 +1596,10 @@ fn run_decode_worker(
         return;
     }
 
+    let engine_ref = Arc::clone(&engine);
+    let warm_tx_ref = warm_tx.clone();
+    let counters_ref = Arc::clone(&counters);
+
     let mut ctx = DecodeLoopCtx {
         engine: Arc::clone(&engine),
         warm_tx: warm_tx.clone(),
@@ -1602,6 +1619,48 @@ fn run_decode_worker(
         timing,
     };
 
+    run_guarded_decode_loop(&engine_ref, token, &warm_tx_ref, &counters_ref, || {
+        decode_packet_loop(&mut ctx, &mut pkt_scratch, &mut resampled_buf);
+    });
+}
+
+fn panic_summary(payload: &(dyn std::any::Any + Send)) -> &'static str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        if s.contains("://") {
+            return "internal decoder error";
+        }
+        return match s {
+            _ if s.contains("index out of bounds") => "index out of bounds",
+            _ => "unexpected panic",
+        };
+    }
+    "unexpected panic"
+}
+
+fn run_guarded_decode_loop<F>(
+    engine: &WarmAudioEngine,
+    token: u64,
+    warm_tx: &std::sync::mpsc::Sender<WarmCommand>,
+    counters: &TrackCounters,
+    loop_fn: F,
+) where
+    F: FnOnce(),
+{
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(loop_fn)) {
+        let summary = panic_summary(payload.as_ref());
+        eprintln!("[bitbar ERROR] native audio decoder panicked ({summary}); dropping stream");
+        crate::timing::log_debug(&format!("native decode panicked ({summary})"));
+        engine.clear_if_token(token, warm_tx);
+        counters.panicked.store(true, Ordering::Release);
+        counters.finished.store(true, Ordering::Release);
+    }
+}
+
+fn decode_packet_loop(
+    ctx: &mut DecodeLoopCtx,
+    pkt_scratch: &mut Vec<f32>,
+    resampled_buf: &mut Vec<f32>,
+) {
     loop {
         while let Ok(cmd) = ctx.receiver.try_recv() {
             match ctx.handle_command(cmd) {
@@ -1654,12 +1713,12 @@ fn run_decode_worker(
                         continue;
                     }
                 };
-                decoded.copy_to_vec_interleaved::<f32>(&mut pkt_scratch);
-                ctx.resampler.process(&pkt_scratch, &mut resampled_buf);
+                decoded.copy_to_vec_interleaved::<f32>(pkt_scratch);
+                ctx.resampler.process(pkt_scratch, resampled_buf);
                 if !resampled_buf.is_empty() {
                     ctx.decoded_samples_total += resampled_buf.len();
                     let ring = Arc::clone(&ctx.current_source);
-                    match push_blocking_or_commands(&resampled_buf, &ring.ring, &mut ctx) {
+                    match push_blocking_or_commands(resampled_buf, &ring.ring, ctx) {
                         DecodeStepResult::Ok | DecodeStepResult::Sought => {}
                         DecodeStepResult::Stop => {
                             ctx.engine.clear_if_token(ctx.token, &ctx.warm_tx);
@@ -1669,12 +1728,12 @@ fn run_decode_worker(
                 }
             }
             Ok(None) => {
-                ctx.resampler.flush(&mut resampled_buf);
+                ctx.resampler.flush(resampled_buf);
                 if !resampled_buf.is_empty() {
                     ctx.decoded_samples_total += resampled_buf.len();
                     let ring = Arc::clone(&ctx.current_source);
                     if let DecodeStepResult::Stop =
-                        push_blocking_or_commands(&resampled_buf, &ring.ring, &mut ctx)
+                        push_blocking_or_commands(resampled_buf, &ring.ring, ctx)
                     {
                         ctx.engine.clear_if_token(ctx.token, &ctx.warm_tx);
                         return;
@@ -1689,11 +1748,11 @@ fn run_decode_worker(
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                ctx.resampler.flush(&mut resampled_buf);
+                ctx.resampler.flush(resampled_buf);
                 if !resampled_buf.is_empty() {
                     ctx.decoded_samples_total += resampled_buf.len();
                     let ring = Arc::clone(&ctx.current_source);
-                    let _ = push_blocking_or_commands(&resampled_buf, &ring.ring, &mut ctx);
+                    let _ = push_blocking_or_commands(resampled_buf, &ring.ring, ctx);
                 }
                 ctx.hit_eof = true;
                 ctx.counters
@@ -1813,6 +1872,7 @@ mod tests {
             total_samples: AtomicUsize::new(512),
             paused: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             sample_rate: 48_000,
             channels: 2,
             timing: None,
@@ -1913,6 +1973,89 @@ mod tests {
         assert_eq!(meta.sample_rate, 44_100);
         assert!(!samples.is_empty());
         assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn spsc_ring_handles_underrun_overrun_and_wraparound() {
+        let ring = SpscRing::with_capacity(1024);
+        // Empty read -> underrun returns 0 without blocking or panicking.
+        let mut empty = [99.0_f32; 8];
+        assert_eq!(ring.pop_slice(&mut empty), 0);
+        assert_eq!(ring.len(), 0);
+
+        // Overrun: push 1500 into a 1024 ring -> accepts exactly 1024 samples.
+        let batch: Vec<f32> = (0..1500).map(|i| i as f32).collect();
+        assert_eq!(ring.push_slice(&batch), 1024);
+        assert_eq!(ring.len(), 1024);
+        assert_eq!(ring.push_slice(&[1.0_f32; 16]), 0);
+
+        // Partial drain + wraparound push.
+        let mut head = [0.0_f32; 512];
+        assert_eq!(ring.pop_slice(&mut head), 512);
+        assert_eq!(head[0], 0.0);
+        assert_eq!(head[511], 511.0);
+
+        let extra: Vec<f32> = (2000..2512).map(|i| i as f32).collect();
+        assert_eq!(ring.push_slice(&extra), 512);
+        assert_eq!(ring.len(), 1024);
+
+        let mut rest = vec![0.0_f32; 1200];
+        let popped = ring.pop_slice(&mut rest);
+        assert_eq!(popped, 1024);
+        assert_eq!(rest[0], 512.0);
+        assert_eq!(rest[511], 1023.0);
+        assert_eq!(rest[512], 2000.0);
+        assert_eq!(rest[1023], 2511.0);
+        assert_eq!(ring.len(), 0);
+    }
+
+    #[test]
+    fn decode_worker_catches_panic_drops_stream_and_marks_finished() {
+        let shared = Arc::new(super::WarmShared {
+            lock: std::sync::Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        });
+        let slot = Arc::new(AtomicArcSlot::new());
+        let engine = super::WarmAudioEngine {
+            shared,
+            swap_slot: Arc::clone(&slot),
+            active_token: AtomicU64::new(1),
+            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            eq_snapshot: Arc::new(AtomicEqSnapshot::new([0; 5])),
+            worker: std::sync::Mutex::new(None),
+        };
+        let counters = Arc::new(TrackCounters {
+            generation: AtomicU64::new(1),
+            cursor_samples: AtomicUsize::new(0),
+            total_samples: AtomicUsize::new(4800),
+            paused: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            sample_rate: 48_000,
+            channels: 2,
+            timing: None,
+        });
+        let src = Arc::new(TrackPlaybackSource {
+            ring: SpscRing::with_capacity(1024),
+            generation: 1,
+            eof: AtomicBool::new(false),
+            counters: Arc::clone(&counters),
+        });
+        engine.install_source(src);
+        let _ = slot.take_in_callback();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::run_guarded_decode_loop(&engine, 1, &tx, &counters, || {
+            panic!("synthetic corrupt frame panic");
+        });
+
+        assert!(counters.panicked.load(Ordering::Acquire));
+        assert!(counters.finished.load(Ordering::Acquire));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::WarmCommand::SetPlaying(false))
+        ));
+        assert!(matches!(slot.take_in_callback(), Some(None)));
     }
 
     #[test]

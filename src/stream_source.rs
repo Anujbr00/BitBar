@@ -1025,6 +1025,31 @@ mod tests {
         let _ = handle.join();
     }
 
+    #[test]
+    fn streaming_source_blocks_until_bytes_arrive_and_handles_200_eof() {
+        let payload: Vec<u8> = (0..(48 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+        // Server ignores Range (returns 200 OK) and drips bytes slowly so Read must block on Condvar.
+        let (url, stop, handle) =
+            spawn_range_test_server(payload.clone(), false, Duration::from_millis(3));
+        let client = test_client();
+        let mut source =
+            StreamingMediaSource::open(&client, HttpStreamConfig::for_addon(url, None))
+                .expect("open 200 OK drip stream");
+        assert!(!source.is_seekable());
+        assert_eq!(source.byte_len(), Some(payload.len() as u64));
+
+        let mut received = Vec::new();
+        source
+            .read_to_end(&mut received)
+            .expect("read all dripping bytes cleanly to EOF");
+        assert_eq!(received, payload);
+        assert_eq!(source.read(&mut [0_u8; 8]).expect("repeat EOF read"), 0);
+
+        drop(source);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
     /// Live proof required by Step 6: probe, decode initial packets, seek far
     /// forward (past the first buffered chunk), seek backward, and continue
     /// decoding on BOTH real YouTube DASH M4A (itag 140) and WebM/Opus (itag 251).

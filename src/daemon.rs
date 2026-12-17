@@ -153,7 +153,13 @@ impl AudioBackend {
 
     fn take_end(&mut self) -> Result<Option<PlaybackEnd>, String> {
         match self {
-            Self::Native(player) => Ok(player.state().idle.then_some(PlaybackEnd::Finished)),
+            Self::Native(player) => {
+                if player.take_panicked() {
+                    Ok(Some(PlaybackEnd::Panicked))
+                } else {
+                    Ok(player.state().idle.then_some(PlaybackEnd::Finished))
+                }
+            }
             Self::Mpv(player) => player.take_end(),
         }
     }
@@ -1026,6 +1032,9 @@ impl DaemonState {
         if end == PlaybackEnd::Failed {
             self.backend_reason = "Audio stopped unexpectedly; use Play or Next to retry".into();
             return;
+        }
+        if end == PlaybackEnd::Panicked {
+            self.backend_reason = "Decoder recovered from an error; skipped to next track".into();
         }
         let mut next = self
             .index
@@ -2160,6 +2169,27 @@ mod tests {
             panic!("a backend error is not natural EOF")
         });
         assert_eq!(state.index, Some(0));
+    }
+
+    #[test]
+    fn decode_panic_recovery_advances_to_next_track() {
+        let track = |id: &str| Track {
+            video_id: id.into(),
+            title: id.into(),
+            artist: String::new(),
+            album: String::new(),
+            duration: Some(120),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
+        };
+        let mut state = DaemonState::test_queue(vec![track("broken"), track("next_ok")]);
+        state.handle_playback_end(PlaybackEnd::Panicked, |state, index| {
+            state.index = Some(index);
+            Ok(())
+        });
+        assert_eq!(state.index, Some(1));
     }
 
     #[test]
