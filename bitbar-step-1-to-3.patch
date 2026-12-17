@@ -1,0 +1,121 @@
+diff -ruN a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+--- a/.github/workflows/ci.yml	1970-01-01 00:00:00.000000000 +0000
++++ b/.github/workflows/ci.yml	2026-12-17 09:09:05.377613801 +0000
+@@ -0,0 +1,28 @@
++name: CI
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          components: clippy, rustfmt
++      - name: Install system libraries
++        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev
++      - uses: Swatinem/rust-cache@v2
++      # Enable after a one-time `cargo fmt` commit (the repo was never formatted):
++      # - run: cargo fmt --check
++      # Tighten to `-- -D warnings` once the existing warnings are fixed.
++      - name: Clippy
++        run: cargo clippy --all-targets --locked
++      - name: Test
++        run: cargo test --locked
+diff -ruN a/CONTRIBUTING.md b/CONTRIBUTING.md
+--- a/CONTRIBUTING.md	1970-01-01 00:00:00.000000000 +0000
++++ b/CONTRIBUTING.md	2026-12-17 09:09:05.377624048 +0000
+@@ -0,0 +1,30 @@
++# Contributing to BitBar
++
++Thanks for helping! BitBar is GPL-3.0-only and has no telemetry. Please keep it that way.
++
++## Build and test
++
++```
++sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev   # Debian/Ubuntu
++cargo build --release --locked
++cargo test --locked
++cargo clippy --all-targets --locked
++bitbar doctor
++```
++
++## Timing playback
++
++Run the daemon in a terminal to see per-play timings (stop any running daemon first):
++
++```
++bitbar daemon stop
++BITBAR_TIMING=1 bitbar daemon run
++```
++
++Timing lines never contain stream URLs, cookies or video ids.
++
++## Rules
++
++- Never log or store signed stream URLs, cookies or API keys.
++- Keep commands, the MPRIS name `bitbar`, the socket protocol and the `bitchord` config paths backward compatible.
++- Add offline tests for new logic; tests must not touch the network or an audio device.
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-17 09:09:05.373648753 +0000
++++ b/Cargo.toml	2026-12-17 09:09:05.376212684 +0000
+@@ -59,3 +59,6 @@
+ 
+ [profile.release]
+ strip = "symbols"
++lto = "fat"
++codegen-units = 1
++opt-level = 3
+diff -ruN a/src/stream.rs b/src/stream.rs
+--- a/src/stream.rs	2026-12-17 09:09:05.374536009 +0000
++++ b/src/stream.rs	2026-12-17 09:09:05.377461985 +0000
+@@ -76,16 +76,34 @@
+     let resolver = resolver_client()?;
+     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
+     let quality = crate::settings::Settings::load().quality;
+-    if crate::auth::status().logged_in {
+-        for profile in NATIVE_PROFILES {
+-            if let Ok(Some(stream)) = resolve_native(&resolver, &track.video_id, profile, &quality) {
+-                if let Ok(path) = download_native(&client, &stream, directory, &track.video_id) {
+-                    return Ok(path);
+-                }
++    let started = std::time::Instant::now();
++    // The native path works without a login: `resolve_native` falls back to an
++    // anonymous consent cookie when no session is stored.
++    for profile in NATIVE_PROFILES {
++        let resolve_started = std::time::Instant::now();
++        if let Ok(Some(stream)) = resolve_native(&resolver, &track.video_id, profile, &quality) {
++            timing("resolve", profile.name, resolve_started);
++            let download_started = std::time::Instant::now();
++            if let Ok(path) = download_native(&client, &stream, directory, &track.video_id) {
++                timing("download", profile.name, download_started);
++                timing("total", "native", started);
++                return Ok(path);
+             }
+         }
+     }
+-    download_ytdlp(&watch, directory, &track.video_id, &quality)
++    let ytdlp_started = std::time::Instant::now();
++    let result = download_ytdlp(&watch, directory, &track.video_id, &quality);
++    timing("download", "yt-dlp", ytdlp_started);
++    timing("total", "yt-dlp", started);
++    result
++}
++
++/// Opt-in timing line on stderr (`BITBAR_TIMING=1 bitbar daemon run`).
++/// Never prints URLs, cookies or video ids.
++fn timing(stage: &str, source: &str, since: std::time::Instant) {
++    if std::env::var_os("BITBAR_TIMING").is_some() {
++        eprintln!("bitbar timing: {stage} via {source}: {} ms", since.elapsed().as_millis());
++    }
+ }
+ 
+ pub fn download_addon_url(raw_url: &str, directory: &Path, identity: &str) -> Result<PathBuf, String> {
