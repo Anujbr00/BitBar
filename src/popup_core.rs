@@ -682,6 +682,89 @@ pub fn cached_cover(url: &str) -> Option<Vec<u8>> {
     cover_cache().lock().ok()?.get(url).cloned()
 }
 
+const PREFETCH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+pub struct HighlightDebouncer {
+    pending: Option<(String, Instant)>,
+    last_sent: Option<String>,
+}
+
+impl HighlightDebouncer {
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn sync_at(&mut self, video_id: Option<&str>, now: Instant) {
+        let Some(vid) = video_id.filter(|v| !v.is_empty()) else {
+            self.pending = None;
+            return;
+        };
+        if self.pending.as_ref().is_some_and(|(p, _)| p == vid) {
+            return;
+        }
+        if self.last_sent.as_deref() == Some(vid) {
+            self.pending = None;
+            return;
+        }
+        self.pending = Some((vid.to_owned(), now));
+    }
+
+    pub fn take_due(&mut self, now: Instant) -> Option<String> {
+        let (vid, since) = self.pending.as_ref()?;
+        if now.saturating_duration_since(*since) < PREFETCH_DEBOUNCE {
+            return None;
+        }
+        let vid = vid.clone();
+        self.pending = None;
+        self.last_sent = Some(vid.clone());
+        Some(vid)
+    }
+}
+
+fn send_popup_prefetch(video_id: String) {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    static SENDER: OnceLock<Arc<(Mutex<Option<String>>, Condvar)>> = OnceLock::new();
+    let shared = SENDER.get_or_init(|| {
+        let cell = Arc::new((Mutex::new(None), Condvar::new()));
+        let worker_cell = Arc::clone(&cell);
+        let _ = std::thread::Builder::new()
+            .name("bitbar-popup-prefetch".into())
+            .spawn(move || {
+                let (lock, cv) = (&worker_cell.0, &worker_cell.1);
+                loop {
+                    let vid: String = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        while guard.is_none() {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        guard.take().unwrap()
+                    };
+                    if daemon::start_if_needed().is_ok() {
+                        let _ = daemon::send(&daemon::Request {
+                            cmd: "prefetch-url".into(),
+                            query: vid,
+                            value: None,
+                            tracks: Vec::new(),
+                            index: 0,
+                        });
+                    }
+                }
+            });
+        cell
+    });
+    if let Ok(mut guard) = shared.0.lock() {
+        *guard = Some(video_id);
+        shared.1.notify_one();
+    }
+}
+
 fn fetch_cover(client: &Client, url: &str) -> Option<Vec<u8>> {
     if !url.starts_with("https://") {
         return None;
@@ -804,6 +887,7 @@ pub struct PopupCore {
     pub update_progress_rx: Option<Receiver<UpdateProgress>>,
     pub update_state: Option<UpdateUiState>,
     pub restart_on_exit: Option<PathBuf>,
+    pub highlight_prefetch: HighlightDebouncer,
 }
 
 impl PopupCore {
@@ -882,8 +966,10 @@ impl PopupCore {
             update_progress_rx: None,
             update_state: None,
             restart_on_exit: None,
+            highlight_prefetch: HighlightDebouncer::default(),
         };
         core.sync_visible_covers();
+        core.sync_highlight_prefetch();
         core
     }
 
@@ -1065,7 +1151,40 @@ impl PopupCore {
             || !self.covers_pending.is_empty()
             || is_actively_playing
             || self.has_active_scroll()
+            || self.highlight_prefetch.has_pending()
             || self.dirty
+    }
+
+    pub fn highlighted_track_id(&self) -> Option<&str> {
+        if self.mode != PopupMode::Search || self.command_palette {
+            return None;
+        }
+        let track = if !self.results.is_empty() {
+            self.results.get(self.selected)
+        } else if self.showing_home_queue() {
+            let status = self.status.as_ref()?;
+            if self.selected == 0 {
+                status.track.as_ref()
+            } else {
+                status.up_next.get(self.selected - 1)
+            }
+        } else {
+            None
+        }?;
+        (!track.video_id.is_empty()).then_some(track.video_id.as_str())
+    }
+
+    pub fn sync_highlight_prefetch(&mut self) {
+        let now = Instant::now();
+        let vid = self.highlighted_track_id().map(str::to_owned);
+        self.highlight_prefetch.sync_at(vid.as_deref(), now);
+    }
+
+    fn poll_highlight_prefetch(&mut self) {
+        self.sync_highlight_prefetch();
+        if let Some(vid) = self.highlight_prefetch.take_due(Instant::now()) {
+            send_popup_prefetch(vid);
+        }
     }
 
     pub fn step_animations(&mut self) -> bool {
@@ -1111,6 +1230,7 @@ impl PopupCore {
         if self.poll_update_progress() {
             updated = true;
         }
+        self.poll_highlight_prefetch();
         updated
     }
 
@@ -2953,6 +3073,17 @@ impl PopupCore {
     }
 
     pub fn handle_key(
+        &mut self,
+        key: PopupKey,
+        mods: KeyMods,
+        flush_wait: &mut dyn FnMut(&mut PopupCore),
+    ) -> bool {
+        let changed = self.handle_key_inner(key, mods, flush_wait);
+        self.sync_highlight_prefetch();
+        changed
+    }
+
+    fn handle_key_inner(
         &mut self,
         key: PopupKey,
         mods: KeyMods,
@@ -6000,5 +6131,25 @@ mod tests {
             palette_input_label("scrobble login anuj secret-pass"),
             "/scrobble login [input hidden]"
         );
+    }
+
+    #[test]
+    fn highlight_prefetch_debounces_150ms_and_cancels_on_move() {
+        let t0 = Instant::now();
+        let mut debouncer = HighlightDebouncer::default();
+        debouncer.sync_at(Some("vid_a"), t0);
+        assert_eq!(debouncer.take_due(t0 + Duration::from_millis(100)), None);
+        // Moving selection before 150ms cancels vid_a and restarts the timer for vid_b.
+        debouncer.sync_at(Some("vid_b"), t0 + Duration::from_millis(100));
+        assert_eq!(debouncer.take_due(t0 + Duration::from_millis(200)), None);
+        assert_eq!(
+            debouncer
+                .take_due(t0 + Duration::from_millis(260))
+                .as_deref(),
+            Some("vid_b")
+        );
+        // Keeping selection on vid_b does not trigger duplicate requests.
+        debouncer.sync_at(Some("vid_b"), t0 + Duration::from_millis(300));
+        assert_eq!(debouncer.take_due(t0 + Duration::from_millis(600)), None);
     }
 }

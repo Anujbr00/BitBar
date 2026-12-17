@@ -4,11 +4,13 @@
 
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::timing::{self, PlayTiming, SOURCE_YTDLP};
@@ -116,6 +118,206 @@ struct ResolvedStream {
     visitor: Option<String>,
 }
 
+const URL_CACHE_CAPACITY: usize = 32;
+const URL_CACHE_MAX_TTL_SECS: u64 = 3600;
+const URL_CACHE_DEFAULT_TTL_SECS: u64 = 3540;
+const URL_CACHE_SAFETY_MARGIN_SECS: u64 = 60;
+
+struct UrlCacheEntry {
+    stream: ResolvedStream,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+struct UrlLruCache {
+    clock: u64,
+    entries: HashMap<(String, String), UrlCacheEntry>,
+}
+
+impl UrlLruCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::with_capacity(URL_CACHE_CAPACITY),
+        }
+    }
+
+    fn get(&mut self, video_id: &str, quality: &str, now: Instant) -> Option<ResolvedStream> {
+        let key = (video_id.to_owned(), quality.to_owned());
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.expires_at <= now)
+        {
+            self.entries.remove(&key);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = tick;
+        Some(entry.stream.clone())
+    }
+
+    fn put(
+        &mut self,
+        video_id: &str,
+        quality: &str,
+        stream: ResolvedStream,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        if ttl.is_zero() {
+            return;
+        }
+        let key = (video_id.to_owned(), quality.to_owned());
+        self.entries.retain(|_, entry| entry.expires_at > now);
+        if !self.entries.contains_key(&key) && self.entries.len() >= URL_CACHE_CAPACITY {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            key,
+            UrlCacheEntry {
+                stream,
+                expires_at: now + ttl,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn remove(&mut self, video_id: &str, quality: &str) {
+        self.entries
+            .remove(&(video_id.to_owned(), quality.to_owned()));
+    }
+}
+
+fn parse_url_ttl(raw_url: &str, now_epoch_secs: u64) -> Duration {
+    let expire_secs = Url::parse(raw_url).ok().and_then(|parsed| {
+        parsed
+            .query_pairs()
+            .find(|(k, _)| k == "expire")
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+    });
+    match expire_secs {
+        Some(expire) => {
+            let remaining = expire.saturating_sub(now_epoch_secs);
+            if remaining <= URL_CACHE_SAFETY_MARGIN_SECS {
+                Duration::ZERO
+            } else {
+                let safe = (remaining - URL_CACHE_SAFETY_MARGIN_SECS).min(URL_CACHE_MAX_TTL_SECS);
+                Duration::from_secs(safe)
+            }
+        }
+        None => Duration::from_secs(URL_CACHE_DEFAULT_TTL_SECS),
+    }
+}
+
+fn url_cache() -> &'static Mutex<UrlLruCache> {
+    static CACHE: OnceLock<Mutex<UrlLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(UrlLruCache::new()))
+}
+
+fn url_cache_get(video_id: &str, quality: &str) -> Option<ResolvedStream> {
+    url_cache()
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(video_id, quality, Instant::now()))
+}
+
+fn url_cache_put(video_id: &str, quality: &str, stream: ResolvedStream) {
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ttl = parse_url_ttl(&stream.url, now_epoch);
+    if let Ok(mut c) = url_cache().lock() {
+        c.put(video_id, quality, stream, Instant::now(), ttl);
+    }
+}
+
+fn url_cache_invalidate(video_id: &str, quality: &str) {
+    if let Ok(mut c) = url_cache().lock() {
+        c.remove(video_id, quality);
+    }
+}
+
+struct PrefetchSlot {
+    generation: u64,
+    pending: Option<(u64, String, String)>,
+}
+
+fn prefetch_coordinator() -> &'static Arc<(Mutex<PrefetchSlot>, Condvar)> {
+    static COORD: OnceLock<Arc<(Mutex<PrefetchSlot>, Condvar)>> = OnceLock::new();
+    COORD.get_or_init(|| {
+        let shared = Arc::new((
+            Mutex::new(PrefetchSlot {
+                generation: 0,
+                pending: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("bitbar-url-prefetch".into())
+            .spawn(move || prefetch_worker_loop(&worker_shared));
+        shared
+    })
+}
+
+fn prefetch_worker_loop(shared: &Arc<(Mutex<PrefetchSlot>, Condvar)>) {
+    let (lock, cv) = (&shared.0, &shared.1);
+    loop {
+        let (job_gen, video_id, quality) = {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            while guard.pending.is_none() {
+                guard = match cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            guard.pending.take().unwrap()
+        };
+        if url_cache_get(&video_id, &quality).is_some() {
+            continue;
+        }
+        let Ok(resolver) = resolver_client() else {
+            continue;
+        };
+        if let Some(stream) = resolve_stream_native(resolver, &video_id, &quality) {
+            let still_current = lock.lock().ok().is_some_and(|g| g.generation == job_gen);
+            if still_current {
+                url_cache_put(&video_id, &quality, stream);
+            }
+        }
+    }
+}
+
+/// Queue a background URL resolution for `video_id`, cancelling any unstarted previous
+/// prefetch target and enforcing at most one in-flight resolve at a time.
+pub fn request_prefetch_resolve(video_id: &str, quality: &str) {
+    if validate_video_id(video_id).is_err() || url_cache_get(video_id, quality).is_some() {
+        return;
+    }
+    let shared = prefetch_coordinator();
+    if let Ok(mut guard) = shared.0.lock() {
+        guard.generation = guard.generation.wrapping_add(1);
+        let next_gen = guard.generation;
+        guard.pending = Some((next_gen, video_id.to_owned(), quality.to_owned()));
+        shared.1.notify_one();
+    }
+}
+
 fn stream_client() -> Result<&'static Client, String> {
     static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
     CLIENT
@@ -199,7 +401,23 @@ pub fn download_track_timed(
     let resolver = resolver_client()?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
     let quality = crate::settings::Settings::load().quality;
+    if let Some(cached_stream) = url_cache_get(&track.video_id, &quality) {
+        if let Some(t) = timing {
+            t.mark_resolved(timing::source_from_profile(cached_stream.profile_name));
+        }
+        if let Ok(path) = download_native(
+            client,
+            &cached_stream,
+            directory,
+            &track.video_id,
+            timing.map(|t| t.as_ref()),
+        ) {
+            return Ok(path);
+        }
+        url_cache_invalidate(&track.video_id, &quality);
+    }
     if let Some(stream) = resolve_stream_native(resolver, &track.video_id, &quality) {
+        url_cache_put(&track.video_id, &quality, stream.clone());
         if let Some(t) = timing {
             t.mark_resolved(timing::source_from_profile(stream.profile_name));
         }
@@ -750,6 +968,61 @@ mod tests {
         assert!(captured.contains("\"visitorData\":\"vis-in-999\""));
         assert_eq!(resolved.profile_name, "VISIONOS");
         assert_eq!(resolved.visitor.as_deref(), Some("vis-out-123"));
+    }
+
+    #[test]
+    fn url_cache_parses_expire_caps_ttl_and_evicts_lru() {
+        let now_epoch = 1_700_000_000;
+        // Too close to expiry -> zero TTL.
+        assert_eq!(
+            parse_url_ttl("https://media.example/a?expire=1700000030", now_epoch),
+            Duration::ZERO
+        );
+        // Valid expiry -> minus 60s safety margin, capped at 3600s.
+        assert_eq!(
+            parse_url_ttl("https://media.example/a?expire=1700001060", now_epoch),
+            Duration::from_secs(1000)
+        );
+        assert_eq!(
+            parse_url_ttl("https://media.example/a?expire=1700050000", now_epoch),
+            Duration::from_secs(URL_CACHE_MAX_TTL_SECS)
+        );
+        // Missing expire -> capped under 1 hour.
+        assert_eq!(
+            parse_url_ttl("https://media.example/a", now_epoch),
+            Duration::from_secs(URL_CACHE_DEFAULT_TTL_SECS)
+        );
+
+        let now = Instant::now();
+        let mut cache = UrlLruCache::new();
+        let dummy = |n: usize| ResolvedStream {
+            profile_name: "VISIONOS",
+            url: format!("https://media.example/{n}"),
+            user_agent: "ua".into(),
+            origin: "https://www.youtube.com".into(),
+            referer: "https://www.youtube.com/".into(),
+            visitor: None,
+        };
+        for i in 0..URL_CACHE_CAPACITY {
+            cache.put(
+                &format!("vid{i}"),
+                "auto",
+                dummy(i),
+                now,
+                Duration::from_secs(600),
+            );
+        }
+        // Touch vid0 so vid1 becomes least-recently-used.
+        assert!(cache.get("vid0", "auto", now).is_some());
+        cache.put("vid_new", "auto", dummy(999), now, Duration::from_secs(600));
+        assert!(cache.get("vid0", "auto", now).is_some());
+        assert!(cache.get("vid1", "auto", now).is_none());
+        assert!(cache.get("vid_new", "auto", now).is_some());
+        // Expired entries are dropped immediately on read.
+        cache.put("expired", "auto", dummy(1000), now, Duration::from_secs(5));
+        assert!(cache
+            .get("expired", "auto", now + Duration::from_secs(6))
+            .is_none());
     }
 
     #[test]

@@ -409,6 +409,8 @@ impl DaemonState {
         }
         self.clear_prefetched();
         self.prefetching_video = Some(next_track.video_id.clone());
+        let quality = self.settings.quality.clone();
+        stream::request_prefetch_resolve(&next_track.video_id, &quality);
         let directory = self.runtime_dir.join("streams");
         thread::spawn(move || {
             let file = stream::download_track(&next_track, &directory).ok();
@@ -1244,6 +1246,18 @@ fn shutdown_idle(state: &Arc<Mutex<DaemonState>>) -> Response {
 pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
     match request.cmd.as_str() {
         "play" => play_query(&request.query, state),
+        "prefetch-url" => {
+            let video_id = request.query.trim().to_owned();
+            if !video_id.is_empty() {
+                let quality = state
+                    .lock()
+                    .ok()
+                    .map(|s| s.settings.quality.clone())
+                    .unwrap_or_else(|| settings::Settings::load().quality);
+                stream::request_prefetch_resolve(&video_id, &quality);
+            }
+            Response::success(None)
+        }
         "play-selection" => play_tracks(request.tracks, request.index, state),
         "enqueue-selection" => enqueue_track(request.tracks, request.index, state),
         "status" => with_state_mode(state, false, |state| state.status().map(Some)),
