@@ -31,7 +31,11 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --locked --no-default-features --features opus-rust -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features --features opus-rust

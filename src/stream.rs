@@ -634,7 +634,7 @@ fn choose_audio_url(response: &Value, quality: &str) -> Option<String> {
     let streaming = response.get("streamingData")?;
     let rank = |format: &Value| -> u64 {
         let itag = format.get("itag").and_then(Value::as_u64).unwrap_or(0);
-        // Prefer AAC/MP4 formats that Symphonia can decode natively; Opus remains a fallback.
+        // All listed AAC/MP4 and Opus/WebM formats decode natively via Symphonia 0.6.
         match itag {
             140 => 4,
             139 => 3,

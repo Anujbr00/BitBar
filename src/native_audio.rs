@@ -8,19 +8,20 @@ use cpal::{SampleFormat, Stream};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{
-    CodecType, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3,
-    CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE,
-    CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE,
-    CODEC_TYPE_VORBIS,
+use std::sync::{Arc, Mutex, OnceLock};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_PCM_F32BE,
+    CODEC_ID_PCM_F32LE, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE,
+    CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32BE, CODEC_ID_PCM_S32LE, CODEC_ID_VORBIS,
 };
+use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
@@ -45,21 +46,44 @@ pub struct NativePlayer {
     pipeline: crate::daemon::AudioPipelineInfo,
 }
 
-fn codec_labels(codec: CodecType) -> (&'static str, &'static str) {
+fn codec_registry() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut codecs = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut codecs);
+        #[cfg(feature = "opus-libopus")]
+        codecs.register_audio_decoder_at_tier::<symphonia_adapter_libopus::OpusDecoder>(
+            Tier::Fallback,
+        );
+        #[cfg(all(feature = "opus-rust", not(feature = "opus-libopus")))]
+        codecs.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        codecs
+    })
+}
+
+fn codec_labels(codec: AudioCodecId) -> (&'static str, &'static str) {
     match codec {
-        c if c == CODEC_TYPE_FLAC => ("FLAC", "Symphonia FLAC"),
-        c if c == CODEC_TYPE_ALAC => ("ALAC", "Symphonia ALAC"),
-        c if c == CODEC_TYPE_AAC => ("AAC", "Symphonia AAC"),
-        c if c == CODEC_TYPE_MP3 => ("MP3", "Symphonia MP3"),
-        c if c == CODEC_TYPE_VORBIS => ("Vorbis", "Symphonia Vorbis"),
-        c if c == CODEC_TYPE_PCM_S16LE
-            || c == CODEC_TYPE_PCM_S16BE
-            || c == CODEC_TYPE_PCM_S24LE
-            || c == CODEC_TYPE_PCM_S24BE
-            || c == CODEC_TYPE_PCM_S32LE
-            || c == CODEC_TYPE_PCM_S32BE
-            || c == CODEC_TYPE_PCM_F32LE
-            || c == CODEC_TYPE_PCM_F32BE =>
+        c if c == CODEC_ID_FLAC => ("FLAC", "Symphonia FLAC"),
+        c if c == CODEC_ID_ALAC => ("ALAC", "Symphonia ALAC"),
+        c if c == CODEC_ID_AAC => ("AAC", "Symphonia AAC"),
+        c if c == CODEC_ID_MP3 => ("MP3", "Symphonia MP3"),
+        c if c == CODEC_ID_VORBIS => ("Vorbis", "Symphonia Vorbis"),
+        c if c == CODEC_ID_OPUS => (
+            "Opus",
+            if cfg!(feature = "opus-libopus") {
+                "libopus"
+            } else {
+                "Symphonia Opus"
+            },
+        ),
+        c if c == CODEC_ID_PCM_S16LE
+            || c == CODEC_ID_PCM_S16BE
+            || c == CODEC_ID_PCM_S24LE
+            || c == CODEC_ID_PCM_S24BE
+            || c == CODEC_ID_PCM_S32LE
+            || c == CODEC_ID_PCM_S32BE
+            || c == CODEC_ID_PCM_F32LE
+            || c == CODEC_ID_PCM_F32BE =>
         {
             ("PCM", "Symphonia PCM")
         }
@@ -656,39 +680,45 @@ fn decode_file_timed(
         hint.with_extension(extension);
     }
     let source = MediaSourceStream::new(Box::new(file), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             source,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|_| "Symphonia could not identify the audio format".to_owned())?;
-    let mut format = probed.format;
     let track = format
-        .default_track()
+        .default_track(TrackType::Audio)
         .ok_or_else(|| "audio file has no audio track".to_owned())?;
     let track_id = track.id;
-    let codec_id = track.codec_params.codec;
-    let (codec_label, decoder_name) = codec_labels(codec_id);
-    let bits_per_sample = track.codec_params.bits_per_sample.unwrap_or(0);
-    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
-    let mut channels = track
+    let audio_params = track
         .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or_else(|| "audio track has no audio codec parameters".to_owned())?
+        .clone();
+    let codec_id = audio_params.codec;
+    let (codec_label, decoder_name) = codec_labels(codec_id);
+    let bits_per_sample = audio_params.bits_per_sample.unwrap_or(0);
+    let mut sample_rate = audio_params.sample_rate.unwrap_or(0);
+    let mut channels = audio_params
         .channels
+        .as_ref()
         .map(|channels| channels.count())
         .unwrap_or(0);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+    let mut decoder = codec_registry()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|_| "Symphonia could not create an audio decoder".to_owned())?;
     if let Some(t) = timing {
         t.mark_decode_start();
     }
-    let mut sample_buffer: Option<SampleBuffer<f32>> = None;
+    let mut pkt_samples = Vec::new();
     let mut samples = Vec::new();
     loop {
         let packet = match format.next_packet() {
-            Ok(packet) => packet,
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
@@ -697,7 +727,7 @@ fn decode_file_timed(
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => return Err("Symphonia could not read the downloaded audio".into()),
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -706,23 +736,16 @@ fn decode_file_timed(
             Err(_) => return Err("Symphonia could not decode the downloaded audio".into()),
         };
         if sample_rate == 0 {
-            sample_rate = decoded.spec().rate;
+            sample_rate = decoded.spec().rate();
         }
         if channels == 0 {
-            channels = decoded.spec().channels.count() as usize;
+            channels = decoded.spec().channels().count();
         }
         if channels == 0 || channels > 2 {
             return Err(format!("native playback supports mono/stereo audio; decoded track reports {channels} channels"));
         }
-        if sample_buffer.is_none() {
-            sample_buffer = Some(SampleBuffer::<f32>::new(
-                decoded.capacity() as u64,
-                *decoded.spec(),
-            ));
-        }
-        let buffer = sample_buffer.as_mut().expect("sample buffer initialized");
-        buffer.copy_interleaved_ref(decoded);
-        samples.extend_from_slice(buffer.samples());
+        decoded.copy_to_vec_interleaved::<f32>(&mut pkt_samples);
+        samples.extend_from_slice(&pkt_samples);
         if samples.len().saturating_mul(std::mem::size_of::<f32>()) > MAX_DECODED_BYTES {
             return Err("decoded audio is too large for native playback".into());
         }
@@ -924,5 +947,73 @@ mod tests {
         assert_eq!(output.len(), 8);
         assert_eq!(&output[0..2], &[0.0, 0.0]);
         assert_eq!(&output[6..8], &[1.0, 1.0]);
+    }
+
+    #[test]
+    fn symphonia_decodes_opus_webm_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("tiny.webm");
+        let (samples, meta) = decode_file(&path).expect("Opus/WebM fixture should decode natively");
+        assert_eq!(meta.codec_label, "Opus");
+        assert_eq!(meta.channels, 2);
+        assert_eq!(meta.sample_rate, 48_000);
+        assert!(!samples.is_empty());
+        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn symphonia_decodes_aac_m4a_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("tiny.m4a");
+        let (samples, meta) = decode_file(&path).expect("AAC/M4A fixture should decode natively");
+        assert_eq!(meta.codec_label, "AAC");
+        assert_eq!(meta.channels, 2);
+        assert_eq!(meta.sample_rate, 44_100);
+        assert!(!samples.is_empty());
+        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    #[ignore = "CPU benchmark requiring BITBAR_BENCH_FILE path"]
+    fn bench_decode_opus_env() {
+        let path = std::env::var("BITBAR_BENCH_FILE")
+            .expect("set BITBAR_BENCH_FILE to an Opus/WebM track path");
+        let p = std::path::Path::new(&path);
+        let _ = decode_file(p).expect("warmup decode");
+        let iterations = 5_usize;
+        #[cfg(unix)]
+        let cpu_time = || -> f64 {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+            if rc != 0 {
+                return 0.0;
+            }
+            let u = unsafe { usage.assume_init() };
+            let user = u.ru_utime.tv_sec as f64 + u.ru_utime.tv_usec as f64 / 1_000_000.0;
+            let sys = u.ru_stime.tv_sec as f64 + u.ru_stime.tv_usec as f64 / 1_000_000.0;
+            user + sys
+        };
+        #[cfg(not(unix))]
+        let cpu_time = || -> f64 { 0.0 };
+        let c0 = cpu_time();
+        let t0 = std::time::Instant::now();
+        let mut total_samples = 0_usize;
+        let mut label = "";
+        for _ in 0..iterations {
+            let (samples, meta) = decode_file(p).expect("bench decode");
+            total_samples += samples.len();
+            label = meta.decoder_name;
+        }
+        let elapsed = t0.elapsed();
+        let cpu_ms = (cpu_time() - c0) * 1000.0;
+        println!(
+            "decoder={label} iterations={iterations} samples={total_samples} wall_ms={} cpu_ms={cpu_ms:.2} cpu_per_track_ms={:.2}",
+            elapsed.as_millis(),
+            cpu_ms / iterations as f64
+        );
     }
 }
