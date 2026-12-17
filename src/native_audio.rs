@@ -2,6 +2,7 @@
 //! MPV remains the fallback when a codec or audio-device format is unsupported.
 
 use crate::eq::Equalizer;
+use crate::timing::{PlayTiming, BACKEND_NATIVE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use std::fs::File;
@@ -67,8 +68,13 @@ fn codec_labels(codec: CodecType) -> (&'static str, &'static str) {
 }
 
 impl NativePlayer {
-    pub fn open(path: &Path, volume: u8, gains: [i8; 5]) -> Result<Self, String> {
-        let (decoded, meta) = decode_file(path)?;
+    pub fn open_timed(
+        path: &Path,
+        volume: u8,
+        gains: [i8; 5],
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        let (decoded, meta) = decode_file_timed(path, timing.as_deref())?;
         if decoded.is_empty() {
             return Err("decoded audio file is empty".into());
         }
@@ -117,11 +123,22 @@ impl NativePlayer {
                     volume.clone(),
                 );
                 let filter = eq.clone();
+                let track_timing = timing.clone();
                 (
                     "Float32",
                     device.build_output_stream::<f32, _, _>(
                         &config,
-                        move |output, _| fill_f32(output, &data, &pos, &pause, &gain, &filter),
+                        move |output, _| {
+                            fill_f32(
+                                output,
+                                &data,
+                                &pos,
+                                &pause,
+                                &gain,
+                                &filter,
+                                track_timing.as_deref(),
+                            )
+                        },
                         |_| {},
                         None,
                     ),
@@ -135,11 +152,22 @@ impl NativePlayer {
                     volume.clone(),
                 );
                 let filter = eq.clone();
+                let track_timing = timing.clone();
                 (
                     "PCM16",
                     device.build_output_stream::<i16, _, _>(
                         &config,
-                        move |output, _| fill_i16(output, &data, &pos, &pause, &gain, &filter),
+                        move |output, _| {
+                            fill_i16(
+                                output,
+                                &data,
+                                &pos,
+                                &pause,
+                                &gain,
+                                &filter,
+                                track_timing.as_deref(),
+                            )
+                        },
                         |_| {},
                         None,
                     ),
@@ -153,11 +181,22 @@ impl NativePlayer {
                     volume.clone(),
                 );
                 let filter = eq.clone();
+                let track_timing = timing;
                 (
                     "U16",
                     device.build_output_stream::<u16, _, _>(
                         &config,
-                        move |output, _| fill_u16(output, &data, &pos, &pause, &gain, &filter),
+                        move |output, _| {
+                            fill_u16(
+                                output,
+                                &data,
+                                &pos,
+                                &pause,
+                                &gain,
+                                &filter,
+                                track_timing.as_deref(),
+                            )
+                        },
                         |_| {},
                         None,
                     ),
@@ -360,8 +399,18 @@ pub struct NativeAudioHandle {
 }
 
 impl NativeAudioHandle {
+    #[allow(dead_code)]
     pub fn start(path: std::path::PathBuf, volume: u8, gains: [i8; 5]) -> Result<Self, String> {
-        Self::start_mode(path, volume, gains, false)
+        Self::start_mode_timed(path, volume, gains, false, None)
+    }
+
+    pub fn start_timed(
+        path: std::path::PathBuf,
+        volume: u8,
+        gains: [i8; 5],
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        Self::start_mode_timed(path, volume, gains, false, timing)
     }
 
     pub fn start_paused(
@@ -369,21 +418,31 @@ impl NativeAudioHandle {
         volume: u8,
         gains: [i8; 5],
     ) -> Result<Self, String> {
-        Self::start_mode(path, volume, gains, true)
+        Self::start_mode_timed(path, volume, gains, true, None)
     }
 
-    fn start_mode(
+    pub fn start_paused_timed(
+        path: std::path::PathBuf,
+        volume: u8,
+        gains: [i8; 5],
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        Self::start_mode_timed(path, volume, gains, true, timing)
+    }
+
+    fn start_mode_timed(
         path: std::path::PathBuf,
         volume: u8,
         gains: [i8; 5],
         initial_paused: bool,
+        timing: Option<Arc<PlayTiming>>,
     ) -> Result<Self, String> {
         let (commands, receiver) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
             Result<(AtomicSnapshot, crate::daemon::AudioPipelineInfo), String>,
         >(0);
         let worker = std::thread::spawn(move || {
-            let player = match NativePlayer::open(&path, volume, gains) {
+            let player = match NativePlayer::open_timed(&path, volume, gains, timing.clone()) {
                 Ok(player) => player,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
@@ -400,7 +459,25 @@ impl NativeAudioHandle {
             if ready_tx.send(Ok(ready_info)).is_err() {
                 return;
             }
-            while let Ok(command) = receiver.recv() {
+            loop {
+                let waiting_first_sample = timing.as_ref().is_some_and(|t| !t.is_logged());
+                let command = if waiting_first_sample {
+                    match receiver.recv_timeout(std::time::Duration::from_millis(5)) {
+                        Ok(cmd) => cmd,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(t) = timing.as_ref() {
+                                let _ = t.maybe_emit_summary();
+                            }
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match receiver.recv() {
+                        Ok(cmd) => cmd,
+                        Err(_) => break,
+                    }
+                };
                 match command {
                     AudioCommand::Toggle => {
                         player.toggle();
@@ -427,9 +504,15 @@ impl NativeAudioHandle {
                         }
                     }
                     AudioCommand::Stop => {
+                        if let Some(t) = timing.as_ref() {
+                            let _ = t.maybe_emit_summary();
+                        }
                         player.stop();
                         return;
                     }
+                }
+                if let Some(t) = timing.as_ref() {
+                    let _ = t.maybe_emit_summary();
                 }
             }
             player.stop();
@@ -556,7 +639,15 @@ fn resample_interleaved(
     Ok(output)
 }
 
+#[cfg(test)]
 fn decode_file(path: &Path) -> Result<(Vec<f32>, DecodedMeta), String> {
+    decode_file_timed(path, None)
+}
+
+fn decode_file_timed(
+    path: &Path,
+    timing: Option<&PlayTiming>,
+) -> Result<(Vec<f32>, DecodedMeta), String> {
     let file =
         File::open(path).map_err(|_| "could not open the downloaded audio file".to_owned())?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -590,6 +681,9 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, DecodedMeta), String> {
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|_| "Symphonia could not create an audio decoder".to_owned())?;
+    if let Some(t) = timing {
+        t.mark_decode_start();
+    }
     let mut sample_buffer: Option<SampleBuffer<f32>> = None;
     let mut samples = Vec::new();
     loop {
@@ -684,7 +778,13 @@ fn fill_f32(
     paused: &AtomicBool,
     volume: &AtomicU32,
     eq: &Arc<Mutex<Equalizer>>,
+    timing: Option<&PlayTiming>,
 ) {
+    if !paused.load(Ordering::Relaxed) {
+        if let Some(t) = timing {
+            t.mark_first_sample(BACKEND_NATIVE);
+        }
+    }
     let mut guard = eq.try_lock().ok();
     for sample in output {
         *sample = next_sample(samples, cursor, paused, volume, guard.as_deref_mut());
@@ -698,7 +798,13 @@ fn fill_i16(
     paused: &AtomicBool,
     volume: &AtomicU32,
     eq: &Arc<Mutex<Equalizer>>,
+    timing: Option<&PlayTiming>,
 ) {
+    if !paused.load(Ordering::Relaxed) {
+        if let Some(t) = timing {
+            t.mark_first_sample(BACKEND_NATIVE);
+        }
+    }
     let mut guard = eq.try_lock().ok();
     for sample in output {
         *sample = (next_sample(samples, cursor, paused, volume, guard.as_deref_mut())
@@ -714,7 +820,13 @@ fn fill_u16(
     paused: &AtomicBool,
     volume: &AtomicU32,
     eq: &Arc<Mutex<Equalizer>>,
+    timing: Option<&PlayTiming>,
 ) {
+    if !paused.load(Ordering::Relaxed) {
+        if let Some(t) = timing {
+            t.mark_first_sample(BACKEND_NATIVE);
+        }
+    }
     let mut guard = eq.try_lock().ok();
     for sample in output {
         *sample = ((next_sample(samples, cursor, paused, volume, guard.as_deref_mut())
@@ -782,6 +894,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &AtomicU32::new(1.0_f32.to_bits()),
                 &eq,
+                None,
             );
             buffer
         };
@@ -798,6 +911,7 @@ mod tests {
             &AtomicBool::new(false),
             &AtomicU32::new(0.5_f32.to_bits()),
             &flat,
+            None,
         );
         assert!(passthrough
             .iter()

@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 use url::Url;
 
+use crate::timing::{self, PlayTiming, SOURCE_YTDLP};
 use crate::track::Track;
 
 const YOUTUBE_PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -95,6 +96,14 @@ fn resolver_client() -> Result<&'static Client, String> {
 }
 
 pub fn download_track(track: &Track, directory: &Path) -> Result<PathBuf, String> {
+    download_track_timed(track, directory, None)
+}
+
+pub fn download_track_timed(
+    track: &Track,
+    directory: &Path,
+    timing: Option<&std::sync::Arc<PlayTiming>>,
+) -> Result<PathBuf, String> {
     validate_video_id(&track.video_id)?;
     prepare_directory(directory)?;
     let client = stream_client()?;
@@ -104,19 +113,42 @@ pub fn download_track(track: &Track, directory: &Path) -> Result<PathBuf, String
     if crate::auth::status().logged_in {
         for profile in NATIVE_PROFILES {
             if let Ok(Some(stream)) = resolve_native(resolver, &track.video_id, profile, &quality) {
-                if let Ok(path) = download_native(client, &stream, directory, &track.video_id) {
+                if let Some(t) = timing {
+                    t.mark_resolved(timing::source_from_profile(profile.name));
+                }
+                if let Ok(path) = download_native(
+                    client,
+                    &stream,
+                    directory,
+                    &track.video_id,
+                    timing.map(|t| t.as_ref()),
+                ) {
                     return Ok(path);
                 }
             }
         }
     }
-    download_ytdlp(&watch, directory, &track.video_id, &quality)
+    let path = download_ytdlp(&watch, directory, &track.video_id, &quality)?;
+    if let Some(t) = timing {
+        t.mark_resolved(SOURCE_YTDLP);
+        t.mark_first_byte();
+    }
+    Ok(path)
 }
 
 pub fn download_addon_url(
     raw_url: &str,
     directory: &Path,
     identity: &str,
+) -> Result<PathBuf, String> {
+    download_addon_url_timed(raw_url, directory, identity, None)
+}
+
+pub fn download_addon_url_timed(
+    raw_url: &str,
+    directory: &Path,
+    identity: &str,
+    timing: Option<&std::sync::Arc<PlayTiming>>,
 ) -> Result<PathBuf, String> {
     let url =
         Url::parse(raw_url).map_err(|_| "add-on returned an invalid stream URL".to_owned())?;
@@ -168,6 +200,11 @@ pub fn download_addon_url(
             .map_err(|_| "could not read the add-on stream".to_owned())?;
         if count == 0 {
             break;
+        }
+        if total == 0 {
+            if let Some(t) = timing {
+                t.mark_first_byte();
+            }
         }
         total += count as u64;
         if total > MAX_STREAM_BYTES {
@@ -334,6 +371,7 @@ fn download_native(
     stream: &ResolvedStream,
     directory: &Path,
     video: &str,
+    timing: Option<&PlayTiming>,
 ) -> Result<PathBuf, String> {
     let mut request = client
         .get(&stream.url)
@@ -359,10 +397,30 @@ fn download_native(
         .create_new(true)
         .open(&path)
         .map_err(|_| "could not create the temporary audio file".to_owned())?;
-    let Ok(written) = response.copy_to(&mut file) else {
-        let _ = fs::remove_file(&path);
-        return Err("could not save the resolved audio stream".into());
-    };
+    let mut written = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = match response.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err("could not save the resolved audio stream".into());
+            }
+        };
+        if written == 0 {
+            if let Some(t) = timing {
+                t.mark_first_byte();
+            }
+        }
+        written += count as u64;
+        if file.write_all(&buffer[..count]).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err("could not save the resolved audio stream".into());
+        }
+    }
     if expected_len.is_some_and(|len| written < len) {
         let _ = fs::remove_file(&path);
         return Err("resolved audio stream was truncated".into());
