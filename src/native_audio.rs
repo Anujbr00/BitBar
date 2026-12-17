@@ -20,7 +20,7 @@ use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
@@ -92,13 +92,27 @@ fn codec_labels(codec: AudioCodecId) -> (&'static str, &'static str) {
 }
 
 impl NativePlayer {
+    #[allow(dead_code)]
     pub fn open_timed(
         path: &Path,
         volume: u8,
         gains: [i8; 5],
         timing: Option<Arc<PlayTiming>>,
     ) -> Result<Self, String> {
-        let (decoded, meta) = decode_file_timed(path, timing.as_deref())?;
+        let file =
+            File::open(path).map_err(|_| "could not open the downloaded audio file".to_owned())?;
+        let ext = path.extension().and_then(|e| e.to_str());
+        Self::open_source_timed(Box::new(file), ext, volume, gains, timing)
+    }
+
+    pub fn open_source_timed(
+        source: Box<dyn MediaSource>,
+        hint_ext: Option<&str>,
+        volume: u8,
+        gains: [i8; 5],
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        let (decoded, meta) = decode_source_timed(source, hint_ext, timing.as_deref())?;
         if decoded.is_empty() {
             return Err("decoded audio file is empty".into());
         }
@@ -414,6 +428,14 @@ impl AtomicSnapshot {
     }
 }
 
+enum AudioInput {
+    File(std::path::PathBuf),
+    Source {
+        source: Box<dyn MediaSource>,
+        hint_ext: Option<&'static str>,
+    },
+}
+
 /// Sendable handle; the non-Send CPAL stream stays on the thread that created it.
 pub struct NativeAudioHandle {
     commands: std::sync::mpsc::Sender<AudioCommand>,
@@ -437,6 +459,7 @@ impl NativeAudioHandle {
         Self::start_mode_timed(path, volume, gains, false, timing)
     }
 
+    #[allow(dead_code)]
     pub fn start_paused(
         path: std::path::PathBuf,
         volume: u8,
@@ -454,8 +477,56 @@ impl NativeAudioHandle {
         Self::start_mode_timed(path, volume, gains, true, timing)
     }
 
+    pub fn start_stream_timed(
+        source: Box<dyn MediaSource>,
+        hint_ext: Option<&'static str>,
+        volume: u8,
+        gains: [i8; 5],
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        Self::start_input_mode_timed(
+            AudioInput::Source { source, hint_ext },
+            volume,
+            gains,
+            false,
+            timing,
+        )
+    }
+
+    pub fn start_stream_paused_timed(
+        source: Box<dyn MediaSource>,
+        hint_ext: Option<&'static str>,
+        volume: u8,
+        gains: [i8; 5],
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        Self::start_input_mode_timed(
+            AudioInput::Source { source, hint_ext },
+            volume,
+            gains,
+            true,
+            timing,
+        )
+    }
+
     fn start_mode_timed(
         path: std::path::PathBuf,
+        volume: u8,
+        gains: [i8; 5],
+        initial_paused: bool,
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Self, String> {
+        Self::start_input_mode_timed(
+            AudioInput::File(path),
+            volume,
+            gains,
+            initial_paused,
+            timing,
+        )
+    }
+
+    fn start_input_mode_timed(
+        input: AudioInput,
         volume: u8,
         gains: [i8; 5],
         initial_paused: bool,
@@ -466,7 +537,30 @@ impl NativeAudioHandle {
             Result<(AtomicSnapshot, crate::daemon::AudioPipelineInfo), String>,
         >(0);
         let worker = std::thread::spawn(move || {
-            let player = match NativePlayer::open_timed(&path, volume, gains, timing.clone()) {
+            let open_res = match input {
+                AudioInput::File(path) => {
+                    let file = match File::open(&path) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            let _ = ready_tx
+                                .send(Err("could not open the downloaded audio file".into()));
+                            return;
+                        }
+                    };
+                    let ext = path.extension().and_then(|e| e.to_str());
+                    NativePlayer::open_source_timed(
+                        Box::new(file),
+                        ext,
+                        volume,
+                        gains,
+                        timing.clone(),
+                    )
+                }
+                AudioInput::Source { source, hint_ext } => {
+                    NativePlayer::open_source_timed(source, hint_ext, volume, gains, timing.clone())
+                }
+            };
+            let player = match open_res {
                 Ok(player) => player,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
@@ -541,7 +635,7 @@ impl NativeAudioHandle {
             }
             player.stop();
         });
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(Ok((snapshot, pipeline))) => Ok(Self {
                 commands,
                 snapshot,
@@ -665,21 +759,23 @@ fn resample_interleaved(
 
 #[cfg(test)]
 fn decode_file(path: &Path) -> Result<(Vec<f32>, DecodedMeta), String> {
-    decode_file_timed(path, None)
-}
-
-fn decode_file_timed(
-    path: &Path,
-    timing: Option<&PlayTiming>,
-) -> Result<(Vec<f32>, DecodedMeta), String> {
     let file =
         File::open(path).map_err(|_| "could not open the downloaded audio file".to_owned())?;
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let ext = path.extension().and_then(|e| e.to_str());
+    decode_source_timed(Box::new(file), ext, None)
+}
+
+fn decode_source_timed(
+    media: Box<dyn MediaSource>,
+    hint_ext: Option<&str>,
+    timing: Option<&PlayTiming>,
+) -> Result<(Vec<f32>, DecodedMeta), String> {
+    let file_len = media.byte_len().unwrap_or(0);
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
+    if let Some(extension) = hint_ext {
         hint.with_extension(extension);
     }
-    let source = MediaSourceStream::new(Box::new(file), Default::default());
+    let source = MediaSourceStream::new(media, Default::default());
     let mut format = symphonia::default::get_probe()
         .probe(
             &hint,

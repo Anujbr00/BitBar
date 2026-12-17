@@ -6,13 +6,14 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+use crate::stream_source::{HttpStreamConfig, StreamingMediaSource, DEFAULT_PREFETCH_CHUNK_BYTES};
 use crate::timing::{self, PlayTiming, SOURCE_YTDLP};
 use crate::track::Track;
 
@@ -115,7 +116,9 @@ struct ResolvedStream {
     user_agent: String,
     origin: String,
     referer: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     visitor: Option<String>,
+    hint_ext: Option<&'static str>,
 }
 
 const URL_CACHE_CAPACITY: usize = 32;
@@ -386,17 +389,45 @@ fn resolve_stream_native(
     None
 }
 
-pub fn download_track(track: &Track, directory: &Path) -> Result<PathBuf, String> {
-    download_track_timed(track, directory, None)
+pub enum PreparedStream {
+    Streaming {
+        source: StreamingMediaSource,
+        hint_ext: Option<&'static str>,
+    },
+    File(PathBuf),
 }
 
-pub fn download_track_timed(
+fn open_resolved_stream(
+    client: &Client,
+    stream: &ResolvedStream,
+    timing: Option<&Arc<PlayTiming>>,
+    prefetch_limit_bytes: Option<u64>,
+) -> Result<StreamingMediaSource, String> {
+    let mut cfg = HttpStreamConfig::for_native(
+        stream.url.clone(),
+        stream.user_agent.clone(),
+        stream.origin.clone(),
+        stream.referer.clone(),
+        None,
+        timing.map(Arc::clone),
+    );
+    cfg.prefetch_limit_bytes = prefetch_limit_bytes;
+    StreamingMediaSource::open(client, cfg)
+}
+
+pub fn open_track_timed(
     track: &Track,
     directory: &Path,
-    timing: Option<&std::sync::Arc<PlayTiming>>,
-) -> Result<PathBuf, String> {
+    timing: Option<&Arc<PlayTiming>>,
+) -> Result<PreparedStream, String> {
+    if let Some(addon_url) = track.playback_url.as_deref().filter(|s| !s.is_empty()) {
+        let source = open_addon_stream_timed(addon_url, timing)?;
+        return Ok(PreparedStream::Streaming {
+            source,
+            hint_ext: None,
+        });
+    }
     validate_video_id(&track.video_id)?;
-    prepare_directory(directory)?;
     let client = stream_client()?;
     let resolver = resolver_client()?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
@@ -405,14 +436,11 @@ pub fn download_track_timed(
         if let Some(t) = timing {
             t.mark_resolved(timing::source_from_profile(cached_stream.profile_name));
         }
-        if let Ok(path) = download_native(
-            client,
-            &cached_stream,
-            directory,
-            &track.video_id,
-            timing.map(|t| t.as_ref()),
-        ) {
-            return Ok(path);
+        if let Ok(source) = open_resolved_stream(client, &cached_stream, timing, None) {
+            return Ok(PreparedStream::Streaming {
+                source,
+                hint_ext: cached_stream.hint_ext,
+            });
         }
         url_cache_invalidate(&track.video_id, &quality);
     }
@@ -421,38 +449,63 @@ pub fn download_track_timed(
         if let Some(t) = timing {
             t.mark_resolved(timing::source_from_profile(stream.profile_name));
         }
-        if let Ok(path) = download_native(
-            client,
-            &stream,
-            directory,
-            &track.video_id,
-            timing.map(|t| t.as_ref()),
-        ) {
-            return Ok(path);
+        if let Ok(source) = open_resolved_stream(client, &stream, timing, None) {
+            return Ok(PreparedStream::Streaming {
+                source,
+                hint_ext: stream.hint_ext,
+            });
         }
     }
+    prepare_directory(directory)?;
     let path = download_ytdlp(&watch, directory, &track.video_id, &quality)?;
     if let Some(t) = timing {
         t.mark_resolved(SOURCE_YTDLP);
         t.mark_first_byte();
     }
-    Ok(path)
+    Ok(PreparedStream::File(path))
 }
 
-pub fn download_addon_url(
-    raw_url: &str,
-    directory: &Path,
-    identity: &str,
-) -> Result<PathBuf, String> {
-    download_addon_url_timed(raw_url, directory, identity, None)
+pub fn prefetch_native_chunk(
+    video_id: &str,
+    quality: &str,
+) -> Result<(StreamingMediaSource, Option<&'static str>), String> {
+    validate_video_id(video_id)?;
+    let client = stream_client()?;
+    let resolver = resolver_client()?;
+    if let Some(cached_stream) = url_cache_get(video_id, quality) {
+        if let Ok(source) = open_resolved_stream(
+            client,
+            &cached_stream,
+            None,
+            Some(DEFAULT_PREFETCH_CHUNK_BYTES),
+        ) {
+            if source.wait_initial_chunk().is_ok() {
+                return Ok((source, cached_stream.hint_ext));
+            }
+        }
+        url_cache_invalidate(video_id, quality);
+    }
+    let stream = resolve_stream_native(resolver, video_id, quality)
+        .ok_or_else(|| "could not resolve upcoming track natively".to_owned())?;
+    let hint_ext = stream.hint_ext;
+    url_cache_put(video_id, quality, stream.clone());
+    let source = open_resolved_stream(client, &stream, None, Some(DEFAULT_PREFETCH_CHUNK_BYTES))?;
+    source.wait_initial_chunk()?;
+    Ok((source, hint_ext))
 }
 
-pub fn download_addon_url_timed(
+pub fn download_ytdlp_fallback(track: &Track, directory: &Path) -> Result<PathBuf, String> {
+    validate_video_id(&track.video_id)?;
+    prepare_directory(directory)?;
+    let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
+    let quality = crate::settings::Settings::load().quality;
+    download_ytdlp(&watch, directory, &track.video_id, &quality)
+}
+
+pub fn open_addon_stream_timed(
     raw_url: &str,
-    directory: &Path,
-    identity: &str,
-    timing: Option<&std::sync::Arc<PlayTiming>>,
-) -> Result<PathBuf, String> {
+    timing: Option<&Arc<PlayTiming>>,
+) -> Result<StreamingMediaSource, String> {
     let url =
         Url::parse(raw_url).map_err(|_| "add-on returned an invalid stream URL".to_owned())?;
     if !matches!(url.scheme(), "http" | "https") || url.username() != "" || url.password().is_some()
@@ -463,64 +516,30 @@ pub fn download_addon_url_timed(
     if path.ends_with(".mpd") || path.ends_with(".m3u8") {
         return Err("manifest streams are handed directly to the MPV fallback".into());
     }
-    prepare_directory(directory)?;
     let client = stream_client()?;
-    let mut response = client
-        .get(url)
-        .header("Accept", "*/*")
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-        )
-        .send()
-        .map_err(|_| "could not download the configured add-on stream".to_owned())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "add-on stream returned HTTP {}",
-            response.status().as_u16()
-        ));
-    }
-    const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_STREAM_BYTES)
-    {
-        return Err("add-on stream is larger than the native playback limit".into());
-    }
-    let output = unique_output_path(directory, identity, "addon");
+    let cfg = HttpStreamConfig::for_addon(raw_url.to_owned(), timing.map(Arc::clone));
+    StreamingMediaSource::open(client, cfg)
+}
+
+pub fn write_mpv_url_file(
+    raw_url: &str,
+    directory: &Path,
+    identity: &str,
+) -> Result<PathBuf, String> {
+    prepare_directory(directory)?;
+    let path = unique_output_path(directory, identity, "m3u");
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&output)
-        .map_err(|_| "could not create the temporary add-on audio file".to_owned())?;
-    crate::platform::set_private_file_permissions(&output)
-        .map_err(|_| "could not secure the temporary add-on audio file".to_owned())?;
-    let mut total = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = response
-            .read(&mut buffer)
-            .map_err(|_| "could not read the add-on stream".to_owned())?;
-        if count == 0 {
-            break;
-        }
-        if total == 0 {
-            if let Some(t) = timing {
-                t.mark_first_byte();
-            }
-        }
-        total += count as u64;
-        if total > MAX_STREAM_BYTES {
-            drop(file);
-            let _ = fs::remove_file(&output);
-            return Err("add-on stream is larger than the native playback limit".into());
-        }
-        file.write_all(&buffer[..count])
-            .map_err(|_| "could not save the add-on stream".to_owned())?;
-    }
+        .open(&path)
+        .map_err(|_| "could not create temporary MPV playlist".to_owned())?;
+    crate::platform::set_private_file_permissions(&path)
+        .map_err(|_| "could not secure temporary MPV playlist".to_owned())?;
+    writeln!(file, "#EXTM3U\n{raw_url}")
+        .map_err(|_| "could not write temporary MPV playlist".to_owned())?;
     file.flush()
-        .map_err(|_| "could not finish the add-on stream file".to_owned())?;
-    Ok(output)
+        .map_err(|_| "could not flush temporary MPV playlist".to_owned())?;
+    Ok(path)
 }
 
 fn prepare_directory(directory: &Path) -> Result<(), String> {
@@ -608,7 +627,7 @@ fn resolve_native_at(
     {
         return Ok(None);
     }
-    let Some(url) = choose_audio_url(&json, quality) else {
+    let Some((url, hint_ext)) = choose_audio_format(&json, quality) else {
         return Ok(None);
     };
     let parsed =
@@ -627,10 +646,16 @@ fn resolve_native_at(
         origin: "https://www.youtube.com".into(),
         referer: "https://www.youtube.com/".into(),
         visitor: visitor_out.or_else(|| visitor_in.map(str::to_owned)),
+        hint_ext,
     }))
 }
 
+#[cfg(test)]
 fn choose_audio_url(response: &Value, quality: &str) -> Option<String> {
+    choose_audio_format(response, quality).map(|(url, _)| url)
+}
+
+fn choose_audio_format(response: &Value, quality: &str) -> Option<(String, Option<&'static str>)> {
     let streaming = response.get("streamingData")?;
     let rank = |format: &Value| -> u64 {
         let itag = format.get("itag").and_then(Value::as_u64).unwrap_or(0);
@@ -676,75 +701,20 @@ fn choose_audio_url(response: &Value, quality: &str) -> Option<String> {
         "low" => formats.sort_by(|a, b| bitrate(b).cmp(&bitrate(a)).then(rank(a).cmp(&rank(b)))),
         _ => formats.sort_by(|a, b| rank(a).cmp(&rank(b)).then(bitrate(a).cmp(&bitrate(b)))),
     }
-    formats
-        .last()
-        .and_then(|format| format.get("url").and_then(Value::as_str).map(str::to_owned))
-}
-
-fn download_native(
-    client: &Client,
-    stream: &ResolvedStream,
-    directory: &Path,
-    video: &str,
-    timing: Option<&PlayTiming>,
-) -> Result<PathBuf, String> {
-    let mut request = client
-        .get(&stream.url)
-        .header("User-Agent", &stream.user_agent)
-        .header("Origin", &stream.origin)
-        .header("Referer", &stream.referer);
-    if let Some(visitor) = &stream.visitor {
-        request = request.header("X-Goog-Visitor-Id", visitor);
-    }
-    let mut response = request
-        .send()
-        .map_err(|_| "could not fetch the resolved audio stream".to_owned())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "resolved audio stream returned HTTP {}",
-            response.status().as_u16()
-        ));
-    }
-    let expected_len = response.content_length();
-    let path = unique_output_path(directory, video, "native");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|_| "could not create the temporary audio file".to_owned())?;
-    let mut written = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = match response.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                return Err("could not save the resolved audio stream".into());
-            }
-        };
-        if written == 0 {
-            if let Some(t) = timing {
-                t.mark_first_byte();
-            }
-        }
-        written += count as u64;
-        if file.write_all(&buffer[..count]).is_err() {
-            drop(file);
-            let _ = fs::remove_file(&path);
-            return Err("could not save the resolved audio stream".into());
-        }
-    }
-    if expected_len.is_some_and(|len| written < len) {
-        let _ = fs::remove_file(&path);
-        return Err("resolved audio stream was truncated".into());
-    }
-    file.flush()
-        .map_err(|_| "could not finish the temporary audio file".to_owned())?;
-    crate::platform::set_private_file_permissions(&path)
-        .map_err(|_| "could not secure the temporary audio file".to_owned())?;
-    Ok(path)
+    let chosen = formats.last()?;
+    let url = chosen.get("url").and_then(Value::as_str)?.to_owned();
+    let mime = chosen
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let hint_ext = if mime.contains("audio/mp4") {
+        Some("m4a")
+    } else if mime.contains("audio/webm") {
+        Some("webm")
+    } else {
+        None
+    };
+    Some((url, hint_ext))
 }
 
 fn download_ytdlp(
@@ -868,8 +838,81 @@ fn cleanup_prefix(directory: &Path, prefix: &str) {
 }
 
 #[cfg(test)]
+pub fn live_fetch_m4a_and_webm_for_test(
+    video_id: &str,
+) -> Result<Vec<(&'static str, crate::stream_source::HttpStreamConfig)>, String> {
+    let resolver = resolver_client()?;
+    let visitor = fetch_visitor_data(resolver);
+    let profile = &NATIVE_PROFILES[0];
+    let mut client_context = json!({
+        "clientName": profile.name,
+        "clientVersion": profile.version,
+        "userAgent": profile.user_agent,
+        "hl": "en",
+        "gl": "US",
+        "osName": profile.os_name,
+        "osVersion": profile.os_version,
+        "deviceMake": profile.make,
+        "deviceModel": profile.model,
+    });
+    if let Some(ref v) = visitor {
+        client_context["visitorData"] = Value::String(v.clone());
+    }
+    let body = json!({
+        "context": { "client": client_context, "user": {} },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let mut req = resolver
+        .post(YOUTUBE_PLAYER)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", profile.user_agent)
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header("X-YouTube-Client-Name", profile.client_id)
+        .header("X-YouTube-Client-Version", profile.version);
+    if let Some(ref v) = visitor {
+        req = req.header("X-Goog-Visitor-Id", v);
+    }
+    let response = req
+        .json(&body)
+        .send()
+        .map_err(|_| "InnerTube test request failed".to_owned())?;
+    let json: Value = response
+        .json()
+        .map_err(|_| "Invalid InnerTube JSON".to_owned())?;
+    let formats = json
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .ok_or("no adaptiveFormats")?;
+    let mut out = Vec::new();
+    for (itag, label) in [(140_u64, "DASH_M4A_140"), (251_u64, "DASH_WEBM_251")] {
+        if let Some(url) = formats
+            .iter()
+            .find(|f| f.get("itag").and_then(Value::as_u64) == Some(itag))
+            .and_then(|f| f.get("url").and_then(Value::as_str))
+        {
+            out.push((
+                label,
+                crate::stream_source::HttpStreamConfig::for_native(
+                    url.to_owned(),
+                    profile.user_agent.to_owned(),
+                    "https://www.youtube.com".to_owned(),
+                    "https://www.youtube.com/".to_owned(),
+                    visitor.clone(),
+                    None,
+                ),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn selects_ranked_direct_audio_url_and_ignores_cipher_without_decoder() {
@@ -916,7 +959,7 @@ mod tests {
 
     #[test]
     fn unauthenticated_native_resolver_uses_visitor_data_without_cookie() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1002,6 +1045,7 @@ mod tests {
             origin: "https://www.youtube.com".into(),
             referer: "https://www.youtube.com/".into(),
             visitor: None,
+            hint_ext: Some("m4a"),
         };
         for i in 0..URL_CACHE_CAPACITY {
             cache.put(

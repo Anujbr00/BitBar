@@ -2,6 +2,8 @@ use crate::addon;
 use crate::ipc::{self, Listener, Stream};
 use crate::mpv::{Mpv, PlaybackEnd, PlaybackState};
 use crate::native_audio::NativeAudioHandle;
+use crate::stream::PreparedStream;
+use crate::stream_source::StreamingMediaSource;
 use crate::timing::{PlayTiming, BACKEND_MPV, SOURCE_ADDON, SOURCE_CACHE};
 use crate::track::Track;
 use crate::{auth, playlist, search, settings, stream};
@@ -236,7 +238,7 @@ pub struct DaemonState {
     played_history: Vec<String>,
     autoplay_fetching: bool,
     pipeline: String,
-    prefetched: Option<(String, PathBuf)>,
+    prefetched: Option<(String, StreamingMediaSource, Option<&'static str>)>,
     prefetching_video: Option<String>,
     scrobble_tracker: Option<ScrobbleTracker>,
     shutting_down: bool,
@@ -363,19 +365,22 @@ impl DaemonState {
     }
 
     fn clear_prefetched(&mut self) {
-        if let Some((_, path)) = self.prefetched.take() {
-            let _ = fs::remove_file(path);
-        }
+        self.prefetched = None;
         self.prefetching_video = None;
     }
 
-    fn take_prefetched(&mut self, video_id: &str) -> Option<PathBuf> {
+    fn take_prefetched(
+        &mut self,
+        video_id: &str,
+    ) -> Option<(StreamingMediaSource, Option<&'static str>)> {
         let matches = self
             .prefetched
             .as_ref()
-            .is_some_and(|(id, path)| id == video_id && path.is_file());
+            .is_some_and(|(id, _, _)| id == video_id);
         if matches {
-            self.prefetched.take().map(|(_, path)| path)
+            self.prefetched
+                .take()
+                .map(|(_, source, hint_ext)| (source, hint_ext))
         } else {
             None
         }
@@ -400,7 +405,7 @@ impl DaemonState {
         if self
             .prefetched
             .as_ref()
-            .is_some_and(|(id, path)| id == &next_track.video_id && path.is_file())
+            .is_some_and(|(id, _, _)| id == &next_track.video_id)
         {
             return;
         }
@@ -411,28 +416,18 @@ impl DaemonState {
         self.prefetching_video = Some(next_track.video_id.clone());
         let quality = self.settings.quality.clone();
         stream::request_prefetch_resolve(&next_track.video_id, &quality);
-        let directory = self.runtime_dir.join("streams");
         thread::spawn(move || {
-            let file = stream::download_track(&next_track, &directory).ok();
+            let chunk = stream::prefetch_native_chunk(&next_track.video_id, &quality).ok();
             let Some(arc) = weak.upgrade() else {
-                if let Some(path) = file {
-                    let _ = fs::remove_file(path);
-                }
                 return;
             };
             let Ok(mut state) = arc.lock() else {
-                if let Some(path) = file {
-                    let _ = fs::remove_file(path);
-                }
                 return;
             };
             if state.prefetching_video.as_deref() == Some(next_track.video_id.as_str()) {
                 state.prefetching_video = None;
             }
             if state.shutting_down {
-                if let Some(path) = file {
-                    let _ = fs::remove_file(path);
-                }
                 return;
             }
             let still_next = state
@@ -441,13 +436,9 @@ impl DaemonState {
                 .and_then(|idx| state.queue.get(idx))
                 .is_some_and(|t| t.video_id == next_track.video_id);
             if still_next {
-                if let Some(path) = file {
-                    if let Some((_, old)) = state.prefetched.replace((next_track.video_id, path)) {
-                        let _ = fs::remove_file(old);
-                    }
+                if let Some((source, hint_ext)) = chunk {
+                    state.prefetched = Some((next_track.video_id, source, hint_ext));
                 }
-            } else if let Some(path) = file {
-                let _ = fs::remove_file(path);
             }
         });
     }
@@ -469,7 +460,7 @@ impl DaemonState {
         let generation = self.play_generation;
         let cached = self.take_prefetched(&track.video_id);
         self.pipeline = if cached.is_some() {
-            "Starting cached track…".into()
+            "Starting prefetched stream…".into()
         } else {
             "Resolving YouTube Music…".into()
         };
@@ -481,37 +472,27 @@ impl DaemonState {
         let timing = PlayTiming::new(&track.video_id);
         thread::spawn(move || {
             let mut active_track = track.clone();
-            let file = match cached {
-                Some(path) => {
+            let prepared = match cached {
+                Some((source, hint_ext)) => {
                     timing.mark_resolved(SOURCE_CACHE);
                     timing.mark_first_byte();
-                    path
+                    source.resume_full_stream(Some(timing.clone()));
+                    PreparedStream::Streaming { source, hint_ext }
                 }
-                None => {
-                    match stream::download_track_timed(&active_track, &directory, Some(&timing)) {
-                        Ok(path) => path,
-                        Err(yt_error) => {
-                            if active_track.source == "ytmusic" {
-                                if let Some(upgrade) = addon::try_upgrade(&active_track) {
-                                    let url = upgrade.track.playback_url();
-                                    timing.mark_resolved(SOURCE_ADDON);
-                                    if let Ok(addon_file) = stream::download_addon_url_timed(
-                                        &url,
-                                        &directory,
-                                        &upgrade.track.video_id,
-                                        Some(&timing),
-                                    ) {
-                                        active_track = upgrade.track;
-                                        addon_file
-                                    } else {
-                                        set_async_load_error(
-                                            &weak,
-                                            generation,
-                                            index,
-                                            &track.video_id,
-                                            yt_error,
-                                        );
-                                        return;
+                None => match stream::open_track_timed(&active_track, &directory, Some(&timing)) {
+                    Ok(stream) => stream,
+                    Err(yt_error) => {
+                        if active_track.source == "ytmusic" {
+                            if let Some(upgrade) = addon::try_upgrade(&active_track) {
+                                let url = upgrade.track.playback_url();
+                                timing.mark_resolved(SOURCE_ADDON);
+                                if let Ok(addon_src) =
+                                    stream::open_addon_stream_timed(&url, Some(&timing))
+                                {
+                                    active_track = upgrade.track;
+                                    PreparedStream::Streaming {
+                                        source: addon_src,
+                                        hint_ext: None,
                                     }
                                 } else {
                                     set_async_load_error(
@@ -533,27 +514,57 @@ impl DaemonState {
                                 );
                                 return;
                             }
+                        } else {
+                            set_async_load_error(
+                                &weak,
+                                generation,
+                                index,
+                                &track.video_id,
+                                yt_error,
+                            );
+                            return;
                         }
                     }
-                }
+                },
             };
             if !is_generation_active(&weak, generation, index, &track.video_id) {
-                let _ = fs::remove_file(&file);
+                if let PreparedStream::File(path) = prepared {
+                    let _ = fs::remove_file(&path);
+                }
                 return;
             }
             update_pipeline(&weak, generation, "Decoding audio…");
-            let native_result = NativeAudioHandle::start_paused_timed(
-                file.clone(),
-                volume,
-                eq_gains,
-                Some(timing.clone()),
-            );
+            let (native_result, fallback_file) = match prepared {
+                PreparedStream::Streaming { source, hint_ext } => (
+                    NativeAudioHandle::start_stream_paused_timed(
+                        Box::new(source),
+                        hint_ext,
+                        volume,
+                        eq_gains,
+                        Some(timing.clone()),
+                    ),
+                    None,
+                ),
+                PreparedStream::File(path) => (
+                    NativeAudioHandle::start_paused_timed(
+                        path.clone(),
+                        volume,
+                        eq_gains,
+                        Some(timing.clone()),
+                    ),
+                    Some(path),
+                ),
+            };
             let Some(arc) = weak.upgrade() else {
-                let _ = fs::remove_file(&file);
+                if let Some(path) = fallback_file {
+                    let _ = fs::remove_file(&path);
+                }
                 return;
             };
             let Ok(mut state) = arc.lock() else {
-                let _ = fs::remove_file(&file);
+                if let Some(path) = fallback_file {
+                    let _ = fs::remove_file(&path);
+                }
                 return;
             };
             let valid = !state.shutting_down
@@ -563,13 +574,17 @@ impl DaemonState {
                     .current()
                     .is_some_and(|t| t.video_id == track.video_id);
             if !valid {
-                let _ = fs::remove_file(&file);
+                if let Some(path) = fallback_file {
+                    let _ = fs::remove_file(&path);
+                }
                 return;
             }
-            match native_result {
+            let committed_file = match native_result {
                 Ok(handle) => {
                     if handle.seek_to_sync(0.0, false).is_err() {
-                        let _ = fs::remove_file(&file);
+                        if let Some(path) = fallback_file {
+                            let _ = fs::remove_file(&path);
+                        }
                         state.pipeline.clear();
                         state.backend_reason = "Could not start native audio".into();
                         state.notify_mpris();
@@ -577,22 +592,40 @@ impl DaemonState {
                     }
                     state.player = Some(AudioBackend::Native(handle));
                     state.backend_reason.clear();
+                    fallback_file
                 }
                 Err(native_error) => {
-                    let file_path = file.to_string_lossy().into_owned();
+                    let mpv_file = match fallback_file {
+                        Some(path) => path,
+                        None => match stream::download_ytdlp_fallback(&active_track, &directory) {
+                            Ok(path) => path,
+                            Err(fallback_err) => {
+                                state.pipeline.clear();
+                                state.backend_reason = format!(
+                                    "native Symphonia/CPAL failed and fallback failed: {fallback_err}; native error: {native_error}"
+                                );
+                                state.notify_mpris();
+                                return;
+                            }
+                        },
+                    };
+                    let file_path = mpv_file.to_string_lossy().into_owned();
                     if let Err(mpv_error) = state.load_with_mpv(&file_path) {
-                        let _ = fs::remove_file(&file);
+                        let _ = fs::remove_file(&mpv_file);
                         state.pipeline.clear();
-                        state.backend_reason = format!("native Symphonia/CPAL failed and MPV fallback failed: {mpv_error}; native error: {native_error}");
+                        state.backend_reason = format!(
+                            "native Symphonia/CPAL failed and MPV fallback failed: {mpv_error}; native error: {native_error}"
+                        );
                         state.notify_mpris();
                         return;
                     }
                     timing.mark_first_sample(BACKEND_MPV);
                     timing.emit_summary();
                     state.backend_reason = native_error;
+                    Some(mpv_file)
                 }
-            }
-            state.commit_track(index, active_track.clone(), Some(file));
+            };
+            state.commit_track(index, active_track.clone(), committed_file);
             state.record_played(&active_track.video_id);
             let check_addon = has_addons && active_track.source == "ytmusic";
             state.pipeline = if check_addon {
@@ -631,13 +664,14 @@ impl DaemonState {
         let generation = self.play_generation;
         let directory = self.runtime_dir.join("streams");
         let timing = PlayTiming::new(&track.video_id);
-        let file = if let Some(cached) = self.take_prefetched(&track.video_id) {
+        let prepared = if let Some((source, hint_ext)) = self.take_prefetched(&track.video_id) {
             timing.mark_resolved(SOURCE_CACHE);
             timing.mark_first_byte();
-            cached
+            source.resume_full_stream(Some(timing.clone()));
+            PreparedStream::Streaming { source, hint_ext }
         } else {
-            match stream::download_track_timed(&track, &directory, Some(&timing)) {
-                Ok(file) => file,
+            match stream::open_track_timed(&track, &directory, Some(&timing)) {
+                Ok(stream) => stream,
                 Err(yt_error) => {
                     if track.source == "ytmusic" {
                         if let Some(upgrade) = addon::try_upgrade(&track) {
@@ -658,8 +692,9 @@ impl DaemonState {
                 }
             }
         };
-        self.load_download(&file, Some(timing))?;
-        self.commit_track(index, track.clone(), Some(file));
+        let committed_file =
+            self.load_prepared_track(&track, &directory, prepared, Some(timing))?;
+        self.commit_track(index, track.clone(), committed_file);
         self.record_played(&track.video_id);
         let check_addon = track.source == "ytmusic" && addon::has_addons();
         self.pipeline = if check_addon {
@@ -695,18 +730,72 @@ impl DaemonState {
         if let Some(t) = timing {
             t.mark_resolved(SOURCE_ADDON);
         }
-        if let Ok(file) = stream::download_addon_url_timed(&url, directory, &track.video_id, timing)
-        {
-            self.load_download(&file, timing.cloned())?;
-            Ok(Some(file))
-        } else {
-            self.load_with_mpv(&url)?;
-            if let Some(t) = timing {
-                t.mark_first_sample(BACKEND_MPV);
-                t.emit_summary();
+        if let Ok(source) = stream::open_addon_stream_timed(&url, timing) {
+            if let Ok(player) = NativeAudioHandle::start_stream_timed(
+                Box::new(source),
+                None,
+                self.volume,
+                self.settings.eq_gains,
+                timing.cloned(),
+            ) {
+                self.player = Some(AudioBackend::Native(player));
+                self.backend_reason.clear();
+                return Ok(None);
             }
-            self.backend_reason = "add-on stream opened directly by MPV".into();
-            Ok(None)
+        }
+        let playlist_file = stream::write_mpv_url_file(&url, directory, &track.video_id)?;
+        let playlist_str = playlist_file.to_string_lossy().into_owned();
+        self.load_with_mpv(&playlist_str).inspect_err(|_| {
+            let _ = fs::remove_file(&playlist_file);
+        })?;
+        if let Some(t) = timing {
+            t.mark_first_sample(BACKEND_MPV);
+            t.emit_summary();
+        }
+        self.backend_reason = "add-on stream opened directly by MPV".into();
+        Ok(Some(playlist_file))
+    }
+
+    fn load_prepared_track(
+        &mut self,
+        track: &Track,
+        directory: &Path,
+        prepared: PreparedStream,
+        timing: Option<Arc<PlayTiming>>,
+    ) -> Result<Option<PathBuf>, String> {
+        match prepared {
+            PreparedStream::Streaming { source, hint_ext } => {
+                match NativeAudioHandle::start_stream_timed(
+                    Box::new(source),
+                    hint_ext,
+                    self.volume,
+                    self.settings.eq_gains,
+                    timing.clone(),
+                ) {
+                    Ok(player) => {
+                        self.player = Some(AudioBackend::Native(player));
+                        self.backend_reason.clear();
+                        Ok(None)
+                    }
+                    Err(native_error) => {
+                        let fallback_path = stream::download_ytdlp_fallback(track, directory)?;
+                        let file_str = fallback_path.to_string_lossy().into_owned();
+                        self.load_with_mpv(&file_str).inspect_err(|_| {
+                            let _ = fs::remove_file(&fallback_path);
+                        })?;
+                        if let Some(t) = timing {
+                            t.mark_first_sample(BACKEND_MPV);
+                            t.emit_summary();
+                        }
+                        self.backend_reason = native_error;
+                        Ok(Some(fallback_path))
+                    }
+                }
+            }
+            PreparedStream::File(file) => {
+                self.load_download(&file, timing)?;
+                Ok(Some(file))
+            }
         }
     }
 
@@ -1713,13 +1802,18 @@ fn spawn_lossless_upgrade(
         };
         update_pipeline(&weak, generation, &loading_label);
         let url = upgrade.track.playback_url();
-        match stream::download_addon_url(&url, &directory, &upgrade.track.video_id) {
-            Ok(addon_file) => {
+        match stream::open_addon_stream_timed(&url, None) {
+            Ok(addon_source) => {
                 if !is_generation_active(&weak, generation, index, &track.video_id) {
-                    let _ = fs::remove_file(&addon_file);
                     return;
                 }
-                match NativeAudioHandle::start_paused(addon_file.clone(), volume, eq_gains) {
+                match NativeAudioHandle::start_stream_paused_timed(
+                    Box::new(addon_source),
+                    None,
+                    volume,
+                    eq_gains,
+                    None,
+                ) {
                     Ok(handle) => {
                         let addon_dur = handle.duration_secs();
                         let label = pipeline_label_for(&upgrade.track);
@@ -1740,18 +1834,23 @@ fn spawn_lossless_upgrade(
                                 state.player = Some(AudioBackend::Native(handle));
                                 state.backend_reason.clear();
                                 state.pipeline = label;
-                                state.commit_track(index, upgrade.track, Some(addon_file.clone()));
+                                state.commit_track(index, upgrade.track, None);
                                 state.notify_mpris();
                                 true
                             },
                         );
                         if !swapped {
-                            let _ = fs::remove_file(&addon_file);
                             update_pipeline(&weak, generation, "YouTube Music");
                         }
                     }
                     Err(native_error) => {
-                        let file_path = addon_file.to_string_lossy().into_owned();
+                        let Ok(playlist_file) =
+                            stream::write_mpv_url_file(&url, &directory, &upgrade.track.video_id)
+                        else {
+                            update_pipeline(&weak, generation, "YouTube Music");
+                            return;
+                        };
+                        let file_path = playlist_file.to_string_lossy().into_owned();
                         if !swap_to_mpv_upgrade(
                             &weak,
                             MpvUpgrade {
@@ -1760,35 +1859,38 @@ fn spawn_lossless_upgrade(
                                 video_id: &track.video_id,
                                 upgrade_track: upgrade.track,
                                 source: &file_path,
-                                stream_file: Some(addon_file.clone()),
+                                stream_file: Some(playlist_file.clone()),
                                 reason: native_error,
                             },
                         ) {
-                            let _ = fs::remove_file(&addon_file);
+                            let _ = fs::remove_file(&playlist_file);
                             update_pipeline(&weak, generation, "YouTube Music");
                         }
                     }
                 }
             }
             Err(_) => {
-                // Manifest streams (.m3u8/.mpd) cannot be downloaded directly; hand off to MPV at current timestamp.
-                let lower = url.to_ascii_lowercase();
-                if lower.ends_with(".m3u8") || lower.ends_with(".mpd") {
-                    if !swap_to_mpv_upgrade(
-                        &weak,
-                        MpvUpgrade {
-                            generation,
-                            index,
-                            video_id: &track.video_id,
-                            upgrade_track: upgrade.track,
-                            source: &url,
-                            stream_file: None,
-                            reason: "add-on stream opened directly by MPV".into(),
-                        },
-                    ) {
-                        update_pipeline(&weak, generation, "YouTube Music");
-                    }
-                } else {
+                // Manifest streams (.m3u8/.mpd) or unstreamable URLs hand off to MPV via a 0600 playlist file.
+                let Ok(playlist_file) =
+                    stream::write_mpv_url_file(&url, &directory, &upgrade.track.video_id)
+                else {
+                    update_pipeline(&weak, generation, "YouTube Music");
+                    return;
+                };
+                let playlist_path = playlist_file.to_string_lossy().into_owned();
+                if !swap_to_mpv_upgrade(
+                    &weak,
+                    MpvUpgrade {
+                        generation,
+                        index,
+                        video_id: &track.video_id,
+                        upgrade_track: upgrade.track,
+                        source: &playlist_path,
+                        stream_file: Some(playlist_file.clone()),
+                        reason: "add-on stream opened directly by MPV".into(),
+                    },
+                ) {
+                    let _ = fs::remove_file(&playlist_file);
                     update_pipeline(&weak, generation, "YouTube Music");
                 }
             }

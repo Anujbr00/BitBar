@@ -24,6 +24,7 @@ mod scrobble;
 mod search;
 mod settings;
 mod stream;
+mod stream_source;
 mod timing;
 mod tls;
 mod track;
