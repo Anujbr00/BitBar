@@ -1955,28 +1955,61 @@ fn spawn_lossless_upgrade(params: LosslessUpgradeParams) {
                     Ok(handle) => {
                         let addon_dur = handle.duration_secs();
                         let label = pipeline_label_for(&upgrade.track);
-                        let swapped = with_active_upgrade(
+                        let mut initial_pos = None;
+                        let dur_ok = with_active_upgrade(
                             &weak,
                             generation,
                             index,
                             &track.video_id,
-                            |state, pos, current_dur, was_paused| {
+                            |_state, pos, current_dur, _was_paused| {
                                 if addon_dur < 10.0
                                     || (current_dur > 0.0 && (addon_dur - current_dur).abs() > 8.0)
                                 {
                                     return false;
                                 }
-                                if handle.seek_to_sync(pos, was_paused).is_err() {
-                                    return false;
-                                }
-                                state.player = Some(AudioBackend::Native(handle));
-                                state.backend_reason.clear();
-                                state.pipeline = label;
-                                state.commit_track(index, upgrade.track, None);
-                                state.notify_mpris();
+                                initial_pos = Some(pos);
                                 true
                             },
                         );
+                        // Warm the FLAC/lossless seek range outside DaemonState so IPC stays responsive
+                        // and slow/unseekable streams abort without touching active playback.
+                        let pre_seek_ok = if dur_ok {
+                            handle
+                                .stage_seek_sync(
+                                    initial_pos.unwrap_or(0.0),
+                                    std::time::Duration::from_secs(12),
+                                )
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        let swapped = if pre_seek_ok {
+                            with_active_upgrade(
+                                &weak,
+                                generation,
+                                index,
+                                &track.video_id,
+                                |state, pos, current_dur, was_paused| {
+                                    if addon_dur < 10.0
+                                        || (current_dur > 0.0
+                                            && (addon_dur - current_dur).abs() > 8.0)
+                                    {
+                                        return false;
+                                    }
+                                    if handle.seek_to_sync(pos, was_paused).is_err() {
+                                        return false;
+                                    }
+                                    state.player = Some(AudioBackend::Native(handle));
+                                    state.backend_reason.clear();
+                                    state.pipeline = label;
+                                    state.commit_track(index, upgrade.track, None);
+                                    state.notify_mpris();
+                                    true
+                                },
+                            )
+                        } else {
+                            false
+                        };
                         if !swapped {
                             update_pipeline(&weak, generation, "YouTube Music");
                         }

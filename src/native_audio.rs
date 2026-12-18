@@ -847,7 +847,17 @@ enum AudioCommand {
     Volume(f64),
     SeekRelative(f64),
     SeekAbsolute(f64),
-    SeekTo(f64, bool, std::sync::mpsc::SyncSender<Result<(), String>>),
+    StageSeek(
+        f64,
+        Arc<AtomicBool>,
+        std::sync::mpsc::SyncSender<Result<(), String>>,
+    ),
+    SeekTo(
+        f64,
+        bool,
+        Arc<AtomicBool>,
+        std::sync::mpsc::SyncSender<Result<(), String>>,
+    ),
     Eq([i8; 5]),
     Stop,
 }
@@ -1040,12 +1050,32 @@ impl NativeAudioHandle {
         self.pipeline.clone()
     }
 
-    pub fn seek_to_sync(&self, seconds: f64, paused: bool) -> Result<(), String> {
+    pub fn stage_seek_sync(
+        &self,
+        seconds: f64,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let mut guard = SeekCancelGuard::new(Arc::clone(&abandoned));
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
-        self.send(AudioCommand::SeekTo(seconds, paused, ack_tx))?;
-        ack_rx
-            .recv_timeout(std::time::Duration::from_secs(4))
-            .map_err(|_| "native audio seek timed out".to_owned())?
+        self.send(AudioCommand::StageSeek(seconds, abandoned, ack_tx))?;
+        let res = ack_rx
+            .recv_timeout(timeout)
+            .map_err(|_| "native audio seek timed out".to_owned())?;
+        guard.disarm();
+        res
+    }
+
+    pub fn seek_to_sync(&self, seconds: f64, paused: bool) -> Result<(), String> {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let mut guard = SeekCancelGuard::new(Arc::clone(&abandoned));
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        self.send(AudioCommand::SeekTo(seconds, paused, abandoned, ack_tx))?;
+        let res = ack_rx
+            .recv_timeout(std::time::Duration::from_secs(6))
+            .map_err(|_| "native audio seek timed out".to_owned())?;
+        guard.disarm();
+        res
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -1131,7 +1161,7 @@ fn open_symphonia_decoder(
             FormatOptions::default(),
             MetadataOptions::default(),
         )
-        .map_err(|_| "Symphonia could not identify the audio format".to_owned())?;
+        .map_err(|err| format!("Symphonia could not identify the audio format ({err})"))?;
     let track = format
         .default_track(TrackType::Audio)
         .ok_or_else(|| "audio file has no audio track".to_owned())?;
@@ -1254,6 +1284,29 @@ enum CmdOutcome {
     Stop,
 }
 
+struct SeekCancelGuard {
+    flag: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl SeekCancelGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SeekCancelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 enum DecodeStepResult {
     Ok,
     Sought,
@@ -1324,11 +1377,21 @@ impl DecodeLoopCtx {
             AudioCommand::SeekRelative(seconds) => {
                 let cur = self.counters.read_state(&self.engine.volume).position;
                 let was_paused = self.counters.paused.load(Ordering::Relaxed);
-                self.perform_seek((cur + seconds).max(0.0), was_paused).0
+                self.perform_seek((cur + seconds).max(0.0), was_paused, true, None)
+                    .0
             }
-            AudioCommand::SeekAbsolute(seconds) => self.perform_seek(seconds.max(0.0), false).0,
-            AudioCommand::SeekTo(seconds, paused, ack) => {
-                let (outcome, res) = self.perform_seek(seconds.max(0.0), paused);
+            AudioCommand::SeekAbsolute(seconds) => {
+                self.perform_seek(seconds.max(0.0), false, true, None).0
+            }
+            AudioCommand::StageSeek(seconds, abandoned, ack) => {
+                let (outcome, res) =
+                    self.perform_seek(seconds.max(0.0), true, false, Some(&abandoned));
+                let _ = ack.send(res);
+                outcome
+            }
+            AudioCommand::SeekTo(seconds, paused, abandoned, ack) => {
+                let (outcome, res) =
+                    self.perform_seek(seconds.max(0.0), paused, true, Some(&abandoned));
                 let _ = ack.send(res);
                 outcome
             }
@@ -1336,7 +1399,13 @@ impl DecodeLoopCtx {
         }
     }
 
-    fn perform_seek(&mut self, seconds: f64, paused: bool) -> (CmdOutcome, Result<(), String>) {
+    fn perform_seek(
+        &mut self,
+        seconds: f64,
+        paused: bool,
+        install: bool,
+        abandoned: Option<&AtomicBool>,
+    ) -> (CmdOutcome, Result<(), String>) {
         let samples_per_second = self.sample_rate_out as usize * self.channels_out;
         let current_cursor = self.counters.cursor_samples.load(Ordering::Relaxed);
         // Fast path: unpausing/starting right at byte 0 without throwing away pre-buffered ring!
@@ -1344,9 +1413,14 @@ impl DecodeLoopCtx {
             && current_cursor <= self.channels_out * 64
             && (!self.hit_eof || self.token == 0)
         {
+            if abandoned.is_some_and(|a| a.load(Ordering::Acquire)) {
+                return (CmdOutcome::Stop, Err("native audio seek canceled".into()));
+            }
             self.counters.paused.store(paused, Ordering::Release);
-            self.ensure_installed(None);
-            let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
+            if install {
+                self.ensure_installed(None);
+                let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
+            }
             return (CmdOutcome::Continue, Ok(()));
         }
         let whole_secs = seconds.floor() as i64;
@@ -1365,13 +1439,16 @@ impl DecodeLoopCtx {
             )
             .is_err()
         {
-            if self.token == 0 {
+            if self.token == 0 || !install {
                 // Keep any active track undisturbed when a staged seek fails.
                 return (CmdOutcome::Continue, Err("native audio seek failed".into()));
             }
             self.counters.paused.store(paused, Ordering::Release);
             let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
             return (CmdOutcome::Continue, Ok(()));
+        }
+        if abandoned.is_some_and(|a| a.load(Ordering::Acquire)) {
+            return (CmdOutcome::Stop, Err("native audio seek canceled".into()));
         }
         self.decoder.reset();
         self.resampler.reset();
@@ -1395,8 +1472,10 @@ impl DecodeLoopCtx {
             counters: Arc::clone(&self.counters),
         });
         self.current_source = Arc::clone(&next_source);
-        self.ensure_installed(Some(next_source));
-        let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
+        if install {
+            self.ensure_installed(Some(next_source));
+            let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
+        }
         (CmdOutcome::Sought, Ok(()))
     }
 }
