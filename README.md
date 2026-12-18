@@ -267,16 +267,18 @@ The daemon starts on demand when you play, queue, or change a track. `bitbar sta
 
 ## Resource usage
 
-Measured locally with `bitbar 0.1.8` on Linux/Wayland (`Hyprland`, `Intel Core i5-8350U @ 1.70GHz`, RSS/PSS from `/proc/<pid>/smaps_rollup` and delta CPU% over 3–4s steady-state windows):
+Measured locally with `bitbar 0.1.9` on Linux (`Intel Core i5-8350U @ 1.70GHz`, `PipeWire`, RSS/PSS from `/proc/<pid>/smaps_rollup` and delta CPU% over 3.5s windows; Wayland UI overlays were last measured on `0.1.8` under `Hyprland`):
 
-| Component / Mode | RAM (RSS / PSS) | CPU | Lifetime |
+| Component / Mode | RAM (RSS / PSS) | CPU / Time | Lifetime |
 | :--- | :--- | :--- | :--- |
-| **Idle daemon** | **7.5 MiB** / 4.9 MiB | **0.00%** | Background socket + MPRIS |
-| **Live FLAC playback daemon** (`16-bit / 44.1 kHz`) | **204.8 MiB** / 198.3 MiB | **0.50%** | Pre-decoded PCM buffer in RAM; freed on stop |
-| **Search popup** (`bitbar popup`) | **45.7 MiB** / 40.8 MiB | **2.00%** | Exits immediately on `Esc` or play (`0 MiB` closed) |
-| **Mini-player** (`bitbar mini`, spinning disc) | **48.8 MiB** / 44.1 MiB | **4.50%** | Exits immediately on `Esc` or outside click (`0 MiB` closed) |
-| **Bar probe** (`bitbar bar --format json --progress`) | ephemeral CLI | **~6.6 ms** avg | Prints one line and exits |
-| **Stripped binary size** | **~10.3 MiB** on disk | — | Single native Rust executable |
+| **Idle daemon (boot)** | **11.1 MiB** / 5.7 MiB | **0.57%** | Persistent warm CPAL stream + socket + cache |
+| **Idle daemon (after stop)** | **29.8 MiB** / 23.6 MiB | **0.00%** | Warm audio device + retained cache/buffers |
+| **Live streaming playback** (`Symphonia + CPAL`, AAC) | **29.8–35.6 MiB** / 23.6–29.4 MiB | **0.86%–1.14%** | Streaming chunked `Range` source + SPSC ring |
+| **Playback start (cold / warm)** | — | **728 ms** / **180–356 ms** | `Enter -> first audio sample` (`yt-dlp` `0.1.8` baseline: `7,538 ms`) |
+| **Bar probe** (`bitbar bar --format json --progress`) | ephemeral CLI | **4.1 ms** avg | One-shot poll (or `0` spawns with `bar --follow`) |
+| **Search popup** (`bitbar popup`, measured `0.1.8`) | **45.7 MiB** / 40.8 MiB | **2.00%** | Exits immediately on `Esc` or play (`0 MiB` closed) |
+| **Mini-player** (`bitbar mini`, measured `0.1.8`) | **48.8 MiB** / 44.1 MiB | **4.50%** | Exits immediately on `Esc` or outside click (`0 MiB` closed) |
+| **Stripped binary size** (`v0.1.9`) | **9.5 MiB** on disk | — | Single native Rust executable |
 
 ### Comparison with full desktop music apps
 
@@ -284,12 +286,13 @@ Full desktop clients for Spotify and YouTube Music on Linux (`Spotify` / `ytmdes
 
 | Aspect | BitBar (Rust + Wayland) | Full desktop apps (Electron / CEF) |
 | :--- | :--- | :--- |
-| **Idle background footprint** | **~7.5 MiB RSS, 0.00% CPU** | **150–250+ MiB RSS** (bundled Chromium/V8 runtime stays loaded) |
-| **Active playback + UI open** | **~250 MiB combined** only while mini/popup open; drops when overlay closes | **300–800+ MiB RSS** across renderer/GPU/utility processes; grows over session |
-| **Search & quick controls** | On-demand overlay (`~46 MiB`, closes to `0 MiB`) | Full desktop window kept resident in tray/workspace |
-| **Install footprint** | Single **~10.3 MiB** binary | **150–350+ MB** packaged browser + Node runtime |
+| **Idle background footprint** | **11.1 MiB RSS** at boot / **29.8 MiB RSS, 0.00% CPU** after stop | **150–250+ MiB RSS** (bundled Chromium/V8 runtime stays loaded) |
+| **Active playback (daemon)** | **29.8–35.6 MiB RSS**, **~0.9–1.1% CPU** (`~80–85 MiB` while overlay open) | **300–800+ MiB RSS** across renderer/GPU/utility processes; grows over session |
+| **Playback start latency** | **~0.7 s cold / ~0.2–0.4 s warm** (`Range` streaming + URL cache) | Full Electron shell + web player load |
+| **Search & quick controls** | On-demand overlay (`~46 MiB` in `0.1.8`, closes to `0 MiB`) | Full desktop window kept resident in tray/workspace |
+| **Install footprint** | Single **9.5 MiB** binary | **150–350+ MB** packaged browser + Node runtime |
 
-*Note: Active daemon RSS reflects holding the active track's decoded float32 PCM buffer in memory for lock-free EQ/seeking at `0.50%` CPU and is released as soon as playback stops.*
+*Note: Switching from whole-track pre-decoded PCM (`204.8 MiB RSS` in `0.1.8`) to chunked HTTP `Range` streaming + a ~4 s SPSC ring buffer cuts active playback daemon RAM to `~30–36 MiB RSS`.*
 
 ## Platform support
 
