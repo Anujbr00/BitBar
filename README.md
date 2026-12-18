@@ -204,6 +204,9 @@ bitbar bar
 bitbar bar --progress
 # ▶ Night Drive — Aster ████░░░░░░ 1:12/3:48
 
+bitbar bar --follow --format json
+# Stream bar updates over the daemon socket without 1s polling
+
 bitbar bar --format json
 # Waybar custom module / generic JSON
 
@@ -211,7 +214,7 @@ bitbar bar --format pango
 # Pango markup for i3blocks, lemonbar -p, and similar bars
 ```
 
-Options: `--format plain|json|pango`, `--icons unicode|nerd|ascii|none`, and `--progress`.
+Options: `--follow`, `--format plain|json|pango`, `--icons unicode|nerd|ascii|none`, `--progress`, and `--always`.
 
 A minimal Waybar module:
 
@@ -240,7 +243,7 @@ playerctl -p bitbar next
 ## Settings, login, and playlists
 
 - **Theme**: dark, warm light, or translucent Liquid Glass (`bitbar theme glass`), with cover-derived accents contrast-clamped per theme.
-- **Quality**: automatic, high, or low. Changes apply when the next track is resolved.
+- **Quality**: `auto` (prefers AAC/M4A 140/139, then Opus/WebM 774/251), `high` (highest bitrate across AAC/Opus — typically 160 kbps Opus/WebM), or `low` (lowest bitrate across AAC/Opus — typically ~48 kbps AAC/M4A). Changes apply when the next track is resolved.
 - **EQ**: five bands with Flat, Bass, Vocal, and Custom presets.
 - **Playlists**: save the current queue locally; open playlists from the signed-in YouTube Music account read-only.
 - **Add-ons**: optional lossless or alternate stream sources. The token is stored in a private file and is never shown in the UI or logs.
@@ -253,8 +256,9 @@ BitBar has no telemetry. Stream URLs and login cookies are never part of the bar
 
 BitBar is a Rust daemon plus native Wayland surfaces:
 
-- **Daemon**: a private Unix socket, a local queue, and playback control.
-- **Audio**: Symphonia + CPAL by default; MPV is the fallback. `yt-dlp` resolves YouTube streams.
+- **Daemon**: a persistent warm CPAL stream, private Unix/named-pipe socket, local queue, in-memory URL LRU cache, and playback control.
+- **Resolver chain**: `native ready-URL` (`VISIONOS` → `ANDROID_VR` with visitor data, optional cookie fallback) → `native with deciphering` (lazy pure-Rust `signatureCipher` fallback) → `yt-dlp` → `mpv`.
+- **Audio**: Symphonia 0.6 + CPAL native streaming (AAC/M4A, ALAC, FLAC, MP3, Vorbis, WAV, and Opus/WebM via `libopus` by default or pure-Rust `--no-default-features --features opus-rust`). Audio streams over chunked HTTP `Range` requests through an incremental resampler and lock-free SPSC ring buffer (`mpv` remains last-resort fallback).
 - **Surfaces**: layer-shell popup and mini-player with fractional scaling, viewporter, and cover-derived accents.
 - **Fallback**: if native layer-shell is unavailable, Fuzzel can still handle search and play. It does not provide the native palette or mini-player.
 - **MPRIS**: the daemon publishes `org.mpris.MediaPlayer2.bitbar`, so media keys and `playerctl` work without a bar integration.

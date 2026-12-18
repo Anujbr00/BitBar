@@ -1061,7 +1061,7 @@ pub fn live_fetch_m4a_and_webm_for_test(
                     profile.user_agent.to_owned(),
                     "https://www.youtube.com".to_owned(),
                     "https://www.youtube.com/".to_owned(),
-                    visitor.clone(),
+                    None,
                     None,
                 ),
             ));

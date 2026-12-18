@@ -21,6 +21,18 @@ cargo test
 
 You can also run `bitbar doctor` to verify runtime audio, keyring, and portal integrations on your machine.
 
+## Live Network Checks
+
+End-to-end checks against live YouTube Music endpoints are marked `#[ignore]` so PR CI never depends on external network availability:
+
+```bash
+# Search -> native audio URL resolution (run on schedule in .github/workflows/live-check.yml)
+cargo test live_search_resolves_audio_url -- --ignored --nocapture
+
+# Live HTTP Range streaming probe + forward/backward seek on DASH M4A & WebM/Opus
+cargo test live_symphonia_streams_and_seeks_dash_m4a_and_webm -- --ignored --nocapture
+```
+
 ## Architecture & Guidelines
 
 - **Plain threads, no async runtime:** BitBar uses `std::thread` and blocking I/O to keep binary size, idle RSS (~7.5 MiB), and cold-start overhead minimal.
