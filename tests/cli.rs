@@ -436,14 +436,20 @@ fn daemon_saves_settings_and_an_idle_queue_without_starting_playback() {
 fn bar_is_silent_when_idle_and_does_not_start_a_daemon() {
     let fixture = Fixture::new();
     assert!(fixture.output(&["bar"]).stdout.is_empty());
-    assert!(fixture.output(&["bar", "--format", "json"]).stdout.is_empty());
+    assert!(fixture
+        .output(&["bar", "--format", "json"])
+        .stdout
+        .is_empty());
     assert_eq!(
         String::from_utf8(fixture.output(&["bar", "--always"]).stdout).unwrap(),
         "♪ BitBar\n"
     );
-    let always_json: Value =
-        serde_json::from_slice(&fixture.output(&["bar", "--format", "json", "--always"]).stdout)
-            .unwrap();
+    let always_json: Value = serde_json::from_slice(
+        &fixture
+            .output(&["bar", "--format", "json", "--always"])
+            .stdout,
+    )
+    .unwrap();
     assert_eq!(always_json["class"], "idle");
     assert_eq!(always_json["playing"], false);
     assert!(!fixture.0.join("bitchord").exists());
@@ -515,7 +521,12 @@ fn bar_renders_plain_pango_and_json_for_any_bar() {
         "▶ Artist — <Title>\n"
     );
     assert_eq!(
-        String::from_utf8(fixture.output(&["bar", "--icons", "ascii", "--progress"]).stdout).unwrap(),
+        String::from_utf8(
+            fixture
+                .output(&["bar", "--icons", "ascii", "--progress"])
+                .stdout
+        )
+        .unwrap(),
         "> Artist — <Title> ███░░░░░░░ 0:50/3:20\n"
     );
     assert_eq!(
@@ -537,6 +548,120 @@ fn bar_renders_plain_pango_and_json_for_any_bar() {
 
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
+}
+
+#[test]
+fn bar_follow_streams_json_updates_and_does_not_start_daemon() {
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+
+    let help = fixture_help_check();
+    assert!(help.contains("--follow"));
+
+    let fixture = Fixture::new();
+    let dir = fixture.0.join("bitchord");
+    fs::create_dir(&dir).unwrap();
+    let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut req_line)
+            .unwrap();
+        let request: Value = serde_json::from_str(&req_line).unwrap();
+        assert_eq!(request["cmd"], "follow");
+        let first = json!({
+            "ok": true,
+            "status": {
+                "text": "Artist — Track 1",
+                "class": "playing",
+                "track": {"video_id": "v1", "title": "Track 1", "artist": "Artist", "album": "", "duration": 100},
+                "position": 10,
+                "duration": 100,
+                "paused": false,
+                "playing": true,
+                "queue_length": 1,
+                "queue_index": 0,
+                "shuffle": false,
+                "repeat": false,
+                "volume": 80,
+                "audio_backend": "native",
+                "audio_backend_reason": ""
+            }
+        });
+        let second = json!({
+            "ok": true,
+            "status": {
+                "text": "Artist — Track 1",
+                "class": "paused",
+                "track": {"video_id": "v1", "title": "Track 1", "artist": "Artist", "album": "", "duration": 100},
+                "position": 10,
+                "duration": 100,
+                "paused": true,
+                "playing": true,
+                "queue_length": 1,
+                "queue_index": 0,
+                "shuffle": false,
+                "repeat": false,
+                "volume": 80,
+                "audio_backend": "native",
+                "audio_backend_reason": ""
+            }
+        });
+        let idle = json!({
+            "ok": true,
+            "status": {
+                "text": "",
+                "class": "idle",
+                "position": 0,
+                "duration": 0,
+                "paused": false,
+                "playing": false,
+                "queue_length": 0,
+                "queue_index": null,
+                "shuffle": false,
+                "repeat": false,
+                "volume": 80,
+                "audio_backend": "none",
+                "audio_backend_reason": ""
+            }
+        });
+        writeln!(stream, "{first}").unwrap();
+        writeln!(stream, "{second}").unwrap();
+        writeln!(stream, "{idle}").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let mut child = fixture
+        .command(&["bar", "--follow", "--format", "json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut l1 = String::new();
+    let mut l2 = String::new();
+    let mut l3 = String::new();
+    reader.read_line(&mut l1).unwrap();
+    reader.read_line(&mut l2).unwrap();
+    reader.read_line(&mut l3).unwrap();
+
+    let v1: Value = serde_json::from_str(&l1).unwrap();
+    let v2: Value = serde_json::from_str(&l2).unwrap();
+    let v3: Value = serde_json::from_str(&l3).unwrap();
+    assert_eq!(v1["text"], "▶ Artist — Track 1");
+    assert_eq!(v2["text"], "⏸ Artist — Track 1");
+    assert_eq!(v3["text"], "");
+    assert_eq!(v3["class"], "idle");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    server.join().unwrap();
+}
+
+fn fixture_help_check() -> String {
+    let fixture = Fixture::new();
+    String::from_utf8(fixture.output(&["bar", "--help"]).stdout).unwrap()
 }
 
 #[test]

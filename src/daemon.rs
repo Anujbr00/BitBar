@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -25,6 +25,18 @@ pub struct Request {
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub index: usize,
+}
+
+impl Request {
+    pub fn simple(cmd: &str) -> Self {
+        Self {
+            cmd: cmd.to_owned(),
+            query: String::new(),
+            value: None,
+            tracks: Vec::new(),
+            index: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -248,6 +260,7 @@ pub struct DaemonState {
     prefetching_video: Option<String>,
     scrobble_tracker: Option<ScrobbleTracker>,
     warm_audio: Option<Arc<WarmAudioEngine>>,
+    bar_notify: Arc<(Mutex<(u64, bool)>, Condvar)>,
     shutting_down: bool,
 }
 
@@ -286,6 +299,7 @@ impl DaemonState {
             prefetching_video: None,
             scrobble_tracker: None,
             warm_audio: None,
+            bar_notify: Arc::new((Mutex::new((0, false)), Condvar::new())),
             shutting_down: false,
         }
     }
@@ -972,6 +986,17 @@ impl DaemonState {
         if let Some(updates) = &self.mpris_updates {
             let _ = updates.try_send(());
         }
+        self.notify_bar();
+    }
+
+    fn notify_bar(&self) {
+        if let Ok(mut guard) = self.bar_notify.0.lock() {
+            guard.0 = guard.0.wrapping_add(1);
+            if self.shutting_down {
+                guard.1 = true;
+            }
+            self.bar_notify.1.notify_all();
+        }
     }
 
     fn maybe_scrobble(&mut self, playback: Option<&PlaybackState>, finished: bool) {
@@ -1327,6 +1352,7 @@ fn serve_client(
         .read_line(&mut line)
         .map_err(|_| "could not read daemon request")?;
     let (response, shutdown) = match serde_json::from_str::<Request>(&line) {
+        Ok(request) if request.cmd == "follow" => return serve_follow_client(stream, &state),
         Ok(request) if request.cmd == "shutdown-idle" => {
             let response = shutdown_idle(&state);
             let shutdown = response.ok;
@@ -1357,7 +1383,67 @@ fn shutdown_idle(state: &Arc<Mutex<DaemonState>>) -> Response {
         return Response::failure("BitBar has an active, paused, or queued track; stop and clear the queue before restarting");
     }
     state.shutting_down = true;
+    state.notify_bar();
     Response::success(None)
+}
+
+fn serve_follow_client(mut stream: Stream, state: &Arc<Mutex<DaemonState>>) -> Result<(), String> {
+    let notify = {
+        let Ok(guard) = state.lock() else {
+            return Err("daemon state is unavailable".into());
+        };
+        Arc::clone(&guard.bar_notify)
+    };
+    let mut seen_epoch: u64;
+    loop {
+        seen_epoch = notify.0.lock().map(|g| g.0).unwrap_or(0);
+        let (status_res, is_active_playing, shutting_down) = {
+            let Ok(mut guard) = state.lock() else {
+                break;
+            };
+            let shutting_down = guard.shutting_down;
+            let status_res = guard.status();
+            let active = status_res.as_ref().is_ok_and(|s| s.playing && !s.paused);
+            (status_res, active, shutting_down)
+        };
+        if shutting_down {
+            break;
+        }
+        let response = match status_res {
+            Ok(status) => Response::success(Some(status)),
+            Err(error) => Response::failure(error),
+        };
+        if serde_json::to_writer(&mut stream, &response).is_err()
+            || stream.write_all(b"\n").is_err()
+            || stream.flush().is_err()
+        {
+            break;
+        }
+        let Ok(mut epoch_guard) = notify.0.lock() else {
+            break;
+        };
+        while epoch_guard.0 == seen_epoch && !epoch_guard.1 {
+            if is_active_playing {
+                let (next_guard, wait_res) = notify
+                    .1
+                    .wait_timeout(epoch_guard, std::time::Duration::from_secs(1))
+                    .map_err(|_| "follow wait failed".to_owned())?;
+                epoch_guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            } else {
+                epoch_guard = notify
+                    .1
+                    .wait(epoch_guard)
+                    .map_err(|_| "follow wait failed".to_owned())?;
+            }
+        }
+        if epoch_guard.1 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
@@ -2009,6 +2095,52 @@ where
     }
 }
 
+pub fn follow(mut on_status: impl FnMut(Option<Status>) -> bool) {
+    loop {
+        let Ok(path) = socket_path() else {
+            if !on_status(None) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        };
+        let Ok(mut stream) = ipc::connect(&path) else {
+            if !on_status(None) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        };
+        let req = Request::simple("follow");
+        if serde_json::to_writer(&mut stream, &req).is_err()
+            || stream.write_all(b"\n").is_err()
+            || stream.flush().is_err()
+        {
+            if !on_status(None) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
+        let reader = BufReader::new(stream);
+        for line in reader.lines() {
+            let Ok(raw) = line else {
+                break;
+            };
+            let Ok(resp) = serde_json::from_str::<Response>(&raw) else {
+                continue;
+            };
+            if resp.ok && !on_status(resp.status) {
+                return;
+            }
+        }
+        if !on_status(None) {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 pub fn send(request: &Request) -> Result<Response, String> {
     let path = socket_path()?;
     let stream = ipc::connect(&path).map_err(|_| "daemon is not running".to_owned())?;
@@ -2169,6 +2301,74 @@ mod tests {
             panic!("a backend error is not natural EOF")
         });
         assert_eq!(state.index, Some(0));
+    }
+
+    #[test]
+    fn follow_stream_emits_initial_and_wakes_on_state_change() {
+        let temp = std::env::temp_dir().join(format!(
+            "bitchord-follow-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let sock = temp.join("daemon.sock");
+        let listener = Listener::bind(&sock).unwrap();
+
+        let state = Arc::new(Mutex::new(DaemonState::test_queue(vec![Track {
+            video_id: "vid1".into(),
+            title: "Song One".into(),
+            artist: "Artist A".into(),
+            album: String::new(),
+            duration: Some(180),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
+        }])));
+        let server_state = Arc::clone(&state);
+        let exit_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_handle = thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let _ = serve_client(stream, server_state, exit_flag);
+        });
+
+        let mut client = ipc::connect(&sock).unwrap();
+        serde_json::to_writer(&mut client, &Request::simple("follow")).unwrap();
+        client.write_all(b"\n").unwrap();
+        client.flush().unwrap();
+
+        let mut reader = BufReader::new(client);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).unwrap();
+        let first: Response = serde_json::from_str(&first_line).unwrap();
+        assert!(first.ok);
+        assert_eq!(
+            first
+                .status
+                .as_ref()
+                .and_then(|s| s.track.as_ref())
+                .map(|t| t.title.as_str()),
+            Some("Song One")
+        );
+
+        {
+            let mut g = state.lock().unwrap();
+            g.shuffle = true;
+            g.notify_mpris();
+        }
+        let mut second_line = String::new();
+        reader.read_line(&mut second_line).unwrap();
+        let second: Response = serde_json::from_str(&second_line).unwrap();
+        assert!(second.status.as_ref().unwrap().shuffle);
+
+        {
+            let mut g = state.lock().unwrap();
+            g.shutting_down = true;
+            g.notify_bar();
+        }
+        let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&temp);
     }
 
     #[test]

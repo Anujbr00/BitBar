@@ -10,14 +10,24 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     };
     match command {
-        "--help" | "-h" | "help" => { print_help(); Ok(()) }
-        "--version" | "-V" => { println!("bitbar {}", env!("CARGO_PKG_VERSION")); Ok(()) }
+        "--help" | "-h" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("bitbar {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "daemon" => daemon_command(&args[1..]),
         "play" => {
             let query = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
-            if query.trim().is_empty() { return Err("usage: bitbar play <song query>".into()); }
+            if query.trim().is_empty() {
+                return Err("usage: bitbar play <song query>".into());
+            }
             let response = send_command("play", &query)?;
-            let status = response.status.ok_or("daemon did not return playback state")?;
+            let status = response
+                .status
+                .ok_or("daemon did not return playback state")?;
             println!("Playing {}", status.text);
             Ok(())
         }
@@ -26,8 +36,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "toggle" | "next" | "prev" | "stop" => {
             let response = send_command(command, "")?;
             if let Some(status) = response.status {
-                if command != "stop" && !status.text.is_empty() { println!("{}", status.text); }
-                if command == "stop" { println!("Stopped"); }
+                if command != "stop" && !status.text.is_empty() {
+                    println!("{}", status.text);
+                }
+                if command == "stop" {
+                    println!("Stopped");
+                }
             }
             Ok(())
         }
@@ -52,7 +66,9 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "settings" => settings_command(),
         "doctor" => crate::doctor::run(),
         "update" => update_command(&args[1..]),
-        other => Err(format!("unknown command: {other}\nRun `bitbar --help` for usage.")),
+        other => Err(format!(
+            "unknown command: {other}\nRun `bitbar --help` for usage."
+        )),
     }
 }
 
@@ -60,23 +76,50 @@ fn daemon_command(args: &[String]) -> Result<(), String> {
     use crate::daemon_lifecycle;
     let usage = "Usage: bitbar daemon run|status|start|stop|restart";
     match args {
-        [] => { println!("{usage}"); Ok(()) }
+        [] => {
+            println!("{usage}");
+            Ok(())
+        }
         [action] => match action.as_str() {
             "run" => daemon::run(),
-            "status" => { println!("BitBar daemon: {}", daemon_lifecycle::summary()?); Ok(()) }
-            "start" => { daemon_lifecycle::start_ready()?; println!("BitBar daemon is ready"); Ok(()) }
+            "status" => {
+                println!("BitBar daemon: {}", daemon_lifecycle::summary()?);
+                Ok(())
+            }
+            "start" => {
+                daemon_lifecycle::start_ready()?;
+                println!("BitBar daemon is ready");
+                Ok(())
+            }
             "stop" => {
                 let stopped = daemon_lifecycle::stop_idle()?;
-                println!("{}", if stopped { "BitBar daemon stopped" } else { "BitBar daemon is not running" });
+                println!(
+                    "{}",
+                    if stopped {
+                        "BitBar daemon stopped"
+                    } else {
+                        "BitBar daemon is not running"
+                    }
+                );
                 Ok(())
             }
             "restart" => {
                 let stopped = daemon_lifecycle::stop_idle()?;
                 daemon_lifecycle::start_ready()?;
-                println!("{}", if stopped { "BitBar daemon restarted" } else { "BitBar daemon started" });
+                println!(
+                    "{}",
+                    if stopped {
+                        "BitBar daemon restarted"
+                    } else {
+                        "BitBar daemon started"
+                    }
+                );
                 Ok(())
             }
-            "--help" | "-h" => { println!("{usage}"); Ok(()) }
+            "--help" | "-h" => {
+                println!("{usage}");
+                Ok(())
+            }
             _ => Err(usage.into()),
         },
         _ => Err(usage.into()),
@@ -87,14 +130,21 @@ fn login(args: &[String]) -> Result<(), String> {
     let usage = "Usage: bitbar login browsers | import <browser-id> | open [browser-id] | clipboard\n       bitbar login < cookie.txt";
     let stdin = std::io::stdin();
     let saved = match args {
-        [] if stdin.is_terminal() => { println!("{usage}"); return Ok(()); }
+        [] if stdin.is_terminal() => {
+            println!("{usage}");
+            return Ok(());
+        }
         [] => auth::import_cookie(stdin.lock())?,
         [action] if action == "clipboard" => auth::import_clipboard()?,
         [action, browser] if action == "import" => auth::import_browser(browser)?,
         [action] if action == "browsers" => {
             let browsers = auth::browsers();
-            if browsers.is_empty() { println!("No browsers detected. Open https://music.youtube.com/ manually."); }
-            for browser in browsers { println!("{}\t{}", browser.id, browser.label); }
+            if browsers.is_empty() {
+                println!("No browsers detected. Open https://music.youtube.com/ manually.");
+            }
+            for browser in browsers {
+                println!("{}\t{}", browser.id, browser.label);
+            }
             return Ok(());
         }
         [action, ..] if action == "open" && args.len() <= 2 => {
@@ -102,10 +152,20 @@ fn login(args: &[String]) -> Result<(), String> {
             println!("Opening YouTube Music. After signing in, copy the Cookie header from DevTools → Network and run `bitbar login clipboard`.");
             return Ok(());
         }
-        [action] if action == "--help" || action == "-h" => { println!("{usage}"); return Ok(()); }
+        [action] if action == "--help" || action == "-h" => {
+            println!("{usage}");
+            return Ok(());
+        }
         _ => return Err(usage.into()),
     };
-    println!("Saved YouTube Music login ({})", if saved.storage == "keyring" { "keyring" } else { "private file" });
+    println!(
+        "Saved YouTube Music login ({})",
+        if saved.storage == "keyring" {
+            "keyring"
+        } else {
+            "private file"
+        }
+    );
     Ok(())
 }
 
@@ -232,7 +292,11 @@ fn theme_command(args: &[String]) -> Result<(), String> {
     updated.save()?;
     if daemon::socket_path().is_ok_and(|p| p.exists()) {
         let _ = daemon::send(&daemon::Request {
-            cmd: "theme-set".into(), query: next.into(), value: None, tracks: Vec::new(), index: 0,
+            cmd: "theme-set".into(),
+            query: next.into(),
+            value: None,
+            tracks: Vec::new(),
+            index: 0,
         });
     }
     println!("Theme: {next}");
@@ -271,14 +335,18 @@ fn scrobble_command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "url" => {
-            let [_, url] = args else { return Err("Usage: bitbar scrobble url <base-url>".into()); };
+            let [_, url] = args else {
+                return Err("Usage: bitbar scrobble url <base-url>".into());
+            };
             let st = scrobble::set_base_url(url)?;
             println!("Resonance server: {}", st.base_url);
             Ok(())
         }
         "connect" => {
             if args.len() < 3 {
-                return Err("Usage: bitbar scrobble connect <username> <api-key> [--url <base-url>]".into());
+                return Err(
+                    "Usage: bitbar scrobble connect <username> <api-key> [--url <base-url>]".into(),
+                );
             }
             let url = parse_url_flag(&args[3..])?;
             let st = scrobble::connect_api_key(&args[1], &args[2], url.as_deref())?;
@@ -287,7 +355,9 @@ fn scrobble_command(args: &[String]) -> Result<(), String> {
         }
         "login" => {
             if args.len() < 3 {
-                return Err("Usage: bitbar scrobble login <username> <password> [--url <base-url>]".into());
+                return Err(
+                    "Usage: bitbar scrobble login <username> <password> [--url <base-url>]".into(),
+                );
             }
             let url = parse_url_flag(&args[3..])?;
             let st = scrobble::login_password(&args[1], &args[2], url.as_deref())?;
@@ -302,13 +372,29 @@ fn settings_command() -> Result<(), String> {
     let current = settings::Settings::load();
     println!("Theme: {}", current.theme);
     println!("Quality: {}", current.quality);
-    println!("Equalizer: {} ({})", current.preset_label(), current.eq_gains.iter().map(i8::to_string).collect::<Vec<_>>().join(", "));
+    println!(
+        "Equalizer: {} ({})",
+        current.preset_label(),
+        current
+            .eq_gains
+            .iter()
+            .map(i8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!("Volume: {}%", current.volume);
     println!("Autoplay: {}", if current.autoplay { "on" } else { "off" });
     println!("Resonance: {}", scrobble::status().short_label());
     let login = auth::status();
     if login.logged_in {
-        println!("Login: signed in ({})", if login.storage == "keyring" { "keyring" } else { "private file" });
+        println!(
+            "Login: signed in ({})",
+            if login.storage == "keyring" {
+                "keyring"
+            } else {
+                "private file"
+            }
+        );
     } else {
         println!("Login: not signed in (optional)");
     }
@@ -317,18 +403,27 @@ fn settings_command() -> Result<(), String> {
 
 fn send_command(cmd: &str, query: &str) -> Result<Response, String> {
     daemon::start_if_needed()?;
-    let request = Request { cmd: cmd.to_owned(), query: query.to_owned(), value: None, tracks: Vec::new(), index: 0 };
+    let request = Request {
+        cmd: cmd.to_owned(),
+        query: query.to_owned(),
+        value: None,
+        tracks: Vec::new(),
+        index: 0,
+    };
     let response = daemon::send(&request)?;
     if !response.ok {
-        return Err(response.error.unwrap_or_else(|| "daemon command failed".into()));
+        return Err(response
+            .error
+            .unwrap_or_else(|| "daemon command failed".into()));
     }
     Ok(response)
 }
 
-const BAR_USAGE: &str = "usage: bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]";
+const BAR_USAGE: &str = "usage: bitbar bar [--follow] [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]";
 
 fn bar_command(args: &[String]) -> Result<(), String> {
     let mut options = crate::bar::Options::default();
+    let mut follow = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -337,6 +432,7 @@ fn bar_command(args: &[String]) -> Result<(), String> {
                 println!("{BAR_USAGE}");
                 return Ok(());
             }
+            "--follow" => follow = true,
             "--progress" => options.progress = true,
             "--always" => options.always = true,
             "--format" | "--icons" => {
@@ -356,6 +452,9 @@ fn bar_command(args: &[String]) -> Result<(), String> {
         }
         index += 1;
     }
+    if follow {
+        return bar_follow(options);
+    }
     let status = match fetch_status() {
         Ok(Some(status)) => status,
         Ok(None) | Err(_) if options.always => idle_status(),
@@ -368,13 +467,67 @@ fn bar_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn bar_follow(options: crate::bar::Options) -> Result<(), String> {
+    use std::io::Write;
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut last_line: Option<String> = None;
+    let clear_marker = match options.format {
+        crate::bar::Format::Json => r#"{"text":"","class":"idle"}"#,
+        crate::bar::Format::Plain | crate::bar::Format::Pango => "",
+    };
+    daemon::follow(|status_opt| {
+        let rendered = match status_opt {
+            Some(status) => crate::bar::render(&status, options),
+            None if options.always => crate::bar::render(&idle_status(), options),
+            None => None,
+        };
+        let next_line = match rendered {
+            Some(line) => Some(line),
+            None if last_line.is_some() => Some(clear_marker.to_owned()),
+            None => None,
+        };
+        if let Some(line) = next_line {
+            if last_line.as_deref() != Some(line.as_str()) {
+                if writeln!(stdout, "{line}").is_err() || stdout.flush().is_err() {
+                    return false;
+                }
+                if line == clear_marker && !options.always {
+                    last_line = None;
+                } else {
+                    last_line = Some(line);
+                }
+            }
+        }
+        true
+    });
+    Ok(())
+}
+
 fn idle_status() -> daemon::Status {
     daemon::Status {
-        text: String::new(), class: "idle".into(), track: None, next_track: None, up_next: Vec::new(), queue: Vec::new(),
-        shuffle: false, repeat: false, position: 0.0, duration: 0.0, paused: false, playing: false,
-        queue_length: 0, queue_index: None, volume: 100.0, audio_backend: "none".into(),
-        audio_backend_reason: String::new(), theme: String::new(), quality: String::new(),
-        eq_preset: String::new(), eq_gains: [0; 5], logged_in: false, login_storage: String::new(),
+        text: String::new(),
+        class: "idle".into(),
+        track: None,
+        next_track: None,
+        up_next: Vec::new(),
+        queue: Vec::new(),
+        shuffle: false,
+        repeat: false,
+        position: 0.0,
+        duration: 0.0,
+        paused: false,
+        playing: false,
+        queue_length: 0,
+        queue_index: None,
+        volume: 100.0,
+        audio_backend: "none".into(),
+        audio_backend_reason: String::new(),
+        theme: String::new(),
+        quality: String::new(),
+        eq_preset: String::new(),
+        eq_gains: [0; 5],
+        logged_in: false,
+        login_storage: String::new(),
         autoplay: true,
         pipeline: String::new(),
         audio_pipeline: None,
@@ -391,9 +544,22 @@ fn queue_command() -> Result<(), String> {
         return Ok(());
     }
     for (index, track) in status.queue.iter().enumerate() {
-        let marker = if status.queue_index == Some(index) { "▶" } else { " " };
-        let quality = if track.quality.is_empty() { String::new() } else { format!(" [{}]", track.quality) };
-        println!("{marker} {:>2}. {}{quality} ({})", index + 1, track.label(), track.display_duration());
+        let marker = if status.queue_index == Some(index) {
+            "▶"
+        } else {
+            " "
+        };
+        let quality = if track.quality.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", track.quality)
+        };
+        println!(
+            "{marker} {:>2}. {}{quality} ({})",
+            index + 1,
+            track.label(),
+            track.display_duration()
+        );
     }
     Ok(())
 }
@@ -415,30 +581,53 @@ fn mini_command(args: &[String]) -> Result<(), String> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--x" => {
-                let val = args.get(idx + 1).ok_or_else(|| "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned())?;
-                options.anchor_x = Some(val.parse::<i32>().map_err(|_| format!("invalid --x value: {val}"))?);
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned()
+                })?;
+                options.anchor_x = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --x value: {val}"))?,
+                );
                 idx += 2;
             }
             "--y" => {
-                let val = args.get(idx + 1).ok_or_else(|| "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned())?;
-                options.anchor_y = Some(val.parse::<i32>().map_err(|_| format!("invalid --y value: {val}"))?);
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned()
+                })?;
+                options.anchor_y = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --y value: {val}"))?,
+                );
                 idx += 2;
             }
             "--screen-w" => {
-                let val = args.get(idx + 1).ok_or_else(|| "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned())?;
-                options.screen_width = Some(val.parse::<i32>().map_err(|_| format!("invalid --screen-w value: {val}"))?);
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    "usage: bitbar mini [--x PX] [--y PX] [--screen-w PX]".to_owned()
+                })?;
+                options.screen_width = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --screen-w value: {val}"))?,
+                );
                 idx += 2;
             }
             other => return Err(format!("unknown mini option: {other}")),
         }
     }
     #[cfg(unix)]
-    { crate::native_popup::run_mini_at(options) }
+    {
+        crate::native_popup::run_mini_at(options)
+    }
     #[cfg(windows)]
-    { crate::win_popup::run_mini_at(options) }
+    {
+        crate::win_popup::run_mini_at(options)
+    }
 }
 
-fn apply_bar_option(options: &mut crate::bar::Options, flag: &str, value: &str) -> Result<(), String> {
+fn apply_bar_option(
+    options: &mut crate::bar::Options,
+    flag: &str,
+    value: &str,
+) -> Result<(), String> {
     match flag {
         "--format" => {
             options.format = crate::bar::Format::parse(value)
@@ -455,20 +644,43 @@ fn apply_bar_option(options: &mut crate::bar::Options, flag: &str, value: &str) 
 
 fn fetch_status() -> Result<Option<daemon::Status>, String> {
     let path = daemon::socket_path()?;
-    if !path.exists() { return Ok(None); }
-    let request = Request { cmd: "status".into(), query: String::new(), value: None, tracks: Vec::new(), index: 0 };
+    if !path.exists() {
+        return Ok(None);
+    }
+    let request = Request {
+        cmd: "status".into(),
+        query: String::new(),
+        value: None,
+        tracks: Vec::new(),
+        index: 0,
+    };
     let response = daemon::send(&request)?;
-    if !response.ok { return Err(response.error.unwrap_or_else(|| "daemon status failed".into())); }
+    if !response.ok {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "daemon status failed".into()));
+    }
     Ok(response.status)
 }
 
 fn status(as_json: bool) -> Result<(), String> {
-    let Some(status) = fetch_status()? else { return Ok(()); };
+    let Some(status) = fetch_status()? else {
+        return Ok(());
+    };
     if as_json {
-        if !status.playing { return Ok(()); }
+        if !status.playing {
+            return Ok(());
+        }
         let track = status.track.unwrap_or_else(|| crate::track::Track {
-            video_id: String::new(), title: String::new(), artist: String::new(), album: String::new(),
-            duration: None, source: "ytmusic".into(), quality: String::new(), thumbnail: String::new(), playback_url: None,
+            video_id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration: None,
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         });
         let output = json!({
             "text": status.text,
@@ -499,7 +711,10 @@ fn status(as_json: bool) -> Result<(), String> {
             "pipeline": status.pipeline,
             "audio_pipeline": status.audio_pipeline,
         });
-        println!("{}", serde_json::to_string(&output).map_err(|_| "could not encode status JSON")?);
+        println!(
+            "{}",
+            serde_json::to_string(&output).map_err(|_| "could not encode status JSON")?
+        );
     } else if status.playing || !status.pipeline.is_empty() {
         if status.pipeline.is_empty() {
             println!("{}", status.text);
@@ -515,7 +730,11 @@ fn update_command(args: &[String]) -> Result<(), String> {
     let check_only = args.iter().any(|a| a == "--check");
     if check_only {
         match updater::check_for_update()? {
-            Some(info) => println!("Update available: {} (current v{})", info.tag, updater::current_version()),
+            Some(info) => println!(
+                "Update available: {} (current v{})",
+                info.tag,
+                updater::current_version()
+            ),
             None => println!("BitBar v{} is up to date", updater::current_version()),
         }
         return Ok(());
@@ -528,9 +747,17 @@ fn update_command(args: &[String]) -> Result<(), String> {
             UpdateProgress::Stage(stage) => println!("{stage}"),
             UpdateProgress::Download { downloaded, total } => {
                 if let Some(total) = total.filter(|t| *t > 0) {
-                    let pct = ((downloaded as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0);
-                    eprint!("\r  {:.1} / {:.1} MB ({pct:.0}%)", downloaded as f64 / 1_048_576.0, total as f64 / 1_048_576.0);
-                    if downloaded >= total { eprintln!(); }
+                    let pct = ((downloaded as f64 / total as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0);
+                    eprint!(
+                        "\r  {:.1} / {:.1} MB ({pct:.0}%)",
+                        downloaded as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    );
+                    if downloaded >= total {
+                        eprintln!();
+                    }
                 }
             }
             UpdateProgress::ReadyToRestart { info, exe_path } => {
@@ -555,7 +782,7 @@ fn update_command(args: &[String]) -> Result<(), String> {
 }
 
 fn print_help() {
-    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar: plain text, Pango markup or Waybar JSON (silent when idle unless --always)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar tray           Run the Windows system tray icon & Alt+M global hotkey host\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar theme [dark|light|glass|toggle] Switch between dark, light and liquid glass themes\n  bitbar scrobble status|connect|login|on|off|toggle|url|disconnect Manage Resonance scrobbling\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar update [--check] Check GitHub for updates or self-update cleanly\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
+    println!("BitBar — keyboard-first music for Wayland\n\nUsage:\n  bitbar play <query>   Search YouTube Music and play the best match\n  bitbar toggle         Toggle play/pause\n  bitbar next           Play the next track (or similar music with autoplay)\n  bitbar prev           Play the previous track\n  bitbar stop           Stop playback\n  bitbar autoplay [on|off|toggle] Toggle autoplay similar music\n  bitbar queue          List the current playback & autoplay queue\n  bitbar status [--json] Print the current track (silent when idle)\n  bitbar bar [--follow] [--format plain|json|pango] [--icons unicode|nerd|ascii|none] [--progress] [--always]\n                          Print now-playing for any bar, or stream updates with --follow (never starts daemon)\n  bitbar popup          Open the native search popup\n  bitbar mini           Open the floating now-playing mini-player\n  bitbar tray           Run the Windows system tray icon & Alt+M global hotkey host\n  bitbar login          Show optional login setup (or import cookie from stdin)\n  bitbar login browsers|import <browser-id>|open [browser-id]|clipboard\n  bitbar logout         Remove the saved login cookie\n  bitbar playlist list|account|save <name>|play <name>|remove <name>\n  bitbar addon list|add <url>|use <name>|remove <name>|quality <name> <value>\n  bitbar theme [dark|light|glass|toggle] Switch between dark, light and liquid glass themes\n  bitbar scrobble status|connect|login|on|off|toggle|url|disconnect Manage Resonance scrobbling\n  bitbar settings       Show saved theme, quality, equalizer, volume and autoplay\n  bitbar update [--check] Check GitHub for updates or self-update cleanly\n  bitbar doctor         Check Wayland, daemon and optional dependencies\n  bitbar daemon status Check the running daemon build\n  bitbar daemon start|stop|restart   Manage the daemon (stop and restart require an empty queue)\n  bitbar daemon run     Run the daemon in the foreground\n\nFuzzel is used only if native layer-shell is unavailable.");
 }
 
 #[cfg(test)]

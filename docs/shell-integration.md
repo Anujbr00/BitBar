@@ -9,6 +9,7 @@ These are paste-in examples; BitBar does not edit desktop or bar configuration. 
 ```sh
 bitbar bar                      # ▶ Artist — Title
 bitbar bar --progress           # ▶ Artist — Title ████░░░░░░ 1:23/3:45
+bitbar bar --follow             # stream updates on every state change (no 1s process polling)
 bitbar bar --format json        # Waybar custom module / generic JSON
 bitbar bar --format pango       # Pango markup (i3blocks, lemonbar -p)
 bitbar bar --icons nerd         # Nerd Font glyphs
@@ -16,7 +17,7 @@ bitbar bar --icons ascii        # > and ||
 bitbar bar --icons none         # text only
 ```
 
-Options: `--format plain|json|pango` (aliases `text`, `waybar`, `markup`), `--icons unicode|nerd|ascii|none` (default `unicode`), and `--progress`. The command never starts a daemon, never prints credentials, and exits successfully with no output when nothing is loaded.
+Options: `--follow` (keep running and emit a new line whenever playback changes, without spawning processes every second), `--format plain|json|pango` (aliases `text`, `waybar`, `markup`), `--icons unicode|nerd|ascii|none` (default `unicode`), `--progress`, and `--always`. Neither `bitbar bar` nor `bitbar bar --follow` ever starts the daemon or prints credentials; one-shot `bitbar bar` exits silently when nothing is loaded.
 
 The same transport commands work from any bar's click handlers:
 
@@ -34,13 +35,12 @@ The same transport commands work from any bar's click handlers:
 
 ## Waybar
 
-Add `custom/bitbar` to one of your `modules-*` lists, and add the corresponding entry:
+Add `custom/bitbar` to one of your `modules-*` lists, and add the corresponding entry using `--follow` so Waybar stays up to date without polling a new process every second:
 
 ```json
 "custom/bitbar": {
-  "exec": "$HOME/.local/bin/bitbar bar --format json --progress",
+  "exec": "$HOME/.local/bin/bitbar bar --follow --format json --progress",
   "return-type": "json",
-  "interval": 1,
   "format": "{text}",
   "tooltip": true,
   "escape": true,
@@ -52,7 +52,7 @@ Add `custom/bitbar` to one of your `modules-*` lists, and add the corresponding 
 }
 ```
 
-For a bottom bar, set `BITBAR_BAR_POSITION=bottom` before the `mini` command. If you prefer Waybar's native MPRIS module (title/artist/album and cover art), use it instead — the player name is **`bitbar`**:
+For one-shot interval polling instead of streaming, remove `--follow` and set `"interval": 1`. For a bottom bar, set `BITBAR_BAR_POSITION=bottom` before the `mini` command. If you prefer Waybar's native MPRIS module (title/artist/album and cover art), use it instead — the player name is **`bitbar`**:
 
 ```json
 "mpris": {
