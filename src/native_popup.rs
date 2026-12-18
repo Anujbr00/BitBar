@@ -125,8 +125,8 @@ struct Spotlight {
     mini_control: Option<MiniControl>,
     _viewporter: wp_viewporter::WpViewporter,
     viewport: wp_viewport::WpViewport,
-    _fractional_scale_manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-    _fractional_scale: wp_fractional_scale_v1::WpFractionalScaleV1,
+    _fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    _fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     scale_120: u32,
     configured: bool,
     frame_pending: bool,
@@ -173,10 +173,9 @@ fn run_mode_inner(
     let viewporter: wp_viewporter::WpViewporter = globals
         .bind(&qh, 1..=1, ())
         .map_err(|_| "Wayland viewporter is unavailable".to_owned())?;
-    let fractional_scale_manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 =
-        globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|_| "Wayland fractional scaling is unavailable".to_owned())?;
+    let fractional_scale_manager: Option<
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    > = globals.bind(&qh, 1..=1, ()).ok();
     let shm = Shm::bind(&globals, &qh)
         .map_err(|_| "Wayland shared-memory buffers are unavailable".to_owned())?;
     let (font, mono_font) = load_ui_fonts()?;
@@ -221,7 +220,9 @@ fn run_mode_inner(
 
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
-    let fractional_scale = fractional_scale_manager.get_fractional_scale(&surface, &qh, ());
+    let fractional_scale = fractional_scale_manager
+        .as_ref()
+        .map(|mgr| mgr.get_fractional_scale(&surface, &qh, ()));
     surface.set_buffer_scale(1);
     viewport.set_destination(width as i32, height as i32);
     let namespace = if mode == PopupMode::Mini {

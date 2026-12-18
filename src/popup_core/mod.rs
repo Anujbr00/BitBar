@@ -329,15 +329,43 @@ fn load_font_paths(candidates: &[&str]) -> Option<Font> {
     None
 }
 
+#[cfg(unix)]
+fn load_font_paths(candidates: &[&str]) -> Option<Font> {
+    for raw in candidates {
+        if let Ok(bytes) = fs::read(raw) {
+            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
 pub fn load_ui_fonts() -> Result<(Font, Font), String> {
     #[cfg(unix)]
     {
         let ui = load_font_fc("Inter")
+            .or_else(|| load_font_fc("Noto Sans"))
+            .or_else(|| load_font_fc("DejaVu Sans"))
             .or_else(|| load_font_fc("JetBrains Mono"))
+            .or_else(|| load_font_fc("sans-serif"))
+            .or_else(|| {
+                load_font_paths(&[
+                    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                ])
+            })
             .ok_or_else(|| {
-                "could not find Inter or JetBrains Mono through fontconfig".to_owned()
+                "could not find a sans-serif TTF/OTF font through fontconfig or /usr/share/fonts"
+                    .to_owned()
             })?;
-        let mono = load_font_fc("JetBrains Mono").unwrap_or_else(|| ui.clone());
+        let mono = load_font_fc("JetBrains Mono")
+            .or_else(|| load_font_fc("monospace"))
+            .unwrap_or_else(|| ui.clone());
         Ok((ui, mono))
     }
     #[cfg(windows)]

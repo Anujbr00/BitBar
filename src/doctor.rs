@@ -42,7 +42,6 @@ pub fn run() -> Result<(), String> {
                 "wl_shm",
                 "zwlr_layer_shell_v1",
                 "wp_viewporter",
-                "wp_fractional_scale_manager_v1",
             ]
             .into_iter()
             .all(|name| globals.iter().any(|global| global.interface == name))
@@ -50,7 +49,7 @@ pub fn run() -> Result<(), String> {
         if ready {
             Ok(())
         } else {
-            Err("compositor is missing layer-shell, viewporter, or fractional-scale support")
+            Err("compositor is missing layer-shell or viewporter support")
         }
     }
 

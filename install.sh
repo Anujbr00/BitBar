@@ -20,6 +20,9 @@ legacy_alias=true
 show_hints=true
 bar_patch=true
 bar_status=
+autostart_enabled=true
+autostart_status=
+deps_mode=ask
 uninstall=false
 status_only=false
 run_doctor=false
@@ -42,6 +45,9 @@ Usage: sh install.sh [options]
   --offline            pass --offline to Cargo; build from source
   --keybind CHORD      compositor chord to add (default: SUPER + M)
   --no-keybind         do not add a compositor keybind
+  --no-autostart       do not create a login autostart entry for the daemon
+  --install-deps       automatically install missing runtime/build dependencies
+  --no-deps            do not prompt to install missing dependencies
   --no-legacy-alias    do not touch an existing bitchord-spotlight path
   --no-bar-patch       do not patch Waybar or Ryoku/Quickshell bar configs
   --uninstall          remove the installed binaries
@@ -54,6 +60,7 @@ Environment:
   BITBAR_RELEASE_URL   base URL for prebuilt assets
   BITBAR_PREBUILT=0    skip the prebuilt binary and build from source
   BITBAR_KEYBIND       default compositor chord, e.g. "SUPER + M"
+  BITBAR_INSTALL_DEPS  set to 1 to install deps without prompting, or 0 to skip
   BITBAR_GITHUB_TOKEN or GITHUB_TOKEN for a private source download
   BITBAR_OFFLINE=1     build from source with Cargo offline
 EOF
@@ -122,6 +129,18 @@ parse_args() {
                 ;;
             --no-keybind)
                 keybind_enabled=false
+                shift
+                ;;
+            --no-autostart)
+                autostart_enabled=false
+                shift
+                ;;
+            --install-deps)
+                deps_mode=auto
+                shift
+                ;;
+            --no-deps)
+                deps_mode=none
                 shift
                 ;;
             --no-bar-patch)
@@ -238,6 +257,13 @@ uninstall_bitbar() {
             removed=true
         fi
     done
+    config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
+    autostart_file=$config_home/autostart/bitbar-daemon.desktop
+    if [ -f "$autostart_file" ] && grep -F -q 'bitbar daemon' "$autostart_file" 2>/dev/null; then
+        rm -f -- "$autostart_file"
+        say "Removed $autostart_file"
+        removed=true
+    fi
     if [ "$removed" = false ]; then
         say "Nothing to remove in $bin_dir"
     fi
@@ -385,7 +411,181 @@ resolve_source() {
     download_source
 }
 
+detect_pkg_manager() {
+    if have pacman; then echo pacman
+    elif have apt-get; then echo apt
+    elif have dnf; then echo dnf
+    elif have zypper; then echo zypper
+    elif have apk; then echo apk
+    elif have xbps-install; then echo xbps
+    else echo unknown
+    fi
+}
+
+pkg_name_for_tool() {
+    mgr=$1
+    tool=$2
+    case "$mgr:$tool" in
+        *:mpv) echo mpv ;;
+        *:yt-dlp) echo yt-dlp ;;
+        *:fuzzel) echo fuzzel ;;
+        *:playerctl) echo playerctl ;;
+        *:wl-paste) echo wl-clipboard ;;
+        *:fc-match) echo fontconfig ;;
+        apt:secret-tool|zypper:secret-tool) echo libsecret-tools ;;
+        *:secret-tool) echo libsecret ;;
+        pacman:pkg-config) echo pkgconf ;;
+        apk:pkg-config) echo pkgconf ;;
+        *:pkg-config) echo pkg-config ;;
+        pacman:alsa) echo alsa-lib ;;
+        apt:alsa) echo libasound2-dev ;;
+        dnf:alsa|zypper:alsa) echo alsa-lib-devel ;;
+        apk:alsa) echo alsa-dev ;;
+        xbps:alsa) echo alsa-lib-devel ;;
+        pacman:xkbcommon) echo libxkbcommon ;;
+        apt:xkbcommon) echo libxkbcommon-dev ;;
+        dnf:xkbcommon|zypper:xkbcommon) echo libxkbcommon-devel ;;
+        apk:xkbcommon) echo libxkbcommon-dev ;;
+        xbps:xkbcommon) echo libxkbcommon-devel ;;
+        pacman:cc) echo base-devel ;;
+        apt:cc) echo build-essential ;;
+        dnf:cc|zypper:cc|apk:cc|xbps:cc) echo gcc ;;
+        pacman:cargo) echo rust ;;
+        *:cargo) echo cargo ;;
+        *) echo "" ;;
+    esac
+}
+
+pkg_install_prefix() {
+    case "$1" in
+        pacman) echo "pacman -S --needed --noconfirm" ;;
+        apt) echo "apt-get install -y" ;;
+        dnf) echo "dnf install -y" ;;
+        zypper) echo "zypper --non-interactive install" ;;
+        apk) echo "apk add --no-cache" ;;
+        xbps) echo "xbps-install -Sy" ;;
+        *) echo "" ;;
+    esac
+}
+
+install_system_packages() {
+    mgr=$1
+    pkgs=$2
+    prefix=$(pkg_install_prefix "$mgr")
+    [ -n "$prefix" ] || return 1
+    if [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ]; then
+        elev=""
+    elif have sudo; then
+        elev="sudo"
+    elif have doas; then
+        elev="doas"
+    else
+        warn "no sudo/doas found; run as root: $prefix $pkgs"
+        return 1
+    fi
+    say "Installing packages: $pkgs"
+    if [ "$mgr" = apt ]; then
+        $elev apt-get update -qq || true
+    fi
+    # Word splitting on $elev, $prefix, and $pkgs is intentional here.
+    # shellcheck disable=SC2086
+    if ! $elev $prefix $pkgs; then
+        warn "some packages could not be installed automatically ($pkgs)"
+        if [ "$mgr" = dnf ]; then
+            warn "on Fedora, mpv requires RPM Fusion; install optional packages manually if needed"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+prompt_install_missing_packages() {
+    kind=$1
+    missing_desc=$2
+    required_pkgs=$3
+    [ -n "$missing_desc" ] || return 0
+    mgr=$(detect_pkg_manager)
+    if [ "$mgr" = unknown ] || [ -z "$required_pkgs" ]; then
+        warn "missing $kind dependencies:$missing_desc"
+        return 1
+    fi
+    prefix=$(pkg_install_prefix "$mgr")
+    if [ "$deps_mode" = none ]; then
+        warn "missing $kind dependencies:$missing_desc"
+        say "Install them with: $prefix $required_pkgs"
+        return 1
+    fi
+    if [ "$deps_mode" = auto ]; then
+        install_system_packages "$mgr" "$required_pkgs"
+        return $?
+    fi
+    say "Missing $kind dependencies:$missing_desc"
+    if prompt_tty "Install them now with '$prefix $required_pkgs'? [Y/n]: "; then
+        ans_lower=$(trim_ws "$answer" | tr '[:upper:]' '[:lower:]')
+        case "$ans_lower" in
+            ""|y|yes)
+                install_system_packages "$mgr" "$required_pkgs"
+                return $?
+                ;;
+        esac
+    fi
+    say "Skipped dependency install. You can install them anytime with:"
+    say "  $prefix $required_pkgs"
+    return 1
+}
+
+ensure_runtime_dependencies() {
+    mgr=$(detect_pkg_manager)
+    missing_tools=
+    missing_pkgs=
+    for tool in mpv yt-dlp fuzzel playerctl wl-paste secret-tool fc-match; do
+        if ! have "$tool"; then
+            missing_tools="$missing_tools $tool"
+            pkg=$(pkg_name_for_tool "$mgr" "$tool")
+            if [ -n "$pkg" ]; then
+                case " $missing_pkgs " in
+                    *" $pkg "*) ;;
+                    *) missing_pkgs="$missing_pkgs $pkg" ;;
+                esac
+            fi
+        fi
+    done
+    missing_tools=$(trim_ws "$missing_tools")
+    missing_pkgs=$(trim_ws "$missing_pkgs")
+    [ -n "$missing_tools" ] || return 0
+    prompt_install_missing_packages "runtime" " $missing_tools" "$missing_pkgs" || true
+}
+
 check_build_dependencies() {
+    mgr=$(detect_pkg_manager)
+    missing_build=
+    missing_build_pkgs=
+    for tool in cargo pkg-config cc; do
+        if ! have "$tool"; then
+            missing_build="$missing_build $tool"
+            pkg=$(pkg_name_for_tool "$mgr" "$tool")
+            [ -n "$pkg" ] && missing_build_pkgs="$missing_build_pkgs $pkg"
+        fi
+    done
+    if have pkg-config; then
+        for lib in alsa xkbcommon; do
+            if ! pkg-config --exists "$lib" 2>/dev/null; then
+                missing_build="$missing_build $lib-headers"
+                pkg=$(pkg_name_for_tool "$mgr" "$lib")
+                [ -n "$pkg" ] && missing_build_pkgs="$missing_build_pkgs $pkg"
+            fi
+        done
+    else
+        for lib in alsa xkbcommon; do
+            pkg=$(pkg_name_for_tool "$mgr" "$lib")
+            [ -n "$pkg" ] && missing_build_pkgs="$missing_build_pkgs $pkg"
+        done
+    fi
+    missing_build=$(trim_ws "$missing_build")
+    missing_build_pkgs=$(trim_ws "$missing_build_pkgs")
+    if [ -n "$missing_build" ] && [ -n "$missing_build_pkgs" ]; then
+        prompt_install_missing_packages "build" " $missing_build" "$missing_build_pkgs" || true
+    fi
     have cargo || die "cargo is required to build BitBar; install a Rust toolchain first"
     have pkg-config || die "pkg-config is required to find ALSA and libxkbcommon"
     if ! pkg-config --exists alsa 2>/dev/null; then
@@ -393,15 +593,6 @@ check_build_dependencies() {
     fi
     if ! pkg-config --exists xkbcommon 2>/dev/null; then
         die "libxkbcommon development headers are missing (Debian/Ubuntu: libxkbcommon-dev; Arch: libxkbcommon)"
-    fi
-    if ! have mpv; then
-        warn "mpv was not found; BitBar's MPV fallback will not work until it is installed"
-    fi
-    if ! have yt-dlp; then
-        warn "yt-dlp was not found; YouTube stream resolution may fail until it is installed"
-    fi
-    if ! have fc-match; then
-        warn "fc-match was not found; native text needs fontconfig"
     fi
 }
 
@@ -785,14 +976,24 @@ kde_chord_in_use() {
 
 
 
+stop_kde_kglobalaccel() {
+    kde_kga_stopped=false
+    if have systemctl && systemctl --user is-active --quiet plasma-kglobalaccel.service 2>/dev/null; then
+        if systemctl --user stop plasma-kglobalaccel.service >/dev/null 2>&1; then
+            kde_kga_stopped=true
+        fi
+    fi
+}
+
 reload_kde_shortcuts() {
     if have kbuildsycoca6; then
         kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
     elif have kbuildsycoca5; then
         kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
     fi
-    if have systemctl && systemctl --user is-active --quiet plasma-kglobalaccel.service 2>/dev/null; then
-        if systemctl --user restart plasma-kglobalaccel.service >/dev/null 2>&1; then
+    if have systemctl; then
+        if systemctl --user restart plasma-kglobalaccel.service >/dev/null 2>&1 \
+            || systemctl --user start plasma-kglobalaccel.service >/dev/null 2>&1; then
             say "Reloaded KDE global shortcuts."
             return 0
         fi
@@ -858,17 +1059,21 @@ configure_kde_keybind() {
         keybind_status=skipped
         return 0
     fi
-    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Popup\nExec=%s popup\nNoDisplay=true\n' \
+    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Popup\nComment=Open BitBar search popup\nExec=%s popup\nIcon=multimedia-player\nNoDisplay=true\nTerminal=false\nStartupNotify=false\nX-KDE-GlobalAccel-CommandShortcut=true\n' \
         "$dest" > "$desktop_file"; then
         warn "could not write $desktop_file; skipping keybind setup"
         keybind_status=skipped
         return 0
     fi
+    stop_kde_kglobalaccel
     if [ "${KDE_SESSION_VERSION:-}" = "5" ] && have kwriteconfig5; then
         if ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
             --key "_k_friendly_name" "BitBar Popup" 2>/dev/null \
             || ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
             --key "_launch" "${kb_kde_chord},none,Launch BitBar Popup" 2>/dev/null; then
+            if [ "${kde_kga_stopped:-false}" = true ]; then
+                systemctl --user start plasma-kglobalaccel.service >/dev/null 2>&1 || true
+            fi
             warn "could not write $kglobal_rc with kwriteconfig5; skipping keybind setup"
             keybind_status=skipped
             return 0
@@ -878,6 +1083,9 @@ configure_kde_keybind() {
             --key "_k_friendly_name" "BitBar Popup" 2>/dev/null \
             || ! kwriteconfig6 --file "$kglobal_rc" --group "services" --group "bitbar-popup.desktop" \
             --key "_launch" "${kb_kde_chord},none,Launch BitBar Popup" 2>/dev/null; then
+            if [ "${kde_kga_stopped:-false}" = true ]; then
+                systemctl --user start plasma-kglobalaccel.service >/dev/null 2>&1 || true
+            fi
             warn "could not write $kglobal_rc with kwriteconfig6; skipping keybind setup"
             keybind_status=skipped
             return 0
@@ -887,6 +1095,9 @@ configure_kde_keybind() {
             --key "_k_friendly_name" "BitBar Popup" 2>/dev/null \
             || ! kwriteconfig5 --file "$kglobal_rc" --group "bitbar-popup.desktop" \
             --key "_launch" "${kb_kde_chord},none,Launch BitBar Popup" 2>/dev/null; then
+            if [ "${kde_kga_stopped:-false}" = true ]; then
+                systemctl --user start plasma-kglobalaccel.service >/dev/null 2>&1 || true
+            fi
             warn "could not write $kglobal_rc with kwriteconfig5; skipping keybind setup"
             keybind_status=skipped
             return 0
@@ -1477,7 +1688,7 @@ patch_kde_plasma() {
     kglobal_rc=$config_home/kglobalshortcutsrc
 
     mkdir -p -- "$app_dir" "$config_home" || return 1
-    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Mini\nComment=Open BitBar floating mini-player\nExec=%s mini\nIcon=multimedia-player\nCategories=AudioVideo;Audio;Player;\n' \
+    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Mini\nComment=Open BitBar floating mini-player\nExec=%s mini\nIcon=multimedia-player\nTerminal=false\nStartupNotify=false\nX-KDE-GlobalAccel-CommandShortcut=true\nCategories=AudioVideo;Audio;Player;\n' \
         "$dest" > "$mini_desktop"; then
         warn "could not write $mini_desktop; skipping KDE panel widget setup"
         return 1
@@ -1486,6 +1697,7 @@ patch_kde_plasma() {
     # Register a Meta+Alt+M shortcut for BitBar Mini if free and kwriteconfig is present.
     if ! [ -f "$kglobal_rc" ] || ! grep -F -q 'bitbar-mini.desktop' "$kglobal_rc" 2>/dev/null; then
         if ! kde_chord_in_use "Meta+Alt+M" "$kglobal_rc" && ! grep -F -q 'Meta+Alt+M,' "$kglobal_rc" 2>/dev/null; then
+            stop_kde_kglobalaccel
             if [ "${KDE_SESSION_VERSION:-}" != "5" ] && have kwriteconfig6; then
                 kwriteconfig6 --file "$kglobal_rc" --group "services" --group "bitbar-mini.desktop" \
                     --key "_k_friendly_name" "BitBar Mini" 2>/dev/null || true
@@ -1654,7 +1866,7 @@ configure_keybind() {
         configure_sway_keybind "$config_home/sway/config"
         return 0
     fi
-    if [ -f "$config_home/kglobalshortcutsrc" ]; then
+    if [ -f "$config_home/kglobalshortcutsrc" ] || [ -f "$config_home/plasma-org.kde.plasma.desktop-appletsrc" ] || have plasmashell; then
         configure_kde_keybind "$config_home"
         return 0
     fi
@@ -1663,6 +1875,30 @@ configure_keybind() {
     say "Automatic keybind setup is not supported for this shell; printing keybind command for $kb_display."
     keybind_status=unsupported
     return 0
+}
+
+configure_autostart() {
+    if [ "$autostart_enabled" = false ]; then
+        say "Skipped daemon autostart setup (--no-autostart)."
+        autostart_status=disabled
+        return 0
+    fi
+    config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
+    autostart_dir=$config_home/autostart
+    autostart_file=$autostart_dir/bitbar-daemon.desktop
+    if ! mkdir -p -- "$autostart_dir"; then
+        warn "could not create $autostart_dir; skipping daemon autostart setup"
+        autostart_status=skipped
+        return 0
+    fi
+    if ! printf '[Desktop Entry]\nType=Application\nName=BitBar Daemon\nComment=Start BitBar background audio and MPRIS daemon\nExec=%s daemon run\nTryExec=%s\nNoDisplay=true\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n' \
+        "$dest" "$dest" > "$autostart_file"; then
+        warn "could not write $autostart_file; skipping daemon autostart setup"
+        autostart_status=skipped
+        return 0
+    fi
+    say "Configured daemon autostart in $autostart_file"
+    autostart_status=added
 }
 
 install_binary() {
@@ -1742,6 +1978,13 @@ install_binary() {
         "$dest" doctor 2>&1 || true
     fi
 
+    ensure_runtime_dependencies
+    configure_autostart
+    if [ "$autostart_enabled" = true ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        if "$dest" daemon start >/dev/null 2>&1; then
+            say "BitBar daemon is running."
+        fi
+    fi
     configure_keybind
     configure_bar
 
@@ -1791,6 +2034,11 @@ main() {
     fi
     if [ "${BITBAR_OFFLINE:-}" = "1" ]; then
         offline=true
+    fi
+    if [ "${BITBAR_INSTALL_DEPS:-}" = "1" ]; then
+        deps_mode=auto
+    elif [ "${BITBAR_INSTALL_DEPS:-}" = "0" ]; then
+        deps_mode=none
     fi
     if [ "${BITBAR_PREBUILT:-1}" = "0" ]; then
         prebuilt=false
