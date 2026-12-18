@@ -519,7 +519,7 @@ impl WarmAudioEngine {
     }
 
     fn clear_if_token(&self, token: u64, tx: &std::sync::mpsc::Sender<WarmCommand>) {
-        if self.active_token.load(Ordering::Acquire) == token {
+        if token != 0 && self.active_token.load(Ordering::Acquire) == token {
             self.swap_slot.swap_in(None);
             let _ = tx.send(WarmCommand::SetPlaying(false));
         }
@@ -847,7 +847,7 @@ enum AudioCommand {
     Volume(f64),
     SeekRelative(f64),
     SeekAbsolute(f64),
-    SeekTo(f64, bool, std::sync::mpsc::SyncSender<()>),
+    SeekTo(f64, bool, std::sync::mpsc::SyncSender<Result<(), String>>),
     Eq([i8; 5]),
     Stop,
 }
@@ -1045,7 +1045,7 @@ impl NativeAudioHandle {
         self.send(AudioCommand::SeekTo(seconds, paused, ack_tx))?;
         ack_rx
             .recv_timeout(std::time::Duration::from_secs(4))
-            .map_err(|_| "native audio seek timed out".to_owned())
+            .map_err(|_| "native audio seek timed out".to_owned())?
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -1280,16 +1280,36 @@ struct DecodeLoopCtx {
 }
 
 impl DecodeLoopCtx {
+    fn ensure_installed(&mut self, next_source: Option<Arc<TrackPlaybackSource>>) {
+        if self.token == 0 {
+            self.token = self.engine.allocate_token();
+            let src = next_source.unwrap_or_else(|| Arc::clone(&self.current_source));
+            self.engine.install_source(src);
+        } else if let Some(src) = next_source {
+            self.engine.install_source(src);
+        }
+    }
+
     fn handle_command(&mut self, cmd: AudioCommand) -> CmdOutcome {
         match cmd {
             AudioCommand::Toggle => {
                 let next = !self.counters.paused.load(Ordering::Relaxed);
                 self.counters.paused.store(next, Ordering::Release);
+                if !next {
+                    self.ensure_installed(None);
+                } else if self.token == 0 {
+                    return CmdOutcome::Continue;
+                }
                 let _ = self.warm_tx.send(WarmCommand::SetPlaying(!next));
                 CmdOutcome::Continue
             }
             AudioCommand::Pause(paused) => {
                 self.counters.paused.store(paused, Ordering::Release);
+                if !paused {
+                    self.ensure_installed(None);
+                } else if self.token == 0 {
+                    return CmdOutcome::Continue;
+                }
                 let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
                 CmdOutcome::Continue
             }
@@ -1304,26 +1324,30 @@ impl DecodeLoopCtx {
             AudioCommand::SeekRelative(seconds) => {
                 let cur = self.counters.read_state(&self.engine.volume).position;
                 let was_paused = self.counters.paused.load(Ordering::Relaxed);
-                self.perform_seek((cur + seconds).max(0.0), was_paused)
+                self.perform_seek((cur + seconds).max(0.0), was_paused).0
             }
-            AudioCommand::SeekAbsolute(seconds) => self.perform_seek(seconds.max(0.0), false),
+            AudioCommand::SeekAbsolute(seconds) => self.perform_seek(seconds.max(0.0), false).0,
             AudioCommand::SeekTo(seconds, paused, ack) => {
-                let outcome = self.perform_seek(seconds.max(0.0), paused);
-                let _ = ack.send(());
+                let (outcome, res) = self.perform_seek(seconds.max(0.0), paused);
+                let _ = ack.send(res);
                 outcome
             }
             AudioCommand::Stop => CmdOutcome::Stop,
         }
     }
 
-    fn perform_seek(&mut self, seconds: f64, paused: bool) -> CmdOutcome {
+    fn perform_seek(&mut self, seconds: f64, paused: bool) -> (CmdOutcome, Result<(), String>) {
         let samples_per_second = self.sample_rate_out as usize * self.channels_out;
         let current_cursor = self.counters.cursor_samples.load(Ordering::Relaxed);
         // Fast path: unpausing/starting right at byte 0 without throwing away pre-buffered ring!
-        if seconds <= 0.05 && current_cursor <= self.channels_out * 64 && !self.hit_eof {
+        if seconds <= 0.05
+            && current_cursor <= self.channels_out * 64
+            && (!self.hit_eof || self.token == 0)
+        {
             self.counters.paused.store(paused, Ordering::Release);
+            self.ensure_installed(None);
             let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
-            return CmdOutcome::Continue;
+            return (CmdOutcome::Continue, Ok(()));
         }
         let whole_secs = seconds.floor() as i64;
         let nanos = ((seconds - whole_secs as f64) * 1_000_000_000.0)
@@ -1341,9 +1365,13 @@ impl DecodeLoopCtx {
             )
             .is_err()
         {
+            if self.token == 0 {
+                // Keep any active track undisturbed when a staged seek fails.
+                return (CmdOutcome::Continue, Err("native audio seek failed".into()));
+            }
             self.counters.paused.store(paused, Ordering::Release);
             let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
-            return CmdOutcome::Continue;
+            return (CmdOutcome::Continue, Ok(()));
         }
         self.decoder.reset();
         self.resampler.reset();
@@ -1367,9 +1395,9 @@ impl DecodeLoopCtx {
             counters: Arc::clone(&self.counters),
         });
         self.current_source = Arc::clone(&next_source);
-        self.engine.install_source(next_source);
+        self.ensure_installed(Some(next_source));
         let _ = self.warm_tx.send(WarmCommand::SetPlaying(!paused));
-        CmdOutcome::Sought
+        (CmdOutcome::Sought, Ok(()))
     }
 }
 
@@ -1584,9 +1612,16 @@ fn run_decode_worker(
         ),
     };
 
-    let token = engine.allocate_token();
-    engine.install_source(Arc::clone(&current_source));
-    let _ = warm_tx.send(WarmCommand::SetPlaying(!initial_paused));
+    // Staged (`initial_paused = true`) handles stay isolated until explicitly seeked/resumed,
+    // so a background add-on probe never pauses or replaces an active playing track.
+    let token = if initial_paused {
+        0
+    } else {
+        let allocated = engine.allocate_token();
+        engine.install_source(Arc::clone(&current_source));
+        let _ = warm_tx.send(WarmCommand::SetPlaying(true));
+        allocated
+    };
 
     if ready_tx
         .send(Ok((Arc::clone(&counters), pipeline)))
@@ -2056,6 +2091,94 @@ mod tests {
             Ok(super::WarmCommand::SetPlaying(false))
         ));
         assert!(matches!(slot.take_in_callback(), Some(None)));
+    }
+
+    #[test]
+    fn staged_initial_paused_handle_does_not_interrupt_active_warm_source() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spec = super::WarmSpec {
+            sample_rate: 44_100,
+            channels: 2,
+            output_format_name: "Float32",
+            device_name: "test-device".into(),
+            buffer_info: "Auto (CPAL)".into(),
+        };
+        let shared = Arc::new(super::WarmShared {
+            lock: std::sync::Mutex::new(Some(Ok(super::WarmInitState { spec: Ok(spec), tx }))),
+            cv: std::sync::Condvar::new(),
+        });
+        let slot = Arc::new(AtomicArcSlot::new());
+        let engine = Arc::new(super::WarmAudioEngine {
+            shared,
+            swap_slot: Arc::clone(&slot),
+            active_token: AtomicU64::new(0),
+            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            eq_snapshot: Arc::new(AtomicEqSnapshot::new([0; 5])),
+            worker: std::sync::Mutex::new(None),
+        });
+
+        let active_token = engine.allocate_token();
+        let active_counters = Arc::new(TrackCounters {
+            generation: AtomicU64::new(1),
+            cursor_samples: AtomicUsize::new(0),
+            total_samples: AtomicUsize::new(44_100),
+            paused: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            sample_rate: 44_100,
+            channels: 2,
+            timing: None,
+        });
+        let active_src = Arc::new(TrackPlaybackSource {
+            ring: SpscRing::with_capacity(1024),
+            generation: 1,
+            eof: AtomicBool::new(false),
+            counters: Arc::clone(&active_counters),
+        });
+        engine.install_source(Arc::clone(&active_src));
+        assert!(slot.take_in_callback().is_some());
+
+        let fixture =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.m4a");
+        let staged = super::NativeAudioHandle::start_file_on_engine(
+            Some(Arc::clone(&engine)),
+            fixture.clone(),
+            100,
+            [0; 5],
+            true,
+            None,
+        )
+        .expect("start staged handle");
+
+        // Staging an `initial_paused = true` handle must neither touch active_token, swap_slot, nor CPAL pause state.
+        assert_eq!(engine.active_token.load(Ordering::Acquire), active_token);
+        assert!(slot.take_in_callback().is_none());
+        assert!(rx.try_recv().is_err());
+
+        // Dropping an unactivated staged handle must also leave the active source playing.
+        drop(staged);
+        assert_eq!(engine.active_token.load(Ordering::Acquire), active_token);
+        assert!(slot.take_in_callback().is_none());
+        assert!(rx.try_recv().is_err());
+
+        // Activating via seek_to_sync(0.0, false) installs the source and starts CPAL.
+        let staged2 = super::NativeAudioHandle::start_file_on_engine(
+            Some(Arc::clone(&engine)),
+            fixture,
+            100,
+            [0; 5],
+            true,
+            None,
+        )
+        .expect("start staged handle 2");
+        staged2.seek_to_sync(0.0, false).expect("activate staged2");
+        assert!(engine.active_token.load(Ordering::Acquire) > active_token);
+        assert!(matches!(slot.take_in_callback(), Some(Some(_))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::WarmCommand::SetPlaying(true))
+        ));
+        staged2.stop().ok();
     }
 
     #[test]
