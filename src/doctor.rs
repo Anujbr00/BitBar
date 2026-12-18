@@ -26,7 +26,9 @@ pub fn run() -> Result<(), String> {
     fn runtime_is_private(path: &Path) -> bool {
         path.is_absolute()
             && fs::metadata(path).is_ok_and(|info| {
-                info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0
+                info.is_dir()
+                    && info.uid() == unsafe { libc::geteuid() }
+                    && info.mode() & 0o077 == 0
             })
     }
 
@@ -90,7 +92,11 @@ pub fn run() -> Result<(), String> {
     ] {
         println!(
             "{tool}: {} ({role})",
-            if crate::platform::on_path(tool) { "found" } else { "not found" }
+            if crate::platform::on_path(tool) {
+                "found"
+            } else {
+                "not found"
+            }
         );
     }
     let bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty())
@@ -140,7 +146,11 @@ pub fn run() -> Result<(), String> {
     ] {
         println!(
             "{tool}: {} ({role})",
-            if crate::platform::on_path(tool) { "found" } else { "not found" }
+            if crate::platform::on_path(tool) {
+                "found"
+            } else {
+                "not found"
+            }
         );
     }
     runtime.map(|_| ())

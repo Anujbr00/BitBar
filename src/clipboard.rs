@@ -34,7 +34,9 @@ pub fn read_text(max_bytes: usize) -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, OpenClipboard,
+        };
         use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
         use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 

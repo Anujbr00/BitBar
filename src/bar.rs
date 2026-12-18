@@ -358,14 +358,22 @@ mod tests {
         let mut idle = status();
         idle.playing = false;
         assert_eq!(render(&idle, Options::default()), None);
-        let always = Options { always: true, ..Options::default() };
+        let always = Options {
+            always: true,
+            ..Options::default()
+        };
         assert_eq!(render(&idle, always).as_deref(), Some("♪ BitBar"));
     }
 
     #[test]
     fn plain_text_supports_any_bar_and_icon_styles() {
         let status = status();
-        let options = |icons, progress| Options { format: Format::Plain, icons, progress, always: false };
+        let options = |icons, progress| Options {
+            format: Format::Plain,
+            icons,
+            progress,
+            always: false,
+        };
         assert_eq!(
             render(&status, options(Icons::Unicode, false)).unwrap(),
             "▶ An Artist — A <Song> & \"More\""
@@ -393,7 +401,12 @@ mod tests {
 
     #[test]
     fn pango_markup_is_escaped_and_keeps_the_progress_bar() {
-        let options = Options { format: Format::Pango, icons: Icons::Unicode, progress: true, always: false };
+        let options = Options {
+            format: Format::Pango,
+            icons: Icons::Unicode,
+            progress: true,
+            always: false,
+        };
         assert_eq!(
             render(&status(), options).unwrap(),
             "▶ <b>An Artist — A &lt;Song&gt; &amp; &quot;More&quot;</b> ███░░░░░░░ 0:50/3:20"
@@ -402,7 +415,12 @@ mod tests {
 
     #[test]
     fn json_output_carries_waybar_fields_and_bounded_tooltip() {
-        let options = Options { format: Format::Json, icons: Icons::Unicode, progress: false, always: false };
+        let options = Options {
+            format: Format::Json,
+            icons: Icons::Unicode,
+            progress: false,
+            always: false,
+        };
         let rendered = render(&status(), options).unwrap();
         assert!(!rendered.contains("secret-token"));
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
@@ -414,7 +432,10 @@ mod tests {
         assert_eq!(value["progress"], 0.25);
         assert_eq!(value["duration_label"], "3:20");
         assert_eq!(value["volume_percent"], 80);
-        assert_eq!(value["up_next"], serde_json::json!(["Next Song — Next Artist"]));
+        assert_eq!(
+            value["up_next"],
+            serde_json::json!(["Next Song — Next Artist"])
+        );
         let tooltip = value["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("An Album"));
         assert!(tooltip.contains("███░░░░░░░ 0:50/3:20"));
@@ -428,7 +449,12 @@ mod tests {
     fn progress_is_omitted_without_a_known_duration() {
         let mut status = status();
         status.duration = 0.0;
-        let options = Options { format: Format::Plain, icons: Icons::Unicode, progress: true, always: false };
+        let options = Options {
+            format: Format::Plain,
+            icons: Icons::Unicode,
+            progress: true,
+            always: false,
+        };
         assert_eq!(
             render(&status, options).unwrap(),
             "▶ An Artist — A <Song> & \"More\""

@@ -66,7 +66,9 @@ fn http_client() -> &'static Client {
 }
 
 pub fn config_path() -> PathBuf {
-    crate::platform::config_base_dir().join("bitchord").join("resonance.json")
+    crate::platform::config_base_dir()
+        .join("bitchord")
+        .join("resonance.json")
 }
 
 fn load_config_from(path: &Path) -> Option<ResonanceConfig> {
@@ -101,8 +103,9 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(DEFAULT_BASE_URL.into());
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| "Enter a valid Resonance server URL (e.g. https://resonance.env.pm)".to_owned())?;
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        "Enter a valid Resonance server URL (e.g. https://resonance.env.pm)".to_owned()
+    })?;
     if !matches!(parsed.scheme(), "https" | "http") {
         return Err("Resonance server URL must use https:// or http://".into());
     }
@@ -127,7 +130,10 @@ pub fn validate_username(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err("Enter a valid Resonance username".into());
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#')) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+    {
         return Err("Resonance username contains invalid characters".into());
     }
     Ok(trimmed.to_owned())
@@ -174,7 +180,9 @@ fn problem_detail(body: &str, fallback: &str) -> String {
         let title = json.get("title").and_then(Value::as_str);
         let detail = json.get("detail").and_then(Value::as_str);
         match (title, detail) {
-            (Some(t), Some(d)) if !d.is_empty() && !t.eq_ignore_ascii_case(d) => return format!("{t}: {d}"),
+            (Some(t), Some(d)) if !d.is_empty() && !t.eq_ignore_ascii_case(d) => {
+                return format!("{t}: {d}")
+            }
             (_, Some(d)) if !d.is_empty() => return d.to_owned(),
             (Some(t), _) if !t.is_empty() => return t.to_owned(),
             _ => {}
@@ -213,7 +221,12 @@ pub fn connect_api_key(
     })
 }
 
-fn verify_api_key_at(client: &Client, base_url: &str, username: &str, token: &str) -> Result<String, String> {
+fn verify_api_key_at(
+    client: &Client,
+    base_url: &str,
+    username: &str,
+    token: &str,
+) -> Result<String, String> {
     // Check `/profile` rather than `/nowplaying` because Resonance returns 404 on `/nowplaying` when idle.
     let user_check = client
         .get(format!("{base_url}/api/v1/users/{username}/profile"))
@@ -237,7 +250,9 @@ fn verify_api_key_at(client: &Client, base_url: &str, username: &str, token: &st
         .unwrap_or_else(|| username.to_owned());
 
     let auth_check = client
-        .get(format!("{base_url}/api/v1/users/{canonical_username}/sessions"))
+        .get(format!(
+            "{base_url}/api/v1/users/{canonical_username}/sessions"
+        ))
         .bearer_auth(token)
         .send()
         .map_err(|_| format!("Could not verify Resonance token with {base_url}"))?;
@@ -248,14 +263,21 @@ fn verify_api_key_at(client: &Client, base_url: &str, username: &str, token: &st
         401 => Err("Resonance rejected this API key or session token (401 Unauthorized)".into()),
         403 => {
             if body.to_ascii_lowercase().contains("account") {
-                Err(format!("This key does not belong to '@{canonical_username}'"))
+                Err(format!(
+                    "This key does not belong to '@{canonical_username}'"
+                ))
             } else {
                 // Scrobble-only scoped API keys may receive 403 on `/sessions` while still valid for `/nowplaying` and `/listens`.
                 Ok(canonical_username)
             }
         }
-        404 => Err(format!("Resonance user '@{canonical_username}' was not found")),
-        code => Err(problem_detail(&body, &format!("Resonance check failed (HTTP {code})"))),
+        404 => Err(format!(
+            "Resonance user '@{canonical_username}' was not found"
+        )),
+        code => Err(problem_detail(
+            &body,
+            &format!("Resonance check failed (HTTP {code})"),
+        )),
     }
 }
 
@@ -300,7 +322,10 @@ fn login_password_at(
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return Err(problem_detail(&text, &format!("Resonance login failed (HTTP {})", status.as_u16())));
+        return Err(problem_detail(
+            &text,
+            &format!("Resonance login failed (HTTP {})", status.as_u16()),
+        ));
     }
     let json: Value = serde_json::from_str(&text)
         .map_err(|_| "Resonance login returned an unexpected response".to_owned())?;
@@ -309,7 +334,10 @@ fn login_password_at(
         .or_else(|| json.get("key"))
         .or_else(|| json.get("token"))
         .or_else(|| json.get("api_key"))
-        .or_else(|| json.get("session").and_then(|s| s.get("key").or_else(|| s.get("token"))))
+        .or_else(|| {
+            json.get("session")
+                .and_then(|s| s.get("key").or_else(|| s.get("token")))
+        })
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "Resonance login did not include a session key".to_owned())?;
@@ -332,7 +360,9 @@ pub fn set_base_url(base_url: &str) -> Result<ScrobbleStatus, String> {
     let validated = validate_base_url(base_url)?;
     let path = config_path();
     let Some(mut cfg) = load_config_from(&path) else {
-        return Err("Connect your Resonance account first (`bitbar scrobble connect <user> <key>`)".into());
+        return Err(
+            "Connect your Resonance account first (`bitbar scrobble connect <user> <key>`)".into(),
+        );
     };
     cfg.base_url = validated.clone();
     save_config_to(&path, &cfg)?;
@@ -427,7 +457,12 @@ pub fn listen_payload(track: &Track, duration_secs: f64) -> Value {
     Value::Object(map)
 }
 
-fn post_now_playing_with_config(client: &Client, cfg: &ResonanceConfig, track: &Track, duration_secs: f64) -> Result<(), String> {
+fn post_now_playing_with_config(
+    client: &Client,
+    cfg: &ResonanceConfig,
+    track: &Track,
+    duration_secs: f64,
+) -> Result<(), String> {
     if !cfg.enabled || track.title.trim().is_empty() {
         return Ok(());
     }
@@ -442,11 +477,19 @@ fn post_now_playing_with_config(client: &Client, cfg: &ResonanceConfig, track: &
     if resp.status().is_success() {
         Ok(())
     } else {
-        Err(format!("Resonance now-playing HTTP {}", resp.status().as_u16()))
+        Err(format!(
+            "Resonance now-playing HTTP {}",
+            resp.status().as_u16()
+        ))
     }
 }
 
-fn post_listen_with_config(client: &Client, cfg: &ResonanceConfig, track: &Track, duration_secs: f64) -> Result<(), String> {
+fn post_listen_with_config(
+    client: &Client,
+    cfg: &ResonanceConfig,
+    track: &Track,
+    duration_secs: f64,
+) -> Result<(), String> {
     if !cfg.enabled || track.title.trim().is_empty() {
         return Ok(());
     }
@@ -535,7 +578,10 @@ mod tests {
 
     #[test]
     fn url_username_and_connect_input_are_validated() {
-        assert_eq!(validate_base_url("https://resonance.env.pm/").unwrap(), "https://resonance.env.pm");
+        assert_eq!(
+            validate_base_url("https://resonance.env.pm/").unwrap(),
+            "https://resonance.env.pm"
+        );
         assert_eq!(validate_base_url("").unwrap(), "https://resonance.env.pm");
         assert!(validate_base_url("ftp://resonance.env.pm").is_err());
         assert_eq!(validate_username("@anuj").unwrap(), "anuj");
@@ -548,7 +594,8 @@ mod tests {
 
     #[test]
     fn private_config_redacts_secret_and_posts_to_local_mock_resonance() {
-        let temp_dir = std::env::temp_dir().join(format!("bitbar-resonance-test-{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("bitbar-resonance-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&temp_dir);
         let cfg_path = temp_dir.join("resonance.json");
 
@@ -593,7 +640,9 @@ mod tests {
 
         let recorded = handle.join().unwrap();
         assert!(recorded[0].contains("POST /api/v1/users/anuj/nowplaying HTTP/1.1"));
-        assert!(recorded[0].to_ascii_lowercase().contains("authorization: bearer secret-api-key-999"));
+        assert!(recorded[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-api-key-999"));
         assert!(recorded[1].contains("POST /api/v1/users/anuj/listens HTTP/1.1"));
         assert!(recorded[1].contains("\"duration_ms\":210000"));
 
@@ -628,7 +677,10 @@ mod tests {
                         } else if lower.contains("authorization: bearer rk_scoped") {
                             ("403 Forbidden", r#"{"detail":"missing scope"}"#.to_owned())
                         } else {
-                            ("401 Unauthorized", r#"{"detail":"invalid token"}"#.to_owned())
+                            (
+                                "401 Unauthorized",
+                                r#"{"detail":"invalid token"}"#.to_owned(),
+                            )
                         }
                     }
                     _ => ("404 Not Found", r#"{"detail":"not found"}"#.to_owned()),
@@ -645,9 +697,15 @@ mod tests {
         let base_url = format!("http://{addr}");
 
         // Canonicalizes username casing from /profile even when /nowplaying would have been 404.
-        assert_eq!(verify_api_key_at(client, &base_url, "aizen07", "rk_good").unwrap(), "Aizen07");
+        assert_eq!(
+            verify_api_key_at(client, &base_url, "aizen07", "rk_good").unwrap(),
+            "Aizen07"
+        );
         // Scoped API keys that get 403 (non-account mismatch) on /sessions still verify.
-        assert_eq!(verify_api_key_at(client, &base_url, "Aizen07", "rk_scoped").unwrap(), "Aizen07");
+        assert_eq!(
+            verify_api_key_at(client, &base_url, "Aizen07", "rk_scoped").unwrap(),
+            "Aizen07"
+        );
         // Invalid keys fail cleanly.
         assert!(verify_api_key_at(client, &base_url, "Aizen07", "rk_bad").is_err());
         // Truly missing users fail on /profile.

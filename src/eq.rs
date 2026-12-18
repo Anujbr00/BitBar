@@ -20,25 +20,50 @@ struct Band {
 
 impl Band {
     fn flat() -> Self {
-        Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: [0.0; 2], z2: [0.0; 2] }
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
     }
 
     fn peaking(sample_rate: f32, frequency: f32, gain_db: f32) -> Option<Self> {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 || frequency <= 0.0 || frequency >= sample_rate / 2.0 || gain_db == 0.0 {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || frequency <= 0.0
+            || frequency >= sample_rate / 2.0
+            || gain_db == 0.0
+        {
             return None;
         }
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * frequency / sample_rate;
         let alpha = w0.sin() / (2.0 * BAND_Q);
         let a0 = 1.0 + alpha / a;
-        if !a0.is_finite() || a0.abs() < f32::EPSILON { return None; }
+        if !a0.is_finite() || a0.abs() < f32::EPSILON {
+            return None;
+        }
         let b0 = (1.0 + alpha * a) / a0;
         let b1 = (-2.0 * w0.cos()) / a0;
         let b2 = (1.0 - alpha * a) / a0;
         let a1 = (-2.0 * w0.cos()) / a0;
         let a2 = (1.0 - alpha / a) / a0;
-        if [b0, b1, b2, a1, a2].iter().any(|value| !value.is_finite()) { return None; }
-        Some(Self { b0, b1, b2, a1, a2, z1: [0.0; 2], z2: [0.0; 2] })
+        if [b0, b1, b2, a1, a2].iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        })
     }
 
     fn process(&mut self, channel: usize, sample: f32) -> f32 {
@@ -47,7 +72,13 @@ impl Band {
         let y = self.b0 * x + self.z1[channel];
         self.z1[channel] = self.b1 * x - self.a1 * y + self.z2[channel];
         self.z2[channel] = self.b2 * x - self.a2 * y;
-        if y.is_finite() { y } else { self.z1[channel] = 0.0; self.z2[channel] = 0.0; 0.0 }
+        if y.is_finite() {
+            y
+        } else {
+            self.z1[channel] = 0.0;
+            self.z2[channel] = 0.0;
+            0.0
+        }
     }
 }
 
@@ -64,7 +95,13 @@ impl Equalizer {
         let mut eq = Self {
             sample_rate: sample_rate as f32,
             channels: channels.clamp(1, 2),
-            bands: [Band::flat(), Band::flat(), Band::flat(), Band::flat(), Band::flat()],
+            bands: [
+                Band::flat(),
+                Band::flat(),
+                Band::flat(),
+                Band::flat(),
+                Band::flat(),
+            ],
             active: false,
         };
         eq.set_gains(gains);
@@ -81,15 +118,26 @@ impl Equalizer {
                 continue;
             }
             match Band::peaking(self.sample_rate, BAND_FREQUENCIES[index], gain) {
-                Some(filtered) => { *band = filtered; self.active = true; }
-                None => { *band = Band::flat(); }
+                Some(filtered) => {
+                    *band = filtered;
+                    self.active = true;
+                }
+                None => {
+                    *band = Band::flat();
+                }
             }
         }
     }
 
     /// Process one sample at its interleaved index, maintaining channel alignment after a seek.
     pub fn process_sample(&mut self, index: usize, sample: f32) -> f32 {
-        if !self.active { return if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }; }
+        if !self.active {
+            return if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
         let channel = index % self.channels;
         let mut value = if sample.is_finite() { sample } else { 0.0 };
         for band in self.bands.iter_mut() {
@@ -101,7 +149,9 @@ impl Equalizer {
     /// Test helper for processing complete interleaved buffers.
     #[cfg(test)]
     fn process_interleaved(&mut self, samples: &mut [f32]) {
-        if !self.active { return; }
+        if !self.active {
+            return;
+        }
         for (index, sample) in samples.iter_mut().enumerate() {
             *sample = self.process_sample(index, *sample);
         }
@@ -113,14 +163,20 @@ mod tests {
     use super::*;
 
     fn sine(frequency: f32, sample_rate: f32, frames: usize, amplitude: f32) -> Vec<f32> {
-        (0..frames).map(|frame| {
-            let value = amplitude * (2.0 * PI * frequency * frame as f32 / sample_rate).sin();
-            (value, value)
-        }).flat_map(|(left, right)| [left, right]).collect()
+        (0..frames)
+            .map(|frame| {
+                let value = amplitude * (2.0 * PI * frequency * frame as f32 / sample_rate).sin();
+                (value, value)
+            })
+            .flat_map(|(left, right)| [left, right])
+            .collect()
     }
 
     fn peak(samples: &[f32]) -> f32 {
-        samples.iter().skip(4000).fold(0.0_f32, |max, value| max.max(value.abs()))
+        samples
+            .iter()
+            .skip(4000)
+            .fold(0.0_f32, |max, value| max.max(value.abs()))
     }
 
     #[test]
@@ -152,7 +208,9 @@ mod tests {
         samples[0] = f32::NAN;
         samples[1] = f32::INFINITY;
         eq.process_interleaved(&mut samples);
-        assert!(samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0));
+        assert!(samples
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() <= 1.0));
     }
 
     #[test]

@@ -13,7 +13,9 @@ fn connect() -> Result<Option<Stream>, String> {
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
             ) =>
         {
             Ok(None)
@@ -31,7 +33,11 @@ mod os {
     use std::os::unix::fs::MetadataExt;
 
     pub(super) fn peer_pid(stream: &Stream) -> Option<libc::pid_t> {
-        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // Linux supplies the socket peer's credentials, independent of the daemon protocol.
         let result = unsafe {
@@ -96,7 +102,10 @@ mod os {
         Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
     }
 
-    pub(super) fn wait_for_shutdown(stream: &Stream, send_shutdown: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    pub(super) fn wait_for_shutdown(
+        stream: &Stream,
+        send_shutdown: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let pid = peer_pid(stream)
             .ok_or_else(|| "could not verify the BitBar daemon process".to_owned())?;
         let handle = pid_handle(pid);
@@ -108,7 +117,11 @@ mod os {
                 return Err("the old BitBar daemon did not exit before the deadline".into());
             }
             if let Some(handle) = &handle {
-                let mut fd = libc::pollfd { fd: handle.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let mut fd = libc::pollfd {
+                    fd: handle.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis().max(1) as i32) };
                 if ready > 0 && fd.revents & libc::POLLIN != 0 {
                     return Ok(());
@@ -119,7 +132,9 @@ mod os {
             } else {
                 match super::connect()? {
                     None => return Ok(()),
-                    Some(stream) if peer_pid(&stream).is_some_and(|peer| peer != pid) => return Ok(()),
+                    Some(stream) if peer_pid(&stream).is_some_and(|peer| peer != pid) => {
+                        return Ok(())
+                    }
                     _ => std::thread::sleep(Duration::from_millis(30)),
                 }
             }
@@ -157,7 +172,9 @@ mod os {
             if ok == 0 || size == 0 {
                 return None;
             }
-            Some(PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
+            Some(PathBuf::from(String::from_utf16_lossy(
+                &buf[..size as usize],
+            )))
         }
     }
 
@@ -198,7 +215,10 @@ mod os {
         }
     }
 
-    pub(super) fn wait_for_shutdown(_stream: &Stream, send_shutdown: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    pub(super) fn wait_for_shutdown(
+        _stream: &Stream,
+        send_shutdown: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         send_shutdown()?;
         let until = Instant::now() + DEADLINE;
         while Instant::now() < until {
@@ -226,7 +246,9 @@ pub fn stop_idle() -> Result<bool, String> {
         .set_read_timeout(Some(DEADLINE))
         .and_then(|()| stream.set_write_timeout(Some(DEADLINE)))
         .map_err(|_| "could not configure the daemon shutdown request".to_owned())?;
-    let probe = stream.try_clone().map_err(|_| "could not clone daemon connection".to_owned())?;
+    let probe = stream
+        .try_clone()
+        .map_err(|_| "could not clone daemon connection".to_owned())?;
     os::wait_for_shutdown(&probe, || {
         let reply = daemon::exchange(
             stream,

@@ -35,7 +35,10 @@ pub fn run() -> Result<(), String> {
     #[cfg(unix)]
     {
         match crate::native_popup::run() {
-            Ok(Some(message)) => { println!("{message}"); Ok(()) }
+            Ok(Some(message)) => {
+                println!("{message}");
+                Ok(())
+            }
             Ok(None) => Ok(()),
             Err(error) => {
                 eprintln!("Native Wayland popup unavailable ({error}); opening Fuzzel fallback.");
@@ -46,7 +49,10 @@ pub fn run() -> Result<(), String> {
     #[cfg(windows)]
     {
         match crate::win_popup::run()? {
-            Some(message) => { println!("{message}"); Ok(()) }
+            Some(message) => {
+                println!("{message}");
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -55,13 +61,17 @@ pub fn run() -> Result<(), String> {
 #[cfg(unix)]
 fn run_fuzzel() -> Result<(), String> {
     let query = prompt_query()?;
-    if query.is_empty() { return Ok(()); }
+    if query.is_empty() {
+        return Ok(());
+    }
     let tracks = search::search_songs(&query, 8).map_err(|error| error.to_string())?;
     if tracks.is_empty() {
         eprintln!("No songs found for: {query}");
         return Ok(());
     }
-    let Some(index) = choose_track(&tracks)? else { return Ok(()); };
+    let Some(index) = choose_track(&tracks)? else {
+        return Ok(());
+    };
     daemon::start_if_needed()?;
     let selected = tracks[index].clone();
     let response = daemon::send(&Request {
@@ -72,7 +82,9 @@ fn run_fuzzel() -> Result<(), String> {
         index,
     })?;
     if !response.ok {
-        return Err(response.error.unwrap_or_else(|| "daemon could not play the selected song".into()));
+        return Err(response
+            .error
+            .unwrap_or_else(|| "daemon could not play the selected song".into()));
     }
     if let Some(status) = response.status {
         println!("Playing {}", status.text);
@@ -98,12 +110,16 @@ fn prompt_query() -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound {
-            "fuzzel is not installed; install fuzzel or use `bitbar play <query>`".to_owned()
-        } else {
-            "could not open the fuzzel search prompt".to_owned()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "fuzzel is not installed; install fuzzel or use `bitbar play <query>`".to_owned()
+            } else {
+                "could not open the fuzzel search prompt".to_owned()
+            }
         })?;
-    if !output.status.success() { return Ok(String::new()); }
+    if !output.status.success() {
+        return Ok(String::new());
+    }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -127,20 +143,33 @@ fn choose_track(tracks: &[Track]) -> Result<Option<usize>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound {
-            "fuzzel is not installed; install fuzzel or use `bitbar play <query>`".to_owned()
-        } else {
-            "could not open fuzzel search results".to_owned()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "fuzzel is not installed; install fuzzel or use `bitbar play <query>`".to_owned()
+            } else {
+                "could not open fuzzel search results".to_owned()
+            }
         })?;
     {
-        let input = child.stdin.as_mut().ok_or("could not send results to fuzzel")?;
+        let input = child
+            .stdin
+            .as_mut()
+            .ok_or("could not send results to fuzzel")?;
         for (index, track) in tracks.iter().enumerate() {
-            writeln!(input, "{}\t{}", format_track(track), index).map_err(|_| "could not send results to fuzzel")?;
+            writeln!(input, "{}\t{}", format_track(track), index)
+                .map_err(|_| "could not send results to fuzzel")?;
         }
     }
-    let output = child.wait_with_output().map_err(|_| "fuzzel did not return a selection")?;
-    if !output.status.success() { return Ok(None); }
-    let selected = String::from_utf8_lossy(&output.stdout).trim().parse::<usize>().ok();
+    let output = child
+        .wait_with_output()
+        .map_err(|_| "fuzzel did not return a selection")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let selected = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .ok();
     Ok(selected.filter(|index| *index < tracks.len()))
 }
 
@@ -150,8 +179,16 @@ fn format_track(track: &Track) -> String {
     let title = clean(&track.title);
     let artist = clean(&track.artist);
     let album = clean(&track.album);
-    let title_artist = if artist.is_empty() { title } else { format!("{title} — {artist}") };
-    let metadata = if album.is_empty() { title_artist } else { format!("{title_artist} ({album})") };
+    let title_artist = if artist.is_empty() {
+        title
+    } else {
+        format!("{title} — {artist}")
+    };
+    let metadata = if album.is_empty() {
+        title_artist
+    } else {
+        format!("{title_artist} ({album})")
+    };
     format!("{metadata}  {}", track.display_duration())
 }
 
@@ -163,19 +200,34 @@ mod tests {
     #[test]
     fn popup_formats_track_with_album_and_sanitizes_controls() {
         let track = Track {
-            video_id: "id".into(), title: "Song\nTitle".into(), artist: "Singer\tName".into(),
-            album: "Album".into(), duration: Some(120), source: "ytmusic".into(), quality: String::new(),
-            thumbnail: String::new(), playback_url: None,
+            video_id: "id".into(),
+            title: "Song\nTitle".into(),
+            artist: "Singer\tName".into(),
+            album: "Album".into(),
+            duration: Some(120),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         };
-        assert_eq!(format_track(&track), "Song Title — Singer Name (Album)  2:00");
+        assert_eq!(
+            format_track(&track),
+            "Song Title — Singer Name (Album)  2:00"
+        );
     }
 
     #[test]
     fn popup_fallback_includes_duration_for_a_single() {
         let track = Track {
-            video_id: "single-id".into(), title: "Paisa".into(), artist: "Duryodhan Rana & Hiten".into(),
-            album: String::new(), duration: Some(183), source: "ytmusic".into(), quality: String::new(),
-            thumbnail: String::new(), playback_url: None,
+            video_id: "single-id".into(),
+            title: "Paisa".into(),
+            artist: "Duryodhan Rana & Hiten".into(),
+            album: String::new(),
+            duration: Some(183),
+            source: "ytmusic".into(),
+            quality: String::new(),
+            thumbnail: String::new(),
+            playback_url: None,
         };
         assert_eq!(format_track(&track), "Paisa — Duryodhan Rana & Hiten  3:03");
     }

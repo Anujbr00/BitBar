@@ -76,7 +76,8 @@ pub fn runtime_root_dir() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let root = base.join("bitchord-run");
-        create_private_dir(&root).map_err(|_| "could not prepare the Windows runtime directory".to_owned())?;
+        create_private_dir(&root)
+            .map_err(|_| "could not prepare the Windows runtime directory".to_owned())?;
         return Ok(root);
     }
     #[cfg(unix)]
@@ -89,7 +90,10 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
     }
     #[cfg(not(unix))]
     {
@@ -163,11 +167,12 @@ pub fn on_path(tool: &str) -> bool {
     #[cfg(windows)]
     {
         let lower = tool.to_ascii_lowercase();
-        let exts: &[&str] = if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            &[""]
-        } else {
-            &[".exe", ".cmd", ".bat", ""]
-        };
+        let exts: &[&str] =
+            if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                &[""]
+            } else {
+                &[".exe", ".cmd", ".bat", ""]
+            };
         std::env::split_paths(&paths).any(|dir| {
             exts.iter().any(|ext| {
                 let candidate = if ext.is_empty() {
