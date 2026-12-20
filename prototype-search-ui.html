@@ -689,6 +689,7 @@
     height: 16px;
     display: block;
     cursor: pointer;
+    touch-action: none;
   }
 
   /* Quick section + pills (Variant B) */
@@ -770,6 +771,8 @@
     color: rgba(255,255,255,0.88);
     font-weight: 600;
   }
+  .row-art.art-icon svg { width: 14px; height: 14px; display: block; }
+  .brand-mark { cursor: pointer; }
   .row-text { flex: 1; min-width: 0; }
   .row-title {
     font-size: 13px;
@@ -1106,7 +1109,7 @@
       </svg>
       <span>BitBar  1  2  3  4</span>
     </span>
-    <span>Kavinsky — Nightcall  ·  FLAC 16/44</span>
+    <span id="topbarTrack">Kavinsky — Nightcall  ·  FLAC 16/44</span>
     <span>16:12</span>
   </div>
   <div class="scrim"></div>
@@ -1158,13 +1161,23 @@ const PLAYLISTS = [
 ];
 
 const COMMANDS = [
-  { title: "/theme", sub: "Switch between dark, light and liquid glass", badge: "glass" },
-  { title: "/quality", sub: "Choose audio quality (auto / high / low)", badge: "auto" },
-  { title: "/eq", sub: "Open 5-band equalizer presets", badge: "flat" },
-  { title: "/playlist", sub: "Manage local and account playlists", badge: "6 saved" },
-  { title: "/scrobble", sub: "Resonance now-playing & scrobbling", badge: "on" },
-  { title: "/update", sub: "Check GitHub for BitBar updates", badge: "v0.1.12" },
+  { title: "/theme", icon: "theme", sub: "Switch between dark, light and liquid glass", badge: "glass" },
+  { title: "/quality", icon: "quality", sub: "Choose audio quality (auto / high / low)", badge: "auto" },
+  { title: "/eq", icon: "eq", sub: "Open 5-band equalizer presets", badge: "flat" },
+  { title: "/playlist", icon: "playlist", sub: "Manage local and account playlists", badge: "6 saved" },
+  { title: "/scrobble", icon: "scrobble", sub: "Resonance now-playing & scrobbling", badge: "on" },
+  { title: "/update", icon: "update", sub: "Check GitHub for BitBar updates", badge: "v0.1.12" },
 ];
+
+/* Live command badges — reflect the mock state so mouse/keyboard actions show up. */
+function commandBadge(c) {
+  if (c.title === "/theme") return state.theme;
+  if (c.title === "/quality") return state.quality;
+  if (c.title === "/eq") return state.eq;
+  if (c.title === "/playlist") return PLAYLISTS.length + " saved";
+  if (c.title === "/scrobble") return state.scrobble ? "on" : "off";
+  return c.badge;
+}
 
 const ROW_ACTIONS = [
   { label: "Play now", key: "Enter" },
@@ -1180,9 +1193,13 @@ const state = {
   theme: "dark",
   query: "",
   selected: 0,
+  current: 0,
   playing: true,
   progress: 0.36,
   volume: 72,
+  quality: "auto",
+  eq: "flat",
+  scrobble: true,
   gridOpen: false,
   helpOpen: false,
   actionsOpen: false,
@@ -1203,6 +1220,76 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+function durToSec(d) {
+  const parts = String(d).split(":").map(Number);
+  return (parts[0] || 0) * 60 + (parts[1] || 0);
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.round(sec));
+  return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+}
+
+function fmtElapsed() {
+  const cur = TRACKS[state.current];
+  return fmtTime(state.progress * durToSec(cur.dur)) + " / " + cur.dur;
+}
+
+/* Transport: prev/next actually change the now-playing track. */
+function switchTrack(delta) {
+  state.current = (state.current + delta + TRACKS.length) % TRACKS.length;
+  state.progress = 0;
+  state.playing = true;
+  render();
+  toast((delta > 0 ? "Next: " : "Prev: ") + TRACKS[state.current].title);
+}
+
+/* Clicking / Enter on a row does the real thing: play a song, run a command. */
+function activateItem(it) {
+  if (!it) return;
+  if (it.kind === "command") {
+    runCommand(it.title);
+    return;
+  }
+  const idx = TRACKS.findIndex(t => t.title === it.title);
+  if (idx >= 0) {
+    state.current = idx;
+    state.progress = 0;
+    state.playing = true;
+  }
+  render();
+  toast("Playing " + it.title);
+}
+
+function runCommand(title) {
+  const themes = ["dark", "glass", "light"];
+  const qualities = ["auto", "high", "low"];
+  const eqs = ["flat", "bass", "vocal", "loud"];
+  if (title === "/theme") {
+    state.theme = themes[(themes.indexOf(state.theme) + 1) % themes.length];
+    document.body.dataset.theme = state.theme;
+    toast("Theme → " + state.theme);
+  } else if (title === "/quality") {
+    state.quality = qualities[(qualities.indexOf(state.quality) + 1) % qualities.length];
+    toast("Quality → " + state.quality);
+  } else if (title === "/eq") {
+    state.eq = eqs[(eqs.indexOf(state.eq) + 1) % eqs.length];
+    toast("EQ → " + state.eq);
+  } else if (title === "/playlist") {
+    state.gridOpen = true;
+    state.helpOpen = false;
+    state.actionsOpen = false;
+    state.query = "";
+    toast("Opened playlists");
+  } else if (title === "/scrobble") {
+    state.scrobble = !state.scrobble;
+    toast("Scrobble " + (state.scrobble ? "on" : "off"));
+  } else if (title === "/update") {
+    toast("BitBar is up to date · v0.1.12");
+  }
+  render();
+}
+
 function logoMarkup() {
   return `<svg class="bitbar-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <rect x="1.5" y="1.5" width="21" height="21" rx="6" stroke="currentColor" stroke-width="1.8"/>
@@ -1210,6 +1297,26 @@ function logoMarkup() {
     <rect x="10.7" y="6.2" width="2.6" height="11.6" rx="1.3" fill="var(--accent-lit)"/>
     <rect x="15.2" y="9.6" width="2.6" height="8.2" rx="1.3" fill="var(--accent-lit)"/>
   </svg>`;
+}
+
+/* Per-command logos — each command row shows its own icon, not a shared glyph. */
+function iconSvg(kind) {
+  const s = 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
+  const icons = {
+    /* /theme — dark/light contrast circle */
+    theme: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" ${s}/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none"/></svg>`,
+    /* /quality — ascending signal bars */
+    quality: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17.5v-2.5M10 17.5v-5.5M15 17.5v-9M19.5 17.5v-13" ${s}/></svg>`,
+    /* /eq — equalizer sliders */
+    eq: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15M12 4.5v15M17 4.5v15" ${s}/><circle cx="7" cy="9" r="1.9" fill="currentColor" stroke="none"/><circle cx="12" cy="15" r="1.9" fill="currentColor" stroke="none"/><circle cx="17" cy="8" r="1.9" fill="currentColor" stroke="none"/></svg>`,
+    /* /playlist — list with leading bullets */
+    playlist: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7h11M9 12h11M9 17h11" ${s}/><circle cx="4.6" cy="7" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.6" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.6" cy="17" r="1.3" fill="currentColor" stroke="none"/></svg>`,
+    /* /scrobble — broadcast waves */
+    scrobble: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/><path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M6 6a8.4 8.4 0 0 0 0 12M18 6a8.4 8.4 0 0 1 0 12" ${s}/></svg>`,
+    /* /update — download into tray */
+    update: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v9m0 0 3.6-3.6M12 13l-3.6-3.6" ${s}/><path d="M5 15.5v3A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-3" ${s}/></svg>`,
+  };
+  return icons[kind] || "";
 }
 
 function volumeControlMarkup() {
@@ -1252,7 +1359,7 @@ function getItems() {
       groups: [{
         label: "Commands",
         items: COMMANDS.filter(c => c.title.toLowerCase().includes(f) || c.sub.toLowerCase().includes(f))
-          .map(c => ({ kind: "command", title: c.title, sub: c.sub, badge: c.badge, grad: "linear-gradient(135deg,#2a2119,#443628)", mono: ">" }))
+          .map(c => ({ kind: "command", title: c.title, sub: c.sub, badge: commandBadge(c), icon: c.icon, grad: "linear-gradient(135deg,#2a2119,#443628)" }))
       }]
     };
   }
@@ -1275,7 +1382,7 @@ function flatItems(data) {
 function renderSearchRow(modeLabel, count, total) {
   return `
     <div class="search-row">
-      <div class="brand-mark" title="BitBar">${logoMarkup()}</div>
+      <div class="brand-mark" id="brandMark" title="BitBar — back to rest">${logoMarkup()}</div>
       <input class="search-input" id="searchInput" type="text"
         placeholder="Search music, type / for commands"
         value="${escapeHtml(state.query)}" autocomplete="off" spellcheck="false" />
@@ -1310,7 +1417,7 @@ function renderHero() {
 }
 
 function renderNowPlaying() {
-  const cur = TRACKS[0];
+  const cur = TRACKS[state.current];
   return `
     <div class="np-card">
       <div class="np-bleed"></div>
@@ -1328,12 +1435,12 @@ function renderNowPlaying() {
         <div>
           <canvas class="wave-seek" id="seekCanvas" width="380" height="16"></canvas>
           <div class="np-controls">
-            <button class="t-btn" data-act="Prev track" title="Prev">⏮</button>
+            <button class="t-btn" data-nav="prev" title="Prev">⏮</button>
             <button class="t-btn play" id="playToggle" title="Play/Pause">${state.playing ? "❚❚" : "▶"}</button>
-            <button class="t-btn" data-act="Next track" title="Next">⏭</button>
+            <button class="t-btn" data-nav="next" title="Next">⏭</button>
             <button class="t-btn" data-act="Added to playlist" title="Add to playlist">＋</button>
             ${volumeControlMarkup()}
-            <span class="np-time">1:32 / ${cur.dur}</span>
+            <span class="np-time" id="npTime">${fmtElapsed()}</span>
           </div>
         </div>
       </div>
@@ -1352,7 +1459,7 @@ function renderRows(groups, numbered) {
         return `
           <div class="row ${sel ? "selected" : ""}" data-row="${i}">
             ${numbered ? `<span class="row-idx">${String(i + 1).padStart(2, "0")}</span>` : ""}
-            <div class="row-art" style="background:${it.grad}">${it.mono}</div>
+            ${it.icon ? `<div class="row-art art-icon" style="background:${it.grad}">${iconSvg(it.icon)}</div>` : `<div class="row-art" style="background:${it.grad}">${it.mono}</div>`}
             <div class="row-text">
               <div class="row-title">${highlight(it.title, state.query)}</div>
               <div class="row-sub">${escapeHtml(it.sub)}</div>
@@ -1402,11 +1509,12 @@ function renderHelp() {
 
 function renderActionsPopover(item) {
   if (!state.actionsOpen || !item) return "";
+  const pactions = ["now", "next", "queue", "playlist"];
   return `
     <div class="actions-popover">
       <h4>Actions · ${escapeHtml(item.title)}</h4>
       ${ROW_ACTIONS.map((a, i) => `
-        <button class="${i === 0 ? "active" : ""}" data-act="${a.label}: ${item.title}">
+        <button class="${i === 0 ? "active" : ""}" data-paction="${pactions[i]}">
           <span>${a.label}</span>
           <span class="kcap">${a.key}</span>
         </button>`).join("")}
@@ -1432,7 +1540,7 @@ function render() {
   if (isMini) {
     body = `
       <div class="mini-head">
-        <div class="brand-mark" title="BitBar">${logoMarkup()}</div>
+        <div class="brand-mark" id="brandMark" title="BitBar — back to rest">${logoMarkup()}</div>
         <span class="mini-wordmark">BitBar</span>
         <span class="mini-tag">Music-First</span>
       </div>
@@ -1491,7 +1599,7 @@ function render() {
         state.selected = Math.max(0, state.selected - 1);
         render();
       } else if (e.key === "Enter" && items[state.selected]) {
-        toast(`Playing ${items[state.selected].title}`);
+        activateItem(items[state.selected]);
       } else if (e.key === "Escape") {
         if (state.actionsOpen) state.actionsOpen = false;
         else if (state.helpOpen) state.helpOpen = false;
@@ -1529,6 +1637,11 @@ function render() {
     render();
   });
 
+  /* Prev / next transport: switches the now-playing track. */
+  card.querySelectorAll("[data-nav]").forEach(el => {
+    el.addEventListener("click", () => switchTrack(el.dataset.nav === "next" ? 1 : -1));
+  });
+
   const slider = document.getElementById("volumeSlider");
   if (slider) {
     slider.addEventListener("input", e => {
@@ -1552,18 +1665,86 @@ function render() {
     });
   }
 
+  /* Volume button click: toggle mute (the popover is hover, the click is mute). */
+  const volumeBtn = document.getElementById("volumeBtn");
+  if (volumeBtn) {
+    volumeBtn.addEventListener("click", () => {
+      if (state.volume > 0) {
+        state.prevVolume = state.volume;
+        state.volume = 0;
+        toast("Muted");
+      } else {
+        state.volume = state.prevVolume || 72;
+        toast(`Volume ${state.volume}%`);
+      }
+      render();
+    });
+  }
+
+  /* Seek bar: click or drag sets playback position. */
+  const sc = document.getElementById("seekCanvas");
+  if (sc) {
+    const seekTo = e => {
+      const r = sc.getBoundingClientRect();
+      state.progress = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      const t = document.getElementById("npTime");
+      if (t) t.textContent = fmtElapsed();
+      drawCanvases(performance.now());
+    };
+    sc.addEventListener("pointerdown", e => {
+      sc.setPointerCapture(e.pointerId);
+      seekTo(e);
+    });
+    sc.addEventListener("pointermove", e => {
+      if (e.buttons & 1) seekTo(e);
+    });
+    sc.addEventListener("pointerup", e => {
+      if (sc.hasPointerCapture(e.pointerId)) sc.releasePointerCapture(e.pointerId);
+    });
+  }
+
+  /* Rows: click plays a song / runs a command (same as Enter). */
   card.querySelectorAll("[data-row]").forEach(el => {
     el.addEventListener("mouseenter", () => {
       const idx = Number(el.dataset.row);
       if (idx !== state.selected) { state.selected = idx; render(); }
     });
     el.addEventListener("click", () => {
-      const it = items[Number(el.dataset.row)];
-      if (it) toast(it.kind === "command" ? `Ran ${it.title}` : `Playing ${it.title}`);
+      activateItem(items[Number(el.dataset.row)]);
     });
   });
+
+  /* Actions popover buttons: perform the real mock action. */
+  card.querySelectorAll("[data-paction]").forEach(el => {
+    el.addEventListener("click", () => {
+      const it = items[state.selected];
+      const p = el.dataset.paction;
+      state.actionsOpen = false;
+      if (p === "now") {
+        activateItem(it);
+        return;
+      }
+      render();
+      const title = it ? it.title : "selection";
+      if (p === "next") toast(`Playing next: ${title}`);
+      else if (p === "queue") toast(`Queued ${title}`);
+      else if (p === "playlist") toast(`Added to playlist: ${title}`);
+    });
+  });
+
   card.querySelectorAll("[data-act]").forEach(el => {
     el.addEventListener("click", () => { toast(el.dataset.act); state.actionsOpen = false; render(); });
+  });
+
+  /* Brand mark: back to the rest state. */
+  document.getElementById("brandMark")?.addEventListener("click", () => {
+    state.query = "";
+    state.selected = 0;
+    state.helpOpen = false;
+    state.gridOpen = false;
+    state.actionsOpen = false;
+    render();
+    toast("BitBar");
   });
 
   // Update switcher bar
@@ -1579,6 +1760,13 @@ function render() {
     b.classList.toggle("on", active);
     b.style.opacity = isMini ? "0.38" : "";
   });
+
+  /* Desktop-context topbar follows the current track. */
+  const tb = document.getElementById("topbarTrack");
+  if (tb) {
+    const cur = TRACKS[state.current];
+    tb.textContent = `${cur.artist} — ${cur.title}  ·  ${cur.q} 16/44`;
+  }
 
   drawCanvases(performance.now());
 }

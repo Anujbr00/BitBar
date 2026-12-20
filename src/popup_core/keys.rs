@@ -717,6 +717,31 @@ impl PopupCore {
             }
             return changed;
         }
+        // Palette mode: hover feedback for rows (clicks activate via click_palette).
+        let list_top = 1 + INPUT_HEIGHT + 1;
+        let list_bottom = list_top + VISIBLE_ROWS as u32 * COMMAND_ROW_HEIGHT;
+        let mut hover = None;
+        if self.palette_job.is_none()
+            && self.palette_input.is_none()
+            && self.palette_view != PaletteView::Eq
+            && y >= f64::from(list_top)
+            && y < f64::from(list_bottom)
+        {
+            let index = ((y - f64::from(list_top) + self.command_scroll.current.max(0.0))
+                / f64::from(COMMAND_ROW_HEIGHT)) as usize;
+            let count = if self.palette_view == PaletteView::Commands {
+                self.matching_commands().len()
+            } else {
+                self.matching_rows().len()
+            };
+            if index < count {
+                hover = Some(index);
+            }
+        }
+        if hover != self.palette_hover_row {
+            self.palette_hover_row = hover;
+            return true;
+        }
         false
     }
 
@@ -773,6 +798,7 @@ impl PopupCore {
         changed |= self.mini_hover.take().is_some();
         changed |= self.mini_hover_row.take().is_some();
         changed |= self.search_hover_row.take().is_some();
+        changed |= self.palette_hover_row.take().is_some();
         changed |= self.search_strip_hover.take().is_some();
         changed |= self.search_hover.take().is_some();
         if self.volume_pop_hover {

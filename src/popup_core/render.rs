@@ -94,6 +94,7 @@ impl PopupCore {
                     mono_font: &self.mono_font,
                     query: &self.command_query,
                     selected: self.command_selected,
+                    hover_row: self.palette_hover_row,
                     scroll_px: self.command_scroll.current,
                     message: &self.message,
                     settings: &self.settings,
@@ -1716,6 +1717,8 @@ struct PaletteRender<'a> {
     mono_font: &'a Font,
     query: &'a str,
     selected: usize,
+    /// Row under the mouse cursor (palette rows highlight on hover).
+    hover_row: Option<usize>,
     scroll_px: f64,
     message: &'a str,
     settings: &'a Settings,
@@ -1727,6 +1730,24 @@ struct PaletteRender<'a> {
     available_update: Option<&'a ReleaseInfo>,
     update_state: Option<&'a UpdateUiState>,
     cover: Option<&'a [u8]>,
+}
+
+/// One logo per slash command — mirrors the prototype's per-command `.row-art`.
+fn command_icon(name: &str) -> crate::ui::Icon {
+    match name {
+        "/theme" => crate::ui::Icon::Theme,
+        "/quality" => crate::ui::Icon::Quality,
+        "/eq" => crate::ui::Icon::Equalizer,
+        "/playlist" => crate::ui::Icon::Playlist,
+        "/scrobble" => crate::ui::Icon::Scrobble,
+        "/update" => crate::ui::Icon::Update,
+        "/login" => crate::ui::Icon::Login,
+        "/addons" => crate::ui::Icon::Addons,
+        "/settings" => crate::ui::Icon::Settings,
+        "/queue" => crate::ui::Icon::Queue,
+        "/mini" => crate::ui::Icon::Mini,
+        _ => crate::ui::Icon::Terminal,
+    }
 }
 
 fn render_commands(
@@ -1970,6 +1991,7 @@ fn render_commands(
                 }
                 let item = &app.items[index];
                 let active = item_pos == selected;
+                let hovered = app.hover_row == Some(item_pos);
                 if active {
                     list_cv.fill_rect(
                         bw,
@@ -1977,6 +1999,14 @@ fn render_commands(
                         px(logical_width as i32) - bw * 2,
                         row_h_px,
                         theme.selected,
+                    );
+                } else if hovered {
+                    list_cv.fill_rect(
+                        bw,
+                        row_y_px,
+                        px(logical_width as i32) - bw * 2,
+                        row_h_px,
+                        theme.hover,
                     );
                 }
                 list_cv.draw_text_ellipsis(
@@ -2060,6 +2090,7 @@ fn render_commands(
                 }
                 let command = COMMANDS[command_index];
                 let active = item_pos == selected || app.view == PaletteView::Eq;
+                let hovered = app.hover_row == Some(item_pos);
                 if active {
                     list_cv.fill_rect(
                         bw,
@@ -2068,7 +2099,32 @@ fn render_commands(
                         row_h_px,
                         theme.selected,
                     );
+                } else if hovered {
+                    list_cv.fill_rect(
+                        bw,
+                        row_y_px,
+                        px(logical_width as i32) - bw * 2,
+                        row_h_px,
+                        theme.hover,
+                    );
                 }
+                // Per-command logo tile (prototype `.row-art`): each command shows its
+                // own icon instead of one shared glyph.
+                let art_x = px(14);
+                let art_y = row_y_px + px(9);
+                let art_sz = px(26);
+                list_cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(6), theme.elevated);
+                list_cv.draw_icon(
+                    art_x + px(6),
+                    art_y + px(6),
+                    px(14),
+                    command_icon(command.name),
+                    if active || hovered {
+                        theme.accent_lit
+                    } else {
+                        theme.text
+                    },
+                );
                 list_cv.draw_text(
                     mono_font,
                     command.name,

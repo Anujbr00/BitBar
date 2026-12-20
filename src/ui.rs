@@ -264,6 +264,17 @@ pub enum Icon {
     Volume,
     Note,
     Plus,
+    /// Command logos — one per palette command.
+    Theme,
+    Quality,
+    Playlist,
+    Scrobble,
+    Update,
+    Login,
+    Addons,
+    Settings,
+    Queue,
+    Mini,
 }
 
 /// Composite straight-alpha BGRA color over premultiplied BGRA canvas pixel at `offset`.
@@ -516,6 +527,144 @@ impl<'a> Canvas<'a> {
                     size / 10,
                     color,
                 );
+            }
+            // /theme — contrast circle: outline with the right half filled.
+            Icon::Theme => {
+                let cx = x + size / 2;
+                let cy = y + size / 2;
+                let radius = (size * 3 / 10).max(3);
+                for iy in (cy - radius)..=(cy + radius) {
+                    for ix in (cx - radius)..=(cx + radius) {
+                        let dx = ix - cx;
+                        let dy = iy - cy;
+                        let d2 = dx * dx + dy * dy;
+                        let in_ring = ((radius - t).pow(2)..=(radius + t).pow(2)).contains(&d2);
+                        let in_half = d2 <= radius * radius && dx >= 0;
+                        if in_ring || in_half {
+                            self.fill_rect(ix, iy, t, t, color);
+                        }
+                    }
+                }
+            }
+            // /quality — ascending signal bars.
+            Icon::Quality => {
+                for (index, bar_h) in [size / 4, size * 2 / 5, size * 3 / 5, size * 3 / 4]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let bx = x + size / 5 + index as i32 * size / 5;
+                    self.fill_rounded(bx, bottom - bar_h, (t * 2).max(1), bar_h + 1, 1, color);
+                }
+            }
+            // /playlist — bulleted list lines.
+            Icon::Playlist => {
+                let dot = (t * 2).max(2);
+                for ly in [top + size / 6, mid, bottom - size / 6] {
+                    self.fill_rounded(left, ly - dot / 2, dot, dot, 1, color);
+                    self.fill_rect(
+                        left + dot * 2,
+                        ly - t / 2,
+                        (right - (left + dot * 2)).max(1),
+                        t.max(1),
+                        color,
+                    );
+                }
+            }
+            // /scrobble — broadcast: center dot with radiating side arcs.
+            Icon::Scrobble => {
+                let cx = x + size / 2;
+                let cy = y + size / 2;
+                let dot = (t * 2).max(2);
+                self.fill_rounded(cx - dot / 2, cy - dot / 2, dot, dot, dot / 2 + 1, color);
+                for radius in [size * 3 / 10, size * 2 / 5] {
+                    for iy in (cy - radius)..=(cy + radius) {
+                        for ix in (cx - radius)..=(cx + radius) {
+                            let dx = ix - cx;
+                            let dy = iy - cy;
+                            let d2 = dx * dx + dy * dy;
+                            if ((radius - t).pow(2)..=(radius + t).pow(2)).contains(&d2)
+                                && dx.abs() >= dy.abs()
+                            {
+                                self.fill_rect(ix, iy, t, t, color);
+                            }
+                        }
+                    }
+                }
+            }
+            // /update — download into tray.
+            Icon::Update => {
+                let cx = x + size / 2;
+                self.line(cx, top + size / 12, cx, mid + size / 10, t, color);
+                self.line(cx - size / 5, mid - size / 12, cx, mid + size / 10, t, color);
+                self.line(cx + size / 5, mid - size / 12, cx, mid + size / 10, t, color);
+                self.line(left, bottom - size / 5, left, bottom - size / 10, t, color);
+                self.line(left, bottom - size / 10, right, bottom - size / 10, t, color);
+                self.line(right, bottom - size / 5, right, bottom - size / 10, t, color);
+            }
+            // /login — person: head + shoulders.
+            Icon::Login => {
+                let cx = x + size / 2;
+                let head_cy = top + size / 4;
+                let head_r = (size / 5).max(2);
+                for iy in (head_cy - head_r)..=(head_cy + head_r) {
+                    for ix in (cx - head_r)..=(cx + head_r) {
+                        let dx = ix - cx;
+                        let dy = iy - head_cy;
+                        if dx * dx + dy * dy <= head_r * head_r {
+                            self.fill_rect(ix, iy, t, t, color);
+                        }
+                    }
+                }
+                let sh_r = (size * 2 / 5).max(2);
+                for h in 0..=sh_r {
+                    let span = (((sh_r * sh_r - h * h) as f32).sqrt() as i32).min(sh_r);
+                    if span > 0 {
+                        self.fill_rect(cx - span, bottom - h, span * 2, t.max(1), color);
+                    }
+                }
+            }
+            // /addons — package box with a band.
+            Icon::Addons => {
+                let rect = (left, top + size / 10, right - left, bottom - top - size / 5);
+                self.stroke_rounded(rect, size / 10, t, color);
+                let band_y = y + size / 2;
+                self.fill_rect(left, band_y, right - left, t.max(1), color);
+                self.fill_rect(x + size / 2 - t, band_y, (t * 2).max(1), size / 4, color);
+            }
+            // /settings — horizontal slider rails with knobs.
+            Icon::Settings => {
+                for (index, ly) in [top + size / 6, mid, bottom - size / 6].into_iter().enumerate()
+                {
+                    self.fill_rect(left, ly, right - left, t.max(1), color);
+                    let knob_x = match index {
+                        0 => x + size / 3,
+                        1 => x + size * 3 / 5,
+                        _ => x + size / 4,
+                    };
+                    self.fill_rounded(knob_x, ly - t, (t * 2).max(2), (t * 3).max(3), 1, color);
+                }
+            }
+            // /queue — list lines with a play triangle.
+            Icon::Queue => {
+                for ly in [top + size / 6, mid, bottom - size / 6] {
+                    self.fill_rect(left, ly, size * 3 / 5, t.max(1), color);
+                }
+                let tx0 = x + size * 3 / 4;
+                let tx1 = right;
+                let half_h = (size / 5).max(1);
+                for iy in (mid - half_h)..=(mid + half_h) {
+                    let frac = 1.0 - ((iy - mid).abs() as f32 / half_h as f32);
+                    let row_end = tx0 + ((tx1 - tx0) as f32 * frac) as i32;
+                    if row_end >= tx0 {
+                        self.fill_rect(tx0, iy, row_end - tx0 + 1, t.max(1), color);
+                    }
+                }
+            }
+            // /mini — mini-player window with a titlebar rule.
+            Icon::Mini => {
+                let rect = (left, top + size / 8, right - left, bottom - top - size / 4);
+                self.stroke_rounded(rect, size / 10, t, color);
+                self.fill_rect(left + t, top + size / 3, right - left - t * 2, t.max(1), color);
             }
         }
     }

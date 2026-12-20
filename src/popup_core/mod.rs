@@ -413,6 +413,8 @@ pub struct PopupCore {
     pub command_palette: bool,
     pub command_query: String,
     pub command_selected: usize,
+    /// Palette row under the mouse (hover highlight), none when the cursor is elsewhere.
+    pub palette_hover_row: Option<usize>,
     pub command_scroll: ScrollState,
     pub palette_view: PaletteView,
     pub palette_items: Vec<Row>,
@@ -505,6 +507,7 @@ impl PopupCore {
             command_palette: false,
             command_query: String::new(),
             command_selected: 0,
+            palette_hover_row: None,
             command_scroll: ScrollState::default(),
             palette_view: PaletteView::Commands,
             palette_items: Vec::new(),
