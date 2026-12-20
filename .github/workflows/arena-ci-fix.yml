@@ -1,0 +1,97 @@
+name: Arena CI fix
+
+on:
+  push:
+    branches: ['arena/51121363-bitbar']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  fix:
+    name: Format, Clippy, and Tests (auto-format + diagnostics)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio and XKB development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format code
+        run: cargo fmt --all
+
+      - name: Commit formatting
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "style: apply rustfmt formatting [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Clippy (default features)
+        id: clippy_default
+        continue-on-error: true
+        run: cargo clippy --all-targets --locked -- -D warnings > /tmp/clippy-default.log 2>&1
+
+      - name: Clippy (opus-rust)
+        id: clippy_opus
+        continue-on-error: true
+        run: cargo clippy --all-targets --locked --no-default-features --features opus-rust -- -D warnings > /tmp/clippy-opus.log 2>&1
+
+      - name: Tests (default features)
+        id: test_default
+        continue-on-error: true
+        run: cargo test --locked > /tmp/test-default.log 2>&1
+
+      - name: Tests (opus-rust)
+        id: test_opus
+        continue-on-error: true
+        run: cargo test --locked --no-default-features --features opus-rust > /tmp/test-opus.log 2>&1
+
+      - name: Push diagnostics report
+        if: always()
+        run: |
+          mkdir -p .arena-ci
+          {
+            echo "# Arena CI fix report"
+            echo
+            echo "| step | outcome |"
+            echo "|---|---|"
+            echo "| clippy default | ${{ steps.clippy_default.outcome }} |"
+            echo "| clippy opus-rust | ${{ steps.clippy_opus.outcome }} |"
+            echo "| test default | ${{ steps.test_default.outcome }} |"
+            echo "| test opus-rust | ${{ steps.test_opus.outcome }} |"
+            for f in clippy-default clippy-opus test-default test-opus; do
+              if [ -f /tmp/$f.log ]; then
+                echo
+                echo "<details><summary>$f (last 300 lines)</summary>"
+                echo
+                echo '```text'
+                tail -n 300 /tmp/$f.log
+                echo '```'
+                echo "</details>"
+              fi
+            done
+          } > .arena-ci/report.md
+          cat .arena-ci/report.md >> "$GITHUB_STEP_SUMMARY" || true
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .arena-ci/report.md
+          git commit -m "chore: arena CI diagnostics report [skip ci]" || true
+          git push origin "HEAD:${GITHUB_REF_NAME}" || true
+          if [ "${{ steps.clippy_default.outcome }}" != "success" ] || [ "${{ steps.clippy_opus.outcome }}" != "success" ] || [ "${{ steps.test_default.outcome }}" != "success" ] || [ "${{ steps.test_opus.outcome }}" != "success" ]; then
+            exit 1
+          fi
