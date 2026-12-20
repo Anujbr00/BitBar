@@ -2200,6 +2200,35 @@ pub fn start_if_needed() -> Result<(), String> {
     start_exe_if_needed(&executable)
 }
 
+fn open_daemon_log_stderr() -> std::process::Stdio {
+    if crate::timing::debug_enabled() {
+        return std::process::Stdio::inherit();
+    }
+    let Ok(dir) = runtime_dir() else {
+        return std::process::Stdio::null();
+    };
+    if crate::platform::create_private_dir(&dir).is_err() {
+        return std::process::Stdio::null();
+    }
+    let log_path = dir.join("daemon.log");
+    let truncate = fs::metadata(&log_path).is_ok_and(|m| m.len() > 256 * 1024);
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null())
+}
+
 pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     if let Ok(path) = socket_path() {
         if ipc::connect(&path).is_ok() {
@@ -2208,11 +2237,7 @@ pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     }
     let mut cmd = std::process::Command::new(executable);
     crate::platform::configure_detached(&mut cmd);
-    let stderr_cfg = if crate::timing::debug_enabled() {
-        std::process::Stdio::inherit()
-    } else {
-        std::process::Stdio::null()
-    };
+    let stderr_cfg = open_daemon_log_stderr();
     cmd.args(["daemon", "run"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

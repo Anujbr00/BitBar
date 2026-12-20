@@ -356,7 +356,8 @@ fn stream_client() -> Result<&'static Client, String> {
         .get_or_init(|| {
             crate::tls::ensure_ring_provider();
             Client::builder()
-                .timeout(Duration::from_secs(120))
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(12))
                 .build()
                 .map_err(|_| "could not initialize the stream client".to_owned())
         })
