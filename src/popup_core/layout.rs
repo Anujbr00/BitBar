@@ -149,8 +149,7 @@ pub fn search_row_at(
     scroll_px: f64,
     total: usize,
 ) -> Option<usize> {
-    if total == 0
-        || !(f64::from(SEARCH_PAD_X)..f64::from(WIDTH as i32 - SEARCH_PAD_X)).contains(&x)
+    if total == 0 || !(f64::from(SEARCH_PAD_X)..f64::from(WIDTH as i32 - SEARCH_PAD_X)).contains(&x)
     {
         return None;
     }
@@ -451,8 +450,7 @@ pub fn mini_rows_slots(status: Option<&daemon::Status>) -> usize {
 }
 
 pub fn mini_row_at(slots: usize, x: f64, y: f64) -> Option<usize> {
-    (0..slots.min(MINI_MAX_QUEUE_ROWS))
-        .find(|&row| mini_row_rect(row).contains(x, y))
+    (0..slots.min(MINI_MAX_QUEUE_ROWS)).find(|&row| mini_row_rect(row).contains(x, y))
 }
 
 pub fn mini_rows_bottom(slots: usize) -> i32 {

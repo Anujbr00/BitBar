@@ -482,7 +482,8 @@ impl<'a> Canvas<'a> {
                 let cone_tip = x + size * 46 / 100;
                 for row in (size * 24 / 100)..=(size * 76 / 100) {
                     let dist = (row - size / 2).abs() as f32 / (size as f32 * 0.26);
-                    let reach = ((1.0 - dist).clamp(0.0, 1.0) * (size as f32 * 0.18)).round() as i32;
+                    let reach =
+                        ((1.0 - dist).clamp(0.0, 1.0) * (size as f32 * 0.18)).round() as i32;
                     let start = (x + size * 24 / 100).min(cone_tip - reach);
                     self.fill_rect(start, y + row, cone_tip - start + 1, 1, color);
                 }
@@ -502,7 +503,14 @@ impl<'a> Canvas<'a> {
                             t.max(1),
                             t.max(1),
                             1,
-                            with_alpha(color, if idx == 0 { color[3] } else { (color[3] as u16 * 2 / 3) as u8 }),
+                            with_alpha(
+                                color,
+                                if idx == 0 {
+                                    color[3]
+                                } else {
+                                    (color[3] as u16 * 2 / 3) as u8
+                                },
+                            ),
                         );
                     }
                 }
@@ -595,11 +603,39 @@ impl<'a> Canvas<'a> {
             Icon::Update => {
                 let cx = x + size / 2;
                 self.line(cx, top + size / 12, cx, mid + size / 10, t, color);
-                self.line(cx - size / 5, mid - size / 12, cx, mid + size / 10, t, color);
-                self.line(cx + size / 5, mid - size / 12, cx, mid + size / 10, t, color);
+                self.line(
+                    cx - size / 5,
+                    mid - size / 12,
+                    cx,
+                    mid + size / 10,
+                    t,
+                    color,
+                );
+                self.line(
+                    cx + size / 5,
+                    mid - size / 12,
+                    cx,
+                    mid + size / 10,
+                    t,
+                    color,
+                );
                 self.line(left, bottom - size / 5, left, bottom - size / 10, t, color);
-                self.line(left, bottom - size / 10, right, bottom - size / 10, t, color);
-                self.line(right, bottom - size / 5, right, bottom - size / 10, t, color);
+                self.line(
+                    left,
+                    bottom - size / 10,
+                    right,
+                    bottom - size / 10,
+                    t,
+                    color,
+                );
+                self.line(
+                    right,
+                    bottom - size / 5,
+                    right,
+                    bottom - size / 10,
+                    t,
+                    color,
+                );
             }
             // /login — person: head + shoulders.
             Icon::Login => {
@@ -633,7 +669,9 @@ impl<'a> Canvas<'a> {
             }
             // /settings — horizontal slider rails with knobs.
             Icon::Settings => {
-                for (index, ly) in [top + size / 6, mid, bottom - size / 6].into_iter().enumerate()
+                for (index, ly) in [top + size / 6, mid, bottom - size / 6]
+                    .into_iter()
+                    .enumerate()
                 {
                     self.fill_rect(left, ly, right - left, t.max(1), color);
                     let knob_x = match index {
@@ -664,7 +702,13 @@ impl<'a> Canvas<'a> {
             Icon::Mini => {
                 let rect = (left, top + size / 8, right - left, bottom - top - size / 4);
                 self.stroke_rounded(rect, size / 10, t, color);
-                self.fill_rect(left + t, top + size / 3, right - left - t * 2, t.max(1), color);
+                self.fill_rect(
+                    left + t,
+                    top + size / 3,
+                    right - left - t * 2,
+                    t.max(1),
+                    color,
+                );
             }
         }
     }
@@ -1245,7 +1289,11 @@ impl<'a> Canvas<'a> {
         let radius = (size as f32 * 0.25).round() as i32;
         self.stroke_rounded((x, y, size, size), radius, stroke, color);
         let unit = size as f32 / 24.0;
-        let bars = [(6.2, 12.4, 2.6, 5.4), (10.7, 6.2, 2.6, 11.6), (15.2, 9.6, 2.6, 8.2)];
+        let bars = [
+            (6.2, 12.4, 2.6, 5.4),
+            (10.7, 6.2, 2.6, 11.6),
+            (15.2, 9.6, 2.6, 8.2),
+        ];
         for (bx, by, bw, bh) in bars {
             let rx = x + (bx * unit).round() as i32;
             let ry = y + (by * unit).round() as i32;
@@ -1300,7 +1348,11 @@ impl<'a> Canvas<'a> {
                     * ((px - x as f32) / w as f32 * std::f32::consts::PI * 7.0 - phase * 0.7).sin()
         };
         let sun = bgra(0xFF, 0xC7, 0x77);
-        let fill = if theme.is_light { theme.text } else { theme.text };
+        let fill = if theme.is_light {
+            theme.text
+        } else {
+            theme.text
+        };
         let steps = 3;
         let col_w = (w / steps).max(1);
         for col in 0..steps {
@@ -1328,7 +1380,14 @@ impl<'a> Canvas<'a> {
             } else {
                 with_alpha(fill, 90)
             };
-            self.fill_rounded(px, ry - stroke_w / 2, (w / 220).clamp(1, 4), stroke_w, 1, col);
+            self.fill_rounded(
+                px,
+                ry - stroke_w / 2,
+                (w / 220).clamp(1, 4),
+                stroke_w,
+                1,
+                col,
+            );
             px += (w / 180).max(1);
         }
         let ny = ridge(node_x).round() as i32;
@@ -1387,7 +1446,14 @@ impl<'a> Canvas<'a> {
             px += 1;
         }
         let rest_x = (nx.round() as i32).max(x);
-        self.fill_rounded(rest_x, mid.round() as i32 - thickness / 2, (x + w - rest_x).max(0), thickness, 1, muted);
+        self.fill_rounded(
+            rest_x,
+            mid.round() as i32 - thickness / 2,
+            (x + w - rest_x).max(0),
+            thickness,
+            1,
+            muted,
+        );
         let thumb_r = (4.2 * scale).round().max(2.0) as i32;
         let ty = if ratio > 0.0 {
             wave_y(nx).round() as i32
@@ -1537,7 +1603,11 @@ impl<'a> Canvas<'a> {
         let blob2_c = (0.75 * bw - bleed, 0.65 * bh - bleed);
         // Blur(28px) softening: smoothstep falloff, radius ~55% of the bleed box.
         let blob_r = 0.55 * bw.max(bh);
-        let blob1_rgb = [f32::from(accent[2]), f32::from(accent[1]), f32::from(accent[0])];
+        let blob1_rgb = [
+            f32::from(accent[2]),
+            f32::from(accent[1]),
+            f32::from(accent[0]),
+        ];
         let blob2_rgb = [61.0f32, 53.0, 96.0]; // #3d3560
         let (veil_rgb, veil_a0, veil_a1): ([f32; 3], f32, f32) = if theme.is_light {
             ([236.0, 229.0, 216.0], 0.50, 0.84)
@@ -1616,10 +1686,7 @@ pub fn local_time_parts() -> Option<LocalTimeParts> {
     #[cfg(not(unix))]
     {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let days = (secs / 86_400) as i64;
         let hour = ((secs % 86_400) / 3_600) as u32;
         let minute = ((secs % 3_600) / 60) as u32;

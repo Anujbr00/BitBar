@@ -499,7 +499,8 @@ fn resolve_stream_ready(
         visitor
     };
     if visitor.is_some() {
-        if let Some(stream) = race_native_profiles(resolver, video_id, quality, visitor.as_deref()) {
+        if let Some(stream) = race_native_profiles(resolver, video_id, quality, visitor.as_deref())
+        {
             return Some(stream);
         }
     }

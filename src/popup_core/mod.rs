@@ -11,8 +11,8 @@ mod search;
 
 pub use keys::{KeyMods, PopupKey};
 pub use layout::{
-    floating_picker_pop_rect, mini_collapsed_height, mini_np_rect, mini_pill_rects, mini_row_at,
-    mini_row_rect, mini_rows_bottom, mini_rows_slots, mini_pinned_head_top, mini_pills_top,
+    floating_picker_pop_rect, mini_collapsed_height, mini_np_rect, mini_pill_rects, mini_pills_top,
+    mini_pinned_head_top, mini_row_at, mini_row_rect, mini_rows_bottom, mini_rows_slots,
     now_playing_geometry, search_action_row_rect, search_actions_rect, search_grid_button_rect,
     search_grid_height, search_grid_tile_rect, search_help_button_rect, search_hero_rect,
     search_logo_rect, search_np_rect, search_picker_pop_rect, search_picker_row_rect,
@@ -20,13 +20,12 @@ pub use layout::{
     MiniButton, NowPlayingGeometry, NowPlayingStyle, Rect, SearchHover, TransportButton,
     MINI_HEAD_H as MINI_HEADER_H, MINI_MAX_QUEUE_ROWS, MINI_NP_BOTTOM, MINI_NP_TOP, MINI_PAD,
     MINI_PLAYLIST_ADD_X, MINI_RADIUS as MINI_PLAYER_RADIUS, MINI_ROW_H, MINI_ROW_PITCH,
-    MINI_SECTION_H, MINI_SECTION_MB, MINI_SECTION_MT,
-    SEARCH_ACTION_HEAD_H, SEARCH_ACTION_ROW_H, SEARCH_ACTION_W, SEARCH_CONTENT_TOP,
-    SEARCH_DIVIDER_Y, SEARCH_EMPTY_BODY_H, SEARCH_FOOTER_H, SEARCH_GRID_GAP, SEARCH_GRID_TILE_H,
-    SEARCH_HEADER_H, SEARCH_HEADER_TOP, SEARCH_HELP_BODY_H, SEARCH_HERO_GAP, SEARCH_HERO_H,
-    SEARCH_NP_H, SEARCH_PAD_X, SEARCH_PICKER_HEAD_H, SEARCH_PICKER_MAX_ROWS, SEARCH_PICKER_ROW_H,
-    SEARCH_PICKER_W, SEARCH_ROW_H, SEARCH_ROW_PITCH, SEARCH_SECTION_HEAD_H, SEARCH_SECTION_MB,
-    SEARCH_SECTION_MT, SEARCH_STRIP_TOP,
+    MINI_SECTION_H, MINI_SECTION_MB, MINI_SECTION_MT, SEARCH_ACTION_HEAD_H, SEARCH_ACTION_ROW_H,
+    SEARCH_ACTION_W, SEARCH_CONTENT_TOP, SEARCH_DIVIDER_Y, SEARCH_EMPTY_BODY_H, SEARCH_FOOTER_H,
+    SEARCH_GRID_GAP, SEARCH_GRID_TILE_H, SEARCH_HEADER_H, SEARCH_HEADER_TOP, SEARCH_HELP_BODY_H,
+    SEARCH_HERO_GAP, SEARCH_HERO_H, SEARCH_NP_H, SEARCH_PAD_X, SEARCH_PICKER_HEAD_H,
+    SEARCH_PICKER_MAX_ROWS, SEARCH_PICKER_ROW_H, SEARCH_PICKER_W, SEARCH_ROW_H, SEARCH_ROW_PITCH,
+    SEARCH_SECTION_HEAD_H, SEARCH_SECTION_MB, SEARCH_SECTION_MT, SEARCH_STRIP_TOP,
 };
 #[allow(unused_imports)]
 pub use queue::{
@@ -640,10 +639,7 @@ impl PopupCore {
 
     #[allow(dead_code)]
     pub fn needs_background_tick(&self) -> bool {
-        let is_actively_playing = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.playing && !s.paused);
+        let is_actively_playing = self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
         // The search dashboard animates continuously (hero wave, breathing clock colon).
         let search_dashboard = self.mode == PopupMode::Search && !self.command_palette;
         self.mode == PopupMode::Mini
@@ -667,10 +663,7 @@ impl PopupCore {
             self.refresh_status();
             updated = true;
         }
-        let is_actively_playing = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.playing && !s.paused);
+        let is_actively_playing = self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
         if is_actively_playing {
             let dt = self.disc_last_tick.elapsed().as_secs_f32();
             if dt >= 1.0 / 60.0 {

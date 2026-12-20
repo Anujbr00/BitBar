@@ -427,7 +427,11 @@ impl PopupCore {
 
     /// Run one row action from the Ctrl+K popover (prototype `.actions-popover`):
     /// 0 Play now, 1 Play next, 2 Add to queue, 3 Add to playlist….
-    pub(super) fn run_search_action(&mut self, action: usize, flush_wait: &mut dyn FnMut(&mut PopupCore)) {
+    pub(super) fn run_search_action(
+        &mut self,
+        action: usize,
+        flush_wait: &mut dyn FnMut(&mut PopupCore),
+    ) {
         self.search_actions_open = false;
         match action {
             0 => self.submit(KeyMods::default(), flush_wait),
