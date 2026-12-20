@@ -19,17 +19,17 @@ pub use layout::{
     search_row_at, search_row_rect, search_rows_height, search_rows_top, volume_pop_rect,
     MiniButton, NowPlayingGeometry, NowPlayingStyle, Rect, SearchHover, TransportButton,
     MINI_HEAD_H as MINI_HEADER_H, MINI_MAX_QUEUE_ROWS, MINI_NP_BOTTOM, MINI_NP_TOP, MINI_PAD,
-    MINI_PLAYLIST_ADD_X, MINI_RADIUS as MINI_PLAYER_RADIUS, MINI_ROW_H, MINI_ROW_PITCH,
+    MINI_RADIUS as MINI_PLAYER_RADIUS, MINI_ROW_H, MINI_ROW_PITCH,
     MINI_SECTION_H, MINI_SECTION_MB, MINI_SECTION_MT, SEARCH_ACTION_HEAD_H, SEARCH_ACTION_ROW_H,
     SEARCH_ACTION_W, SEARCH_CONTENT_TOP, SEARCH_DIVIDER_Y, SEARCH_EMPTY_BODY_H, SEARCH_FOOTER_H,
     SEARCH_GRID_GAP, SEARCH_GRID_TILE_H, SEARCH_HEADER_H, SEARCH_HEADER_TOP, SEARCH_HELP_BODY_H,
     SEARCH_HERO_GAP, SEARCH_HERO_H, SEARCH_NP_H, SEARCH_PAD_X, SEARCH_PICKER_HEAD_H,
     SEARCH_PICKER_MAX_ROWS, SEARCH_PICKER_ROW_H, SEARCH_PICKER_W, SEARCH_ROW_H, SEARCH_ROW_PITCH,
-    SEARCH_SECTION_HEAD_H, SEARCH_SECTION_MB, SEARCH_SECTION_MT, SEARCH_STRIP_TOP,
+    SEARCH_SECTION_HEAD_H, SEARCH_SECTION_MB, SEARCH_SECTION_MT,
 };
 #[allow(unused_imports)]
 pub use queue::{
-    home_tracks, mini_control_path, mini_play_label, spawn_mini, toggle_existing_mini, MiniControl,
+    home_tracks, mini_control_path, spawn_mini, toggle_existing_mini, MiniControl,
     MiniDrag, MiniLaunchOptions,
 };
 
@@ -60,7 +60,6 @@ pub const STRIP_HEIGHT: u32 = 32;
 pub const SONG_ROW_HEIGHT: u32 = 44;
 pub const COMMAND_ROW_HEIGHT: u32 = 44;
 pub const VISIBLE_ROWS: usize = 6;
-pub const LIST_HEIGHT: u32 = VISIBLE_ROWS as u32 * SONG_ROW_HEIGHT;
 pub const FOOTER_HEIGHT: u32 = 26;
 pub const MAX_ROWS: usize = 15;
 pub const MAX_HEIGHT: u32 = 640;
@@ -243,9 +242,7 @@ pub enum PaletteCompletion {
     Accounts(Vec<account_library::Account>),
     AccountTracks(account_library::Listing<Track>),
     PlayingAccountPlaylist,
-    MiniAccountPlaylists(Vec<account_library::Playlist>),
     MiniPlayTracks(Vec<Track>),
-    AddedAccountPlaylist(String),
     ResonanceConnected(scrobble::ScrobbleStatus),
 }
 
@@ -553,10 +550,6 @@ impl PopupCore {
 
     pub fn search_content_top(&self) -> u32 {
         layout::search_content_top(self.has_update_strip())
-    }
-
-    pub fn search_list_top(&self) -> u32 {
-        search_rows_top(self.search_content_top()) as u32
     }
 
     pub fn search_body_height(&self) -> u32 {
@@ -1659,15 +1652,6 @@ impl PopupCore {
             }
             Ok(PaletteCompletion::PlayingAccountPlaylist) => {
                 "Playing YouTube Music playlist".into()
-            }
-            Ok(PaletteCompletion::MiniAccountPlaylists(list)) => {
-                self.mini_account_playlists = list;
-                self.message.clear();
-                return true;
-            }
-            Ok(PaletteCompletion::AddedAccountPlaylist(title)) => {
-                self.mini_added_flash = Some((format!("Added to {title}"), Instant::now()));
-                return true;
             }
             Ok(PaletteCompletion::ResonanceConnected(st)) => {
                 self.palette_input = None;

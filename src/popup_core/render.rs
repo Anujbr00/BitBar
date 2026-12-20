@@ -241,6 +241,7 @@ fn draw_scrollbar(
 /// Draw a row title with the first case-insensitive needle match in the
 /// highlight color (prototype `.row-title mark`). Falls back to plain ellipsis
 /// when the title does not fit the budget.
+#[allow(clippy::too_many_arguments)]
 fn draw_title_highlight(
     cv: &mut Canvas<'_>,
     ui_font: &Font,
@@ -308,6 +309,7 @@ fn find_case_insensitive(text: &str, needle: &str) -> Option<(usize, usize)> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_section_head(
     cv: &mut Canvas<'_>,
     mono_font: &Font,

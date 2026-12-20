@@ -620,7 +620,7 @@ pub fn open_track_timed(
     let client = stream_client()?;
     let resolver = resolver_client()?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
-    if let Some(cached_stream) = url_cache_get(&track.video_id, &quality) {
+    if let Some(cached_stream) = url_cache_get(&track.video_id, quality) {
         if let Some(t) = timing {
             t.mark_resolved_path(
                 timing::source_from_profile(cached_stream.profile_name),
@@ -634,19 +634,19 @@ pub fn open_track_timed(
                 fast_start: false,
             });
         }
-        url_cache_invalidate(&track.video_id, &quality);
+        url_cache_invalidate(&track.video_id, quality);
     }
     // Fallback chain: (1) native ready-URL -> (2) native with deciphering -> (3) yt-dlp -> (4) mpv.
     for stage in 0..2 {
         let stream_opt = if stage == 0 {
-            resolve_stream_ready(resolver, &track.video_id, &quality)
+            resolve_stream_ready(resolver, &track.video_id, quality)
         } else {
-            resolve_stream_deciphered(resolver, &track.video_id, &quality)
+            resolve_stream_deciphered(resolver, &track.video_id, quality)
         };
         let Some(stream) = stream_opt else {
             continue;
         };
-        url_cache_put(&track.video_id, &quality, stream.clone());
+        url_cache_put(&track.video_id, quality, stream.clone());
         if let Some(t) = timing {
             t.mark_resolved_path(
                 timing::source_from_profile(stream.profile_name),
@@ -670,11 +670,11 @@ pub fn open_track_timed(
                 fast_start: false,
             });
         }
-        url_cache_invalidate(&track.video_id, &quality);
+        url_cache_invalidate(&track.video_id, quality);
     }
     prepare_directory(directory)?;
     timing::log_debug(&format!("resolve video={} path=yt-dlp", track.video_id));
-    let path = download_ytdlp(&watch, directory, &track.video_id, &quality)?;
+    let path = download_ytdlp(&watch, directory, &track.video_id, quality)?;
     if let Some(t) = timing {
         t.mark_resolved_path(SOURCE_YTDLP, PATH_YTDLP);
         t.mark_first_byte();

@@ -1054,6 +1054,7 @@ impl NativeAudioHandle {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_stream_on_engine(
         engine: Option<Arc<WarmAudioEngine>>,
         source: Box<dyn MediaSource>,
