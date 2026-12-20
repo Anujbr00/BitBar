@@ -27,11 +27,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png">
-    <img src="assets/hero-dark.png" alt="BitBar search popup, mini-player, and bar line" width="100%">
-  </picture>
+  <img src="assets/ui-redesign.png" alt="BitBar UI redesign: the search popup with hero clock, now-playing card and results, alongside the music-first mini player" width="100%">
 </p>
 
 ## Music without the app
