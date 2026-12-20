@@ -6,6 +6,10 @@
 .venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.cache/
+bitchord_cache/
+cache/
 .DS_Store
 *.swp
 
@@ -17,5 +21,18 @@ __pycache__/
 ytm-auth.json
 session.json
 addons.json
+*.json.bak
 now-playing.json
 config.json
+*.mp3
+*.m4a
+*.opus
+*.flac
+*.wav
+*.ogg
+notes/
+notes/*.md
+NOTES*
+.local-notes/
+LastWave-CLI/
+lastwave*/

@@ -19,7 +19,15 @@ pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_PREFETCH_CHUNK_BYTES: u64 = 256 * 1024;
 const READ_SLICE_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: usize = 256 * 1024 * 1024;
+/// Sliding window: spans this far behind the reader are dropped (re-fetchable
+/// via HTTP Range on a backward seek). Keeps long tracks bounded in memory.
+const EVICT_BEHIND_BYTES: u64 = 8 * 1024 * 1024;
+/// Stream positions below this use the smaller initial chunk size so rapid
+/// skips waste fewer downloaded bytes before ramping to full-size chunks.
+const CHUNK_RAMP_BYTES: u64 = 4 * 1024 * 1024;
 const SEEK_AHEAD_INTERRUPT_MARGIN: u64 = 128 * 1024;
+const MAX_CHUNK_RETRIES: u32 = 2;
+const CHUNK_RETRY_DELAYS_MS: [u64; 2] = [250, 750];
 
 #[derive(Clone)]
 pub struct HttpStreamConfig {
@@ -176,6 +184,23 @@ impl ByteCache {
         n
     }
 
+    /// Drop spans entirely before `floor` (sliding window).
+    fn evict_before(&mut self, floor: u64) {
+        if floor == 0 {
+            return;
+        }
+        let mut freed = 0usize;
+        self.segments.retain(|start, data| {
+            if (*start).saturating_add(data.len() as u64) <= floor {
+                freed += data.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+
     fn next_uncovered_from(&self, mut pos: u64) -> u64 {
         while let Some((&start, seg)) = self.segments.range(..=pos).next_back() {
             let end = start.saturating_add(seg.len() as u64);
@@ -209,6 +234,8 @@ struct SharedState {
     active_start: u64,
     active_end: u64,
     worker_active: bool,
+    /// Where the reader (decoder) currently is; anchors the sliding cache window.
+    reader_pos: u64,
     prefetch_limit_bytes: Option<u64>,
     range_requests: u64,
     closed: bool,
@@ -235,6 +262,7 @@ impl StreamShared {
                 active_start: 0,
                 active_end: 0,
                 worker_active: false,
+                reader_pos: 0,
                 prefetch_limit_bytes,
                 range_requests: 0,
                 closed: false,
@@ -388,6 +416,7 @@ impl Read for StreamingMediaSource {
             .map_err(|_| io::Error::other("HTTP stream lock was poisoned"))?;
 
         loop {
+            guard.reader_pos = self.pos;
             let copied = guard.cache.read_at(self.pos, buf);
             if copied > 0 {
                 self.pos = self.pos.saturating_add(copied as u64);
@@ -480,6 +509,9 @@ impl Seek for StreamingMediaSource {
             ));
         }
         self.pos = target as u64;
+        if let Ok(mut guard) = self.shared.lock.lock() {
+            guard.reader_pos = self.pos;
+        }
         Ok(self.pos)
     }
 }
@@ -542,10 +574,29 @@ fn set_error_and_notify(shared: &StreamShared, message: String) {
     }
 }
 
+fn is_retryable_status(code: u16) -> bool {
+    code == 429 || (500..=599).contains(&code)
+}
+
+fn wait_retry_backoff(shared: &StreamShared, attempt: u32) -> bool {
+    let idx = attempt.saturating_sub(1) as usize;
+    let wait =
+        Duration::from_millis(CHUNK_RETRY_DELAYS_MS[idx.min(CHUNK_RETRY_DELAYS_MS.len() - 1)]);
+    let Ok(guard) = shared.lock.lock() else {
+        return false;
+    };
+    if guard.closed || guard.seek_request.is_some() {
+        return false;
+    }
+    let _ = shared.cv.wait_timeout(guard, wait);
+    true
+}
+
 fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<StreamShared>) {
     let initial_chunk = config.initial_chunk_bytes.max(16 * 1024) as u64;
     let chunk_size = config.chunk_bytes.max(16 * 1024) as u64;
     let mut cursor: u64 = 0;
+    let mut retries: u32 = 0;
 
     loop {
         // Choose next offset & handle seek or prefetch pause cleanly under the lock.
@@ -575,6 +626,8 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     let use_rng = guard.supports_range != Some(false);
                     let len = if cursor == 0 && !guard.headers_ready {
                         initial_chunk
+                    } else if cursor < CHUNK_RAMP_BYTES {
+                        initial_chunk
                     } else {
                         chunk_size
                     };
@@ -591,10 +644,12 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     break (cursor, Some(end), is_first, use_rng);
                 }
 
-                // Nothing left at `cursor`. If the entire stream is present, exit cleanly;
-                // otherwise sleep until a seek, resume, or drop wakes us.
+                // Nothing left at `cursor`. Exit only for non-range streams (they can
+                // never re-fetch an evicted span); range streams park until a seek,
+                // resume, or drop wakes us.
                 guard.worker_active = false;
-                let fully_done = !reached_prefetch_cap
+                let fully_done = guard.supports_range == Some(false)
+                    && !reached_prefetch_cap
                     && (guard.eof_unbounded
                         || guard
                             .total_len
@@ -618,6 +673,21 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
         let mut response = match build_request(client, &config, range_arg).send() {
             Ok(r) => r,
             Err(_) => {
+                if (use_range || is_first_request) && retries < MAX_CHUNK_RETRIES {
+                    retries += 1;
+                    eprintln!(
+                        "[bitbar WARN] audio stream chunk fetch failed at offset {request_start}; retrying ({retries}/{MAX_CHUNK_RETRIES})"
+                    );
+                    if let Ok(mut guard) = shared.lock.lock() {
+                        guard.worker_active = false;
+                        shared.cv.notify_all();
+                    }
+                    let _ = wait_retry_backoff(shared, retries);
+                    continue;
+                }
+                eprintln!(
+                    "[bitbar ERROR] audio stream chunk fetch failed at offset {request_start}"
+                );
                 set_error_and_notify(shared, "could not fetch the audio stream".to_owned());
                 return;
             }
@@ -625,6 +695,7 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
 
         let status = response.status();
         if status.as_u16() == 416 && !is_first_request {
+            retries = 0;
             if let Ok(mut guard) = shared.lock.lock() {
                 if let Some(total) = response
                     .headers()
@@ -642,10 +713,24 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
             continue;
         }
         if !status.is_success() {
-            set_error_and_notify(
-                shared,
-                format!("audio stream returned HTTP {}", status.as_u16()),
-            );
+            let code = status.as_u16();
+            if is_retryable_status(code)
+                && (use_range || is_first_request)
+                && retries < MAX_CHUNK_RETRIES
+            {
+                retries += 1;
+                eprintln!(
+                    "[bitbar WARN] audio stream returned HTTP {code} at offset {request_start}; retrying ({retries}/{MAX_CHUNK_RETRIES})"
+                );
+                if let Ok(mut guard) = shared.lock.lock() {
+                    guard.worker_active = false;
+                    shared.cv.notify_all();
+                }
+                let _ = wait_retry_backoff(shared, retries);
+                continue;
+            }
+            eprintln!("[bitbar ERROR] audio stream returned HTTP {code} at offset {request_start}");
+            set_error_and_notify(shared, format!("audio stream returned HTTP {code}"));
             return;
         }
 
@@ -698,6 +783,7 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
         };
         let mut buf = [0_u8; READ_SLICE_BYTES];
         let mut chunk_read_eof = false;
+        let mut chunk_read_err = false;
         let mut aborted_for_seek = false;
 
         loop {
@@ -707,6 +793,7 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     break;
                 }
                 Ok(n) => {
+                    retries = 0;
                     let Ok(mut guard) = shared.lock.lock() else {
                         return;
                     };
@@ -722,6 +809,12 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     }
                     offset = offset.saturating_add(n as u64);
                     guard.active_start = offset;
+                    // Sliding window: drop spans far behind the reader so long tracks
+                    // stay bounded in memory. Only when ranges allow re-fetching.
+                    if guard.supports_range == Some(true) {
+                        let floor = guard.reader_pos.saturating_sub(EVICT_BEHIND_BYTES);
+                        guard.cache.evict_before(floor);
+                    }
                     if !guard.first_byte_marked {
                         guard.first_byte_marked = true;
                         if let Some(t) = guard.timing.as_ref() {
@@ -742,7 +835,15 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    // Wait slightly on transient chunk timeout/error unless closed? Fail cleanly.
+                    if status.as_u16() == 206 && retries < MAX_CHUNK_RETRIES {
+                        retries += 1;
+                        chunk_read_err = true;
+                        eprintln!(
+                            "[bitbar WARN] audio stream read interrupted at offset {offset}; retrying ({retries}/{MAX_CHUNK_RETRIES})"
+                        );
+                        break;
+                    }
+                    eprintln!("[bitbar ERROR] audio stream read failed at offset {offset}");
                     set_error_and_notify(shared, "could not read the audio stream".to_owned());
                     return;
                 }
@@ -761,6 +862,10 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
             shared.cv.notify_all();
         }
         cursor = offset;
+        if chunk_read_err {
+            let _ = wait_retry_backoff(shared, retries);
+            continue;
+        }
         // Brief pause on zero-progress unexpected empty 206 to avoid tight spinning.
         if chunk_read_eof && offset == request_start {
             std::thread::sleep(Duration::from_millis(10));
@@ -1163,5 +1268,68 @@ mod tests {
                 "{label}: no packets decoded after backward seek"
             );
         }
+    }
+
+    #[test]
+    fn streaming_source_retries_transient_503_chunk() {
+        let payload: Vec<u8> = (0..40_000_usize).map(|i| (i % 251) as u8).collect();
+        let total = payload.len();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0_u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let mut start = 0_usize;
+                let mut end = total.saturating_sub(1);
+                for line in req.lines() {
+                    if let Some(val) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        if let Some((s, e)) = val.trim().split_once('-') {
+                            start = s.parse().unwrap_or(0);
+                            if !e.is_empty() {
+                                end = e.parse().unwrap_or(end).min(total.saturating_sub(1));
+                            }
+                        }
+                    }
+                }
+                let hit = server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if hit == 1 {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+                let slice = &server_payload[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(slice);
+                if end + 1 >= total {
+                    break;
+                }
+            }
+        });
+
+        let client = test_client();
+        let mut cfg = HttpStreamConfig::for_addon(format!("http://{addr}/track.bin"), None);
+        cfg.initial_chunk_bytes = 16 * 1024;
+        cfg.chunk_bytes = 16 * 1024;
+        let mut src = StreamingMediaSource::open(&client, cfg).expect("open retry source");
+        let mut got = Vec::new();
+        src.read_to_end(&mut got)
+            .expect("stream should recover from transient 503");
+        assert_eq!(got, payload);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        let _ = srv.join();
     }
 }

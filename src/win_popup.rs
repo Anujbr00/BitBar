@@ -328,6 +328,7 @@ fn vk_to_popup_key(vk: u32, mods: KeyMods) -> Option<PopupKey> {
         x if x == VK_END as u32 => PopupKey::End,
         x if x == VK_SPACE as u32 => PopupKey::Space,
         0x41 if mods.ctrl => PopupKey::Char("a".into()),
+        0x4B if mods.ctrl => PopupKey::Char("k".into()),
         0x4D if mods.ctrl => PopupKey::Char("m".into()),
         0x56 if mods.ctrl => PopupKey::Char("v".into()),
         _ => return None,

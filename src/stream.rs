@@ -29,6 +29,22 @@ const USER_AGENT_ANDROID_VR: &str =
 static VISITOR_DATA: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
 
+/// Output device sample rate reported by the warm audio engine. Used to prefer
+/// stream formats that decode without resampling (0 = unknown).
+static OUTPUT_SAMPLE_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Called once by the audio engine when the output device format is known.
+pub fn note_output_sample_rate(rate: u32) {
+    OUTPUT_SAMPLE_RATE.store(rate, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn output_sample_rate() -> Option<u32> {
+    match OUTPUT_SAMPLE_RATE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        rate => Some(rate),
+    }
+}
+
 pub fn remember_visitor_data(visitor: &str) {
     let trimmed = visitor.trim();
     if trimmed.is_empty() || trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
@@ -356,7 +372,8 @@ fn stream_client() -> Result<&'static Client, String> {
         .get_or_init(|| {
             crate::tls::ensure_ring_provider();
             Client::builder()
-                .timeout(Duration::from_secs(120))
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(12))
                 .build()
                 .map_err(|_| "could not initialize the stream client".to_owned())
         })
@@ -379,8 +396,84 @@ fn resolver_client() -> Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
+/// Last player profile that produced a stream this session; tried first on the
+/// next resolve so the steady state costs one round trip.
+static LAST_GOOD_PROFILE: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
+
+fn last_good_profile() -> Option<&'static str> {
+    let cache = LAST_GOOD_PROFILE.get_or_init(|| Mutex::new(None));
+    cache.lock().ok().and_then(|guard| *guard)
+}
+
+fn remember_good_profile(name: &'static str) {
+    let cache = LAST_GOOD_PROFILE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(name);
+    }
+}
+
+/// Profile order with the sticky winner first (stable within the rest).
+fn profile_order(base: &'static [PlayerProfile]) -> Vec<&'static PlayerProfile> {
+    let last = last_good_profile();
+    let mut out: Vec<&'static PlayerProfile> = Vec::with_capacity(base.len());
+    if let Some(name) = last {
+        out.extend(base.iter().filter(|p| p.name == name));
+    }
+    out.extend(base.iter().filter(|p| Some(p.name) != last));
+    out
+}
+
+/// Fire one unauthenticated request per native profile in parallel; the first
+/// result that yields a stream wins. Loser threads finish their in-flight HTTP
+/// call and exit (their results are dropped).
+fn race_native_profiles(
+    resolver: &'static Client,
+    video_id: &str,
+    quality: &str,
+    visitor: Option<&str>,
+) -> Option<ResolvedStream> {
+    let profiles = profile_order(NATIVE_PROFILES);
+    if profiles.is_empty() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<ResolvedStream>, String>>();
+    let mut spawned = 0usize;
+    for profile in profiles {
+        let tx = tx.clone();
+        let visitor = visitor.map(str::to_owned);
+        let video_id = video_id.to_owned();
+        let quality = quality.to_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve_native_at(
+                resolver,
+                YOUTUBE_PLAYER,
+                &video_id,
+                profile,
+                &quality,
+                visitor.as_deref(),
+                None,
+                false,
+                None,
+            ));
+        });
+        spawned += 1;
+    }
+    drop(tx);
+    for _ in 0..spawned {
+        match rx.recv() {
+            Ok(Ok(Some(stream))) => {
+                remember_good_profile(stream.profile_name);
+                return Some(stream);
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 fn resolve_stream_native(
-    resolver: &Client,
+    resolver: &'static Client,
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
@@ -389,29 +482,29 @@ fn resolve_stream_native(
 }
 
 fn resolve_stream_ready(
-    resolver: &Client,
+    resolver: &'static Client,
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
-    let visitor = fetch_visitor_data(resolver);
-    // Stage 1: native ready-URLs (VISIONOS -> ANDROID_VR), unauthenticated then optional cookie.
-    for profile in NATIVE_PROFILES {
-        if let Ok(Some(stream)) = resolve_native_at(
-            resolver,
-            YOUTUBE_PLAYER,
-            video_id,
-            profile,
-            quality,
-            visitor.as_deref(),
-            None,
-            false,
-            None,
-        ) {
+    // Stage 1: native ready-URLs (VISIONOS -> ANDROID_VR) raced in parallel.
+    // The visitor token is used when already cached but only fetched lazily so a
+    // cold resolve does not pay an extra blocking round trip up front.
+    let visitor = cached_visitor_data();
+    if let Some(stream) = race_native_profiles(resolver, video_id, quality, visitor.as_deref()) {
+        return Some(stream);
+    }
+    let visitor = if visitor.is_none() {
+        fetch_visitor_data(resolver)
+    } else {
+        visitor
+    };
+    if visitor.is_some() {
+        if let Some(stream) = race_native_profiles(resolver, video_id, quality, visitor.as_deref()) {
             return Some(stream);
         }
     }
     if let Some(cookie) = crate::auth::cookie_header() {
-        for profile in NATIVE_PROFILES {
+        for profile in profile_order(NATIVE_PROFILES) {
             if let Ok(Some(stream)) = resolve_native_at(
                 resolver,
                 YOUTUBE_PLAYER,
@@ -423,6 +516,7 @@ fn resolve_stream_ready(
                 false,
                 None,
             ) {
+                remember_good_profile(stream.profile_name);
                 return Some(stream);
             }
         }
@@ -431,7 +525,7 @@ fn resolve_stream_ready(
 }
 
 fn resolve_stream_deciphered(
-    resolver: &Client,
+    resolver: &'static Client,
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
@@ -441,7 +535,9 @@ fn resolve_stream_deciphered(
         .and_then(|p| p.sts);
     let cookie = crate::auth::cookie_header();
 
-    for profile in NATIVE_PROFILES.iter().chain(CIPHER_PROFILES.iter()) {
+    let mut profiles = profile_order(NATIVE_PROFILES);
+    profiles.extend(profile_order(CIPHER_PROFILES));
+    for profile in profiles {
         if let Ok(Some(stream)) = resolve_native_at(
             resolver,
             YOUTUBE_PLAYER,
@@ -453,6 +549,7 @@ fn resolve_stream_deciphered(
             true,
             sts,
         ) {
+            remember_good_profile(stream.profile_name);
             return Some(stream);
         }
         if let Some(ref c) = cookie {
@@ -467,6 +564,7 @@ fn resolve_stream_deciphered(
                 true,
                 sts,
             ) {
+                remember_good_profile(stream.profile_name);
                 return Some(stream);
             }
         }
@@ -478,6 +576,9 @@ pub enum PreparedStream {
     Streaming {
         source: StreamingMediaSource,
         hint_ext: Option<&'static str>,
+        /// True when the bytes are already warm (prefetched stream) so the
+        /// decoder can use the fast prebuffer.
+        fast_start: bool,
     },
     File(PathBuf),
 }
@@ -503,6 +604,7 @@ fn open_resolved_stream(
 pub fn open_track_timed(
     track: &Track,
     directory: &Path,
+    quality: &str,
     timing: Option<&Arc<PlayTiming>>,
 ) -> Result<PreparedStream, String> {
     if let Some(addon_url) = track.playback_url.as_deref().filter(|s| !s.is_empty()) {
@@ -510,13 +612,13 @@ pub fn open_track_timed(
         return Ok(PreparedStream::Streaming {
             source,
             hint_ext: None,
+            fast_start: false,
         });
     }
     validate_video_id(&track.video_id)?;
     let client = stream_client()?;
     let resolver = resolver_client()?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
-    let quality = crate::settings::Settings::load().quality;
     if let Some(cached_stream) = url_cache_get(&track.video_id, &quality) {
         if let Some(t) = timing {
             t.mark_resolved_path(
@@ -528,6 +630,7 @@ pub fn open_track_timed(
             return Ok(PreparedStream::Streaming {
                 source,
                 hint_ext: cached_stream.hint_ext,
+                fast_start: false,
             });
         }
         url_cache_invalidate(&track.video_id, &quality);
@@ -563,6 +666,7 @@ pub fn open_track_timed(
             return Ok(PreparedStream::Streaming {
                 source,
                 hint_ext: stream.hint_ext,
+                fast_start: false,
             });
         }
         url_cache_invalidate(&track.video_id, &quality);
@@ -606,12 +710,15 @@ pub fn prefetch_native_chunk(
     Ok((source, hint_ext))
 }
 
-pub fn download_ytdlp_fallback(track: &Track, directory: &Path) -> Result<PathBuf, String> {
+pub fn download_ytdlp_fallback(
+    track: &Track,
+    directory: &Path,
+    quality: &str,
+) -> Result<PathBuf, String> {
     validate_video_id(&track.video_id)?;
     prepare_directory(directory)?;
     let watch = format!("https://music.youtube.com/watch?v={}", track.video_id);
-    let quality = crate::settings::Settings::load().quality;
-    download_ytdlp(&watch, directory, &track.video_id, &quality)
+    download_ytdlp(&watch, directory, &track.video_id, quality)
 }
 
 pub fn open_addon_stream_timed(
@@ -811,6 +918,21 @@ where
             .and_then(Value::as_u64)
             .unwrap_or(0)
     };
+    // Prefer formats whose decoded rate matches the output device (no resampling).
+    let format_rate = |format: &Value| -> Option<u32> {
+        let raw = format.get("audioSamplingRate")?;
+        if let Some(text) = raw.as_str() {
+            text.parse::<u32>().ok()
+        } else {
+            raw.as_u64().map(|rate| rate as u32)
+        }
+    };
+    let rate_match = |format: &Value| -> bool {
+        match output_sample_rate() {
+            Some(rate) => format_rate(format) == Some(rate),
+            None => true,
+        }
+    };
     let has_direct_url = |f: &&Value| f.get("url").and_then(Value::as_str).is_some();
     let has_cipher = |f: &&Value| {
         f.get("signatureCipher")
@@ -843,6 +965,7 @@ where
         "high" => formats.sort_by(|a, b| {
             has_direct_url(a)
                 .cmp(&has_direct_url(b))
+                .then(rate_match(a).cmp(&rate_match(b)))
                 .then(bitrate(a).cmp(&bitrate(b)))
                 .then(rank(a).cmp(&rank(b)))
         }),
@@ -850,11 +973,13 @@ where
             has_direct_url(a)
                 .cmp(&has_direct_url(b))
                 .then(bitrate(b).cmp(&bitrate(a)))
+                .then(rate_match(a).cmp(&rate_match(b)))
                 .then(rank(a).cmp(&rank(b)))
         }),
         _ => formats.sort_by(|a, b| {
             has_direct_url(a)
                 .cmp(&has_direct_url(b))
+                .then(rate_match(a).cmp(&rate_match(b)))
                 .then(rank(a).cmp(&rank(b)))
                 .then(bitrate(a).cmp(&bitrate(b)))
         }),

@@ -46,7 +46,7 @@ No Electron. No webview. No full-screen app to manage.
 
 | Surface | What it gives you | Open it with |
 | :--- | :--- | :--- |
-| **Search popup** | Type a song, artist, or album (`Tab` accepts ghost completion). Play with `Enter`, queue with `Shift+Enter`, install updates inline with `Ctrl+Enter`. | `bitbar popup` |
+| **Search popup** | Type a song, artist, or album (`Tab` accepts ghost completion). Play with `Enter`, play next with `Shift+Enter`, act with `Ctrl+K`, install updates inline with `Ctrl+Enter`. | `bitbar popup` |
 | **Bar line** | One now-playing line for Waybar, Polybar, Quickshell, i3blocks, tmux, or any command bar. Silent when idle. | `bitbar bar` |
 | **Mini-player** | Spinning disc art, transport, scrub/volume, Queue (`Q`), Playlists with one-click `+` & `New playlist` (`L`), 5-stage Audio Pipeline (`P`), and Autoplay toggle (`A`). | `bitbar mini` |
 | **MPRIS** | Media keys, `playerctl`, desktop media controls, and native bar widgets. Player name: `bitbar`. | automatic |
@@ -155,13 +155,14 @@ bitbar mini     # floating controls
 | `Tab` | Accept ghost autocomplete suggestion |
 | `↑` / `↓` | Move through results |
 | `Enter` | Play the selected result |
-| `Shift+Enter` | Queue the selected result without starting playback |
+| `Shift+Enter` | Play next (insert right after the current track) |
+| `Ctrl+K` | Open the track actions menu (Play now / Play next / Add to queue / Add to playlist) |
 | `Ctrl+Enter` | Install or restart when the update strip is shown |
 | `/` | Open the command palette from an empty search |
 | `Ctrl+A` | Clear the search |
-| `Esc` | Dismiss update strip or close the popup |
+| `Esc` | Back (close the actions menu, help, or grid / clear the query), then close the popup |
 
-Clicking a result plays it. `Shift+click` queues it.
+Clicking a result plays it. `Shift+click` plays it next. With the actions menu open, `Q` adds to queue and `P` adds to a playlist.
 
 ### Mini-player
 
@@ -169,10 +170,11 @@ Clicking a result plays it. `Shift+click` queues it.
 | :--- | :--- |
 | `Space` | Play / pause |
 | `←` / `→` | Previous / next track |
-| `↑` / `↓` | Volume up / down (or step Pipeline stage) |
-| `Q` / `L` / `P` / `A` | Toggle Queue / Playlists (`+` adds track) / Audio Pipeline / Autoplay |
-| `1`–`5` / `Tab` | Jump or cycle Audio Pipeline stage |
-| `Esc` | Dismiss backdrop click / close the mini-player |
+| `↑` / `↓` | Volume up / down |
+| `A` | Toggle autoplay |
+| `Esc` | Close the mini-player |
+
+The transport, waveform seek bar, up-next rows, and pinned playlist pills are clickable.
 
 The progress bar, volume bar, transport buttons, drawer tabs, up-next rows, and playlist play / `+` / `New playlist` buttons are clickable.
 

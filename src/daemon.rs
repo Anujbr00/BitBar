@@ -258,6 +258,11 @@ pub struct DaemonState {
     pipeline: String,
     prefetched: Option<(String, StreamingMediaSource, Option<&'static str>)>,
     prefetching_video: Option<String>,
+    /// Selection-hint prefetch: first bytes of the row the user is hovering/selected,
+    /// so pressing Enter starts instantly.
+    prefetched_hint: Option<(String, StreamingMediaSource, Option<&'static str>)>,
+    hint_prefetching: Option<String>,
+    hint_generation: u64,
     scrobble_tracker: Option<ScrobbleTracker>,
     warm_audio: Option<Arc<WarmAudioEngine>>,
     bar_notify: Arc<(Mutex<(u64, bool)>, Condvar)>,
@@ -297,6 +302,9 @@ impl DaemonState {
             pipeline: String::new(),
             prefetched: None,
             prefetching_video: None,
+            prefetched_hint: None,
+            hint_prefetching: None,
+            hint_generation: 0,
             scrobble_tracker: None,
             warm_audio: None,
             bar_notify: Arc::new((Mutex::new((0, false)), Condvar::new())),
@@ -397,17 +405,77 @@ impl DaemonState {
         &mut self,
         video_id: &str,
     ) -> Option<(StreamingMediaSource, Option<&'static str>)> {
-        let matches = self
+        if self
             .prefetched
             .as_ref()
-            .is_some_and(|(id, _, _)| id == video_id);
-        if matches {
-            self.prefetched
+            .is_some_and(|(id, _, _)| id == video_id)
+        {
+            return self
+                .prefetched
                 .take()
-                .map(|(_, source, hint_ext)| (source, hint_ext))
-        } else {
-            None
+                .map(|(_, source, hint_ext)| (source, hint_ext));
         }
+        if self
+            .prefetched_hint
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == video_id)
+        {
+            return self
+                .prefetched_hint
+                .take()
+                .map(|(_, source, hint_ext)| (source, hint_ext));
+        }
+        None
+    }
+
+    /// Warm the first bytes of a selection-hint track (row highlighted in the
+    /// popup) so pressing Enter starts instantly. Superseded hints are dropped.
+    fn prefetch_hint_chunk(&mut self, video_id: String) {
+        if video_id.is_empty() || video_id.len() > 128 {
+            return;
+        }
+        if self
+            .prefetched
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &video_id)
+        {
+            return;
+        }
+        if self
+            .prefetched_hint
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &video_id)
+        {
+            return;
+        }
+        if self.hint_prefetching.as_deref() == Some(video_id.as_str()) {
+            return;
+        }
+        let Some(weak) = self.self_ref.clone() else {
+            return;
+        };
+        let quality = self.settings.quality.clone();
+        self.hint_prefetching = Some(video_id.clone());
+        self.hint_generation = self.hint_generation.wrapping_add(1);
+        let generation = self.hint_generation;
+        thread::spawn(move || {
+            let chunk = stream::prefetch_native_chunk(&video_id, &quality).ok();
+            let Some(arc) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut state) = arc.lock() else {
+                return;
+            };
+            if state.hint_prefetching.as_deref() == Some(video_id.as_str()) {
+                state.hint_prefetching = None;
+            }
+            if state.shutting_down || state.hint_generation != generation {
+                return;
+            }
+            if let Some((source, hint_ext)) = chunk {
+                state.prefetched_hint = Some((video_id, source, hint_ext));
+            }
+        });
     }
 
     fn maybe_prefetch_next_track(&mut self) {
@@ -491,6 +559,7 @@ impl DaemonState {
         let directory = self.runtime_dir.join("streams");
         let volume = self.volume;
         let eq_gains = self.settings.eq_gains;
+        let quality = self.settings.quality.clone();
         let warm_audio = self.warm_audio.clone();
         let has_addons = track.source == "ytmusic" && addon::has_addons();
         self.maybe_prefetch_similar();
@@ -502,9 +571,14 @@ impl DaemonState {
                     timing.mark_resolved(SOURCE_CACHE);
                     timing.mark_first_byte();
                     source.resume_full_stream(Some(timing.clone()));
-                    PreparedStream::Streaming { source, hint_ext }
+                    PreparedStream::Streaming {
+                        source,
+                        hint_ext,
+                        fast_start: true,
+                    }
                 }
-                None => match stream::open_track_timed(&active_track, &directory, Some(&timing)) {
+                None => match stream::open_track_timed(&active_track, &directory, &quality, Some(&timing))
+                {
                     Ok(stream) => stream,
                     Err(yt_error) => {
                         if active_track.source == "ytmusic" {
@@ -518,6 +592,7 @@ impl DaemonState {
                                     PreparedStream::Streaming {
                                         source: addon_src,
                                         hint_ext: None,
+                                        fast_start: false,
                                     }
                                 } else {
                                     set_async_load_error(
@@ -560,7 +635,11 @@ impl DaemonState {
             }
             update_pipeline(&weak, generation, "Decoding audio…");
             let (native_result, fallback_file) = match prepared {
-                PreparedStream::Streaming { source, hint_ext } => (
+                PreparedStream::Streaming {
+                    source,
+                    hint_ext,
+                    fast_start,
+                } => (
                     NativeAudioHandle::start_stream_on_engine(
                         warm_audio.clone(),
                         Box::new(source),
@@ -568,6 +647,7 @@ impl DaemonState {
                         volume,
                         eq_gains,
                         true,
+                        fast_start,
                         Some(timing.clone()),
                     ),
                     None,
@@ -626,7 +706,8 @@ impl DaemonState {
                 Err(native_error) => {
                     let mpv_file = match fallback_file {
                         Some(path) => path,
-                        None => match stream::download_ytdlp_fallback(&active_track, &directory) {
+                        None => match stream::download_ytdlp_fallback(&active_track, &directory, &quality)
+                        {
                             Ok(path) => path,
                             Err(fallback_err) => {
                                 state.pipeline.clear();
@@ -698,9 +779,14 @@ impl DaemonState {
             timing.mark_resolved(SOURCE_CACHE);
             timing.mark_first_byte();
             source.resume_full_stream(Some(timing.clone()));
-            PreparedStream::Streaming { source, hint_ext }
+            PreparedStream::Streaming {
+                source,
+                hint_ext,
+                fast_start: true,
+            }
         } else {
-            match stream::open_track_timed(&track, &directory, Some(&timing)) {
+            match stream::open_track_timed(&track, &directory, &self.settings.quality, Some(&timing))
+            {
                 Ok(stream) => stream,
                 Err(yt_error) => {
                     if track.source == "ytmusic" {
@@ -769,6 +855,7 @@ impl DaemonState {
                 self.volume,
                 self.settings.eq_gains,
                 false,
+                false,
                 timing.cloned(),
             ) {
                 self.player = Some(AudioBackend::Native(player));
@@ -797,7 +884,11 @@ impl DaemonState {
         timing: Option<Arc<PlayTiming>>,
     ) -> Result<Option<PathBuf>, String> {
         match prepared {
-            PreparedStream::Streaming { source, hint_ext } => {
+            PreparedStream::Streaming {
+                source,
+                hint_ext,
+                fast_start,
+            } => {
                 match NativeAudioHandle::start_stream_on_engine(
                     self.warm_audio.clone(),
                     Box::new(source),
@@ -805,6 +896,7 @@ impl DaemonState {
                     self.volume,
                     self.settings.eq_gains,
                     false,
+                    fast_start,
                     timing.clone(),
                 ) {
                     Ok(player) => {
@@ -813,7 +905,8 @@ impl DaemonState {
                         Ok(None)
                     }
                     Err(native_error) => {
-                        let fallback_path = stream::download_ytdlp_fallback(track, directory)?;
+                        let fallback_path =
+                            stream::download_ytdlp_fallback(track, directory, &self.settings.quality)?;
                         let file_str = fallback_path.to_string_lossy().into_owned();
                         self.load_with_mpv(&file_str).inspect_err(|_| {
                             let _ = fs::remove_file(&fallback_path);
@@ -1452,17 +1545,18 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
         "prefetch-url" => {
             let video_id = request.query.trim().to_owned();
             if !video_id.is_empty() {
-                let quality = state
-                    .lock()
-                    .ok()
-                    .map(|s| s.settings.quality.clone())
-                    .unwrap_or_else(|| settings::Settings::load().quality);
-                stream::request_prefetch_resolve(&video_id, &quality);
+                if let Ok(mut s) = state.lock() {
+                    let quality = s.settings.quality.clone();
+                    stream::request_prefetch_resolve(&video_id, &quality);
+                    // Also warm the first bytes so Enter on this row starts instantly.
+                    s.prefetch_hint_chunk(video_id);
+                }
             }
             Response::success(None)
         }
         "play-selection" => play_tracks(request.tracks, request.index, state),
         "enqueue-selection" => enqueue_track(request.tracks, request.index, state),
+        "enqueue-next" => enqueue_track_next(request.tracks, request.index, state),
         "status" => with_state_mode(state, false, |state| state.status().map(Some)),
         "toggle" | "mpris-play" => with_state(state, |state| {
             state.play_or_toggle(request.cmd == "toggle")?;
@@ -1950,6 +2044,7 @@ fn spawn_lossless_upgrade(params: LosslessUpgradeParams) {
                     volume,
                     eq_gains,
                     true,
+                    false,
                     None,
                 ) {
                     Ok(handle) => {
@@ -2100,6 +2195,29 @@ fn enqueue_track(
     })
 }
 
+/// Insert the selected track right after the current one ("Play next").
+fn enqueue_track_next(
+    mut tracks: Vec<Track>,
+    selected: usize,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Response {
+    if tracks.is_empty() {
+        return Response::failure("there are no search results to queue");
+    }
+    if selected >= tracks.len() {
+        return Response::failure("the selected search result is no longer available");
+    }
+    let track = tracks.swap_remove(selected);
+    with_state(state, |state| {
+        let at = match state.index {
+            Some(i) => (i + 1).min(state.queue.len()),
+            None => 0,
+        };
+        state.queue.insert(at, track);
+        state.status().map(Some)
+    })
+}
+
 fn with_state<F>(state: &Arc<Mutex<DaemonState>>, action: F) -> Response
 where
     F: FnOnce(&mut DaemonState) -> Result<Option<Status>, String>,
@@ -2200,6 +2318,35 @@ pub fn start_if_needed() -> Result<(), String> {
     start_exe_if_needed(&executable)
 }
 
+fn open_daemon_log_stderr() -> std::process::Stdio {
+    if crate::timing::debug_enabled() {
+        return std::process::Stdio::inherit();
+    }
+    let Ok(dir) = runtime_dir() else {
+        return std::process::Stdio::null();
+    };
+    if crate::platform::create_private_dir(&dir).is_err() {
+        return std::process::Stdio::null();
+    }
+    let log_path = dir.join("daemon.log");
+    let truncate = fs::metadata(&log_path).is_ok_and(|m| m.len() > 256 * 1024);
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null())
+}
+
 pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     if let Ok(path) = socket_path() {
         if ipc::connect(&path).is_ok() {
@@ -2208,11 +2355,7 @@ pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
     }
     let mut cmd = std::process::Command::new(executable);
     crate::platform::configure_detached(&mut cmd);
-    let stderr_cfg = if crate::timing::debug_enabled() {
-        std::process::Stdio::inherit()
-    } else {
-        std::process::Stdio::null()
-    };
+    let stderr_cfg = open_daemon_log_stderr();
     cmd.args(["daemon", "run"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

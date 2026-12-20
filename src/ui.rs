@@ -3,7 +3,7 @@
 //! so rounded corners stay cleanly transparent and `Theme::glass` supports
 //! real translucent compositor blur and Liquid Glass optical rim/dispersion effects.
 
-use fontdue::Font;
+pub use fontdue::Font;
 use image::imageops::FilterType;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -18,15 +18,31 @@ pub const fn bgra_a(r: u8, g: u8, b: u8, a: u8) -> Color {
     [b, g, r, a]
 }
 
-pub const ACCENT_FALLBACK: Color = bgra(0xC9, 0xC4, 0xB8);
-pub const ACCENT_LIGHT_FALLBACK: Color = bgra(0x7E, 0x5F, 0x2A);
-pub const ACCENT_GLASS_FALLBACK: Color = bgra(0xD8, 0xE2, 0xEE);
+pub const ACCENT_FALLBACK: Color = bgra(0xE2, 0x34, 0x2A);
+pub const ACCENT_LIGHT_FALLBACK: Color = bgra(0xC9, 0x2D, 0x24);
+pub const ACCENT_GLASS_FALLBACK: Color = bgra(0xFF, 0x6B, 0x4A);
+
+fn blend_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (f32::from(x) * (1.0 - t) + f32::from(y) * t).round() as u8;
+    [
+        mix(a[0], b[0]),
+        mix(a[1], b[1]),
+        mix(a[2], b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+fn with_alpha(color: Color, alpha: u8) -> Color {
+    [color[0], color[1], color[2], alpha]
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub background: Color,
     pub surface: Color,
+    pub drawer: Color,
     pub elevated: Color,
     pub hover: Color,
     pub selected: Color,
@@ -36,6 +52,8 @@ pub struct Theme {
     pub text_dim: Color,
     pub text_muted: Color,
     pub accent: Color,
+    pub accent_lit: Color,
+    pub accent_bg: Color,
     pub accent_on: Color,
     pub error: Color,
     pub is_light: bool,
@@ -44,40 +62,59 @@ pub struct Theme {
 
 impl Theme {
     pub fn dark(accent: Color) -> Self {
+        let accent_lit = if accent == ACCENT_FALLBACK {
+            bgra(0xF0, 0x5A, 0x4D)
+        } else {
+            blend_color(accent, bgra(255, 255, 255), 0.16)
+        };
+        let accent_bg = with_alpha(accent, 42);
         Self {
-            background: bgra(0x16, 0x17, 0x1A),
-            surface: bgra(0x1E, 0x20, 0x24),
-            elevated: bgra(0x22, 0x24, 0x29),
-            hover: bgra(0x26, 0x29, 0x2F),
-            selected: bgra(0x2C, 0x30, 0x37),
-            border: bgra(0x2C, 0x2F, 0x35),
-            border_strong: bgra(0x3B, 0x3F, 0x47),
-            text: bgra(0xE8, 0xE6, 0xE3),
-            text_dim: bgra(0x8B, 0x8E, 0x94),
-            text_muted: bgra(0x6D, 0x70, 0x77),
+            background: bgra(0x16, 0x11, 0x0B),
+            surface: bgra(0x16, 0x11, 0x0B),
+            drawer: bgra(0x1C, 0x16, 0x0F),
+            elevated: bgra(0x21, 0x1A, 0x12),
+            hover: bgra_a(0xF3, 0xED, 0xE1, 13),
+            selected: accent_bg,
+            border: bgra_a(0xF3, 0xED, 0xE1, 33),
+            border_strong: bgra_a(0xEC, 0xE2, 0xCD, 102),
+            text: bgra(0xF3, 0xED, 0xE1),
+            text_dim: bgra_a(0xF3, 0xED, 0xE1, 184),
+            text_muted: bgra_a(0xF3, 0xED, 0xE1, 122),
             accent,
-            accent_on: bgra(0x1E, 0x20, 0x24),
-            error: bgra(0xD9, 0x57, 0x3F),
+            accent_lit,
+            accent_bg,
+            accent_on: bgra(0x16, 0x11, 0x0B),
+            error: bgra(0xEF, 0x5B, 0x4F),
             is_light: false,
             is_glass: false,
         }
     }
 
     pub fn light(accent: Color) -> Self {
+        let accent = clamp_for_light(accent);
+        let accent_lit = if accent == ACCENT_LIGHT_FALLBACK {
+            bgra(0xB0, 0x20, 0x18)
+        } else {
+            blend_color(accent, bgra(0, 0, 0), 0.12)
+        };
+        let accent_bg = with_alpha(accent, 31);
         Self {
-            background: bgra(0xE8, 0xE6, 0xE1),
-            surface: bgra(0xFA, 0xF9, 0xF6),
-            elevated: bgra(0xF2, 0xF0, 0xEB),
-            hover: bgra(0xEF, 0xED, 0xE8),
-            selected: bgra(0xEA, 0xE7, 0xE0),
-            border: bgra(0xDC, 0xD9, 0xD2),
-            border_strong: bgra(0xC2, 0xBE, 0xB5),
-            text: bgra(0x1B, 0x1A, 0x18),
-            text_dim: bgra(0x55, 0x52, 0x4C),
-            text_muted: bgra(0x76, 0x72, 0x68),
-            accent: clamp_for_light(accent),
-            accent_on: bgra(0xFA, 0xF9, 0xF6),
-            error: bgra(0xB2, 0x3A, 0x22),
+            background: bgra(0xF5, 0xF0, 0xE6),
+            surface: bgra(0xF5, 0xF0, 0xE6),
+            drawer: bgra(0xEC, 0xE5, 0xD8),
+            elevated: bgra(0xE2, 0xD9, 0xC8),
+            hover: bgra_a(0x1A, 0x15, 0x10, 13),
+            selected: accent_bg,
+            border: bgra_a(0x1A, 0x15, 0x10, 31),
+            border_strong: bgra_a(0x1A, 0x15, 0x10, 107),
+            text: bgra(0x1A, 0x15, 0x10),
+            text_dim: bgra_a(0x1A, 0x15, 0x10, 179),
+            text_muted: bgra_a(0x1A, 0x15, 0x10, 122),
+            accent,
+            accent_lit,
+            accent_bg,
+            accent_on: bgra(0xF5, 0xF0, 0xE6),
+            error: bgra(0xB4, 0x23, 0x18),
             is_light: true,
             is_glass: false,
         }
@@ -91,19 +128,24 @@ impl Theme {
         } else {
             accent
         };
+        let accent_lit = blend_color(glass_accent, bgra(255, 255, 255), 0.15);
+        let accent_bg = with_alpha(glass_accent, 56);
         Self {
-            background: bgra_a(0x14, 0x18, 0x22, 0x90),
-            surface: bgra_a(0x18, 0x1C, 0x26, 0x88),
-            elevated: bgra_a(0xFF, 0xFF, 0xFF, 0x22),
-            hover: bgra_a(0xFF, 0xFF, 0xFF, 0x1A),
-            selected: bgra_a(0xFF, 0xFF, 0xFF, 0x2E),
-            border: bgra_a(0xFF, 0xFF, 0xFF, 0x38),
-            border_strong: bgra_a(0xFF, 0xFF, 0xFF, 0x58),
+            background: bgra_a(0x18, 0x14, 0x12, 143),
+            surface: bgra_a(0x18, 0x14, 0x12, 143),
+            drawer: bgra_a(255, 255, 255, 15),
+            elevated: bgra_a(255, 255, 255, 20),
+            hover: bgra_a(255, 255, 255, 20),
+            selected: accent_bg,
+            border: bgra_a(255, 255, 255, 36),
+            border_strong: bgra_a(255, 255, 255, 112),
             text: bgra(0xFA, 0xFB, 0xFD),
-            text_dim: bgra_a(0xEB, 0xEF, 0xF7, 0xCC),
-            text_muted: bgra_a(0xCE, 0xD7, 0xE6, 0x98),
+            text_dim: bgra_a(0xFF, 0xFF, 0xFF, 204),
+            text_muted: bgra_a(0xFF, 0xFF, 255, 140),
             accent: glass_accent,
-            accent_on: bgra(0x14, 0x18, 0x22),
+            accent_lit,
+            accent_bg,
+            accent_on: bgra(0x18, 0x14, 0x12),
             error: bgra(0xFF, 0x6B, 0x57),
             is_light: false,
             is_glass: true,
@@ -222,6 +264,17 @@ pub enum Icon {
     Volume,
     Note,
     Plus,
+    /// Command logos — one per palette command.
+    Theme,
+    Quality,
+    Playlist,
+    Scrobble,
+    Update,
+    Login,
+    Addons,
+    Settings,
+    Queue,
+    Mini,
 }
 
 /// Composite straight-alpha BGRA color over premultiplied BGRA canvas pixel at `offset`.
@@ -416,26 +469,43 @@ impl<'a> Canvas<'a> {
                 self.line(left, mid + t, left + size / 5, mid + size / 4, t, color);
             }
             Icon::Volume => {
-                self.fill_rect(left, y + size * 2 / 5, t * 2, size / 5, color);
-                self.line(
-                    left + t * 2,
-                    y + size * 2 / 5,
-                    x + size * 3 / 5,
-                    top,
+                // Speaker body + cone.
+                let body_w = (size * 16 / 100).max(t * 2);
+                self.fill_rounded(
+                    x + size * 16 / 100,
+                    y + size * 38 / 100,
+                    body_w,
+                    size * 24 / 100,
                     t,
                     color,
                 );
-                self.line(x + size * 3 / 5, top, x + size * 3 / 5, bottom, t, color);
-                self.line(
-                    x + size * 3 / 5,
-                    bottom,
-                    left + t * 2,
-                    y + size * 3 / 5,
-                    t,
-                    color,
-                );
-                self.line(x + size * 2 / 3, y + size / 3, right, mid, t, color);
-                self.line(right, mid, x + size * 2 / 3, y + size * 2 / 3, t, color);
+                let cone_tip = x + size * 46 / 100;
+                for row in (size * 24 / 100)..=(size * 76 / 100) {
+                    let dist = (row - size / 2).abs() as f32 / (size as f32 * 0.26);
+                    let reach = ((1.0 - dist).clamp(0.0, 1.0) * (size as f32 * 0.18)).round() as i32;
+                    let start = (x + size * 24 / 100).min(cone_tip - reach);
+                    self.fill_rect(start, y + row, cone_tip - start + 1, 1, color);
+                }
+                for (idx, radius) in [size * 20 / 100, size * 36 / 100].into_iter().enumerate() {
+                    let cx = x + size * 48 / 100;
+                    let cy = y + size / 2;
+                    let start = if idx == 0 { -0.82 } else { -0.72 };
+                    let end = -start;
+                    let steps = 14;
+                    for step in 0..=steps {
+                        let angle = start + (end - start) * step as f32 / steps as f32;
+                        let px = cx + (angle.cos() * radius as f32).round() as i32;
+                        let py = cy + (angle.sin() * radius as f32).round() as i32;
+                        self.fill_rounded(
+                            px,
+                            py,
+                            t.max(1),
+                            t.max(1),
+                            1,
+                            with_alpha(color, if idx == 0 { color[3] } else { (color[3] as u16 * 2 / 3) as u8 }),
+                        );
+                    }
+                }
             }
             Icon::Note => {
                 self.line(
@@ -457,6 +527,144 @@ impl<'a> Canvas<'a> {
                     size / 10,
                     color,
                 );
+            }
+            // /theme — contrast circle: outline with the right half filled.
+            Icon::Theme => {
+                let cx = x + size / 2;
+                let cy = y + size / 2;
+                let radius = (size * 3 / 10).max(3);
+                for iy in (cy - radius)..=(cy + radius) {
+                    for ix in (cx - radius)..=(cx + radius) {
+                        let dx = ix - cx;
+                        let dy = iy - cy;
+                        let d2 = dx * dx + dy * dy;
+                        let in_ring = ((radius - t).pow(2)..=(radius + t).pow(2)).contains(&d2);
+                        let in_half = d2 <= radius * radius && dx >= 0;
+                        if in_ring || in_half {
+                            self.fill_rect(ix, iy, t, t, color);
+                        }
+                    }
+                }
+            }
+            // /quality — ascending signal bars.
+            Icon::Quality => {
+                for (index, bar_h) in [size / 4, size * 2 / 5, size * 3 / 5, size * 3 / 4]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let bx = x + size / 5 + index as i32 * size / 5;
+                    self.fill_rounded(bx, bottom - bar_h, (t * 2).max(1), bar_h + 1, 1, color);
+                }
+            }
+            // /playlist — bulleted list lines.
+            Icon::Playlist => {
+                let dot = (t * 2).max(2);
+                for ly in [top + size / 6, mid, bottom - size / 6] {
+                    self.fill_rounded(left, ly - dot / 2, dot, dot, 1, color);
+                    self.fill_rect(
+                        left + dot * 2,
+                        ly - t / 2,
+                        (right - (left + dot * 2)).max(1),
+                        t.max(1),
+                        color,
+                    );
+                }
+            }
+            // /scrobble — broadcast: center dot with radiating side arcs.
+            Icon::Scrobble => {
+                let cx = x + size / 2;
+                let cy = y + size / 2;
+                let dot = (t * 2).max(2);
+                self.fill_rounded(cx - dot / 2, cy - dot / 2, dot, dot, dot / 2 + 1, color);
+                for radius in [size * 3 / 10, size * 2 / 5] {
+                    for iy in (cy - radius)..=(cy + radius) {
+                        for ix in (cx - radius)..=(cx + radius) {
+                            let dx = ix - cx;
+                            let dy = iy - cy;
+                            let d2 = dx * dx + dy * dy;
+                            if ((radius - t).pow(2)..=(radius + t).pow(2)).contains(&d2)
+                                && dx.abs() >= dy.abs()
+                            {
+                                self.fill_rect(ix, iy, t, t, color);
+                            }
+                        }
+                    }
+                }
+            }
+            // /update — download into tray.
+            Icon::Update => {
+                let cx = x + size / 2;
+                self.line(cx, top + size / 12, cx, mid + size / 10, t, color);
+                self.line(cx - size / 5, mid - size / 12, cx, mid + size / 10, t, color);
+                self.line(cx + size / 5, mid - size / 12, cx, mid + size / 10, t, color);
+                self.line(left, bottom - size / 5, left, bottom - size / 10, t, color);
+                self.line(left, bottom - size / 10, right, bottom - size / 10, t, color);
+                self.line(right, bottom - size / 5, right, bottom - size / 10, t, color);
+            }
+            // /login — person: head + shoulders.
+            Icon::Login => {
+                let cx = x + size / 2;
+                let head_cy = top + size / 4;
+                let head_r = (size / 5).max(2);
+                for iy in (head_cy - head_r)..=(head_cy + head_r) {
+                    for ix in (cx - head_r)..=(cx + head_r) {
+                        let dx = ix - cx;
+                        let dy = iy - head_cy;
+                        if dx * dx + dy * dy <= head_r * head_r {
+                            self.fill_rect(ix, iy, t, t, color);
+                        }
+                    }
+                }
+                let sh_r = (size * 2 / 5).max(2);
+                for h in 0..=sh_r {
+                    let span = (((sh_r * sh_r - h * h) as f32).sqrt() as i32).min(sh_r);
+                    if span > 0 {
+                        self.fill_rect(cx - span, bottom - h, span * 2, t.max(1), color);
+                    }
+                }
+            }
+            // /addons — package box with a band.
+            Icon::Addons => {
+                let rect = (left, top + size / 10, right - left, bottom - top - size / 5);
+                self.stroke_rounded(rect, size / 10, t, color);
+                let band_y = y + size / 2;
+                self.fill_rect(left, band_y, right - left, t.max(1), color);
+                self.fill_rect(x + size / 2 - t, band_y, (t * 2).max(1), size / 4, color);
+            }
+            // /settings — horizontal slider rails with knobs.
+            Icon::Settings => {
+                for (index, ly) in [top + size / 6, mid, bottom - size / 6].into_iter().enumerate()
+                {
+                    self.fill_rect(left, ly, right - left, t.max(1), color);
+                    let knob_x = match index {
+                        0 => x + size / 3,
+                        1 => x + size * 3 / 5,
+                        _ => x + size / 4,
+                    };
+                    self.fill_rounded(knob_x, ly - t, (t * 2).max(2), (t * 3).max(3), 1, color);
+                }
+            }
+            // /queue — list lines with a play triangle.
+            Icon::Queue => {
+                for ly in [top + size / 6, mid, bottom - size / 6] {
+                    self.fill_rect(left, ly, size * 3 / 5, t.max(1), color);
+                }
+                let tx0 = x + size * 3 / 4;
+                let tx1 = right;
+                let half_h = (size / 5).max(1);
+                for iy in (mid - half_h)..=(mid + half_h) {
+                    let frac = 1.0 - ((iy - mid).abs() as f32 / half_h as f32);
+                    let row_end = tx0 + ((tx1 - tx0) as f32 * frac) as i32;
+                    if row_end >= tx0 {
+                        self.fill_rect(tx0, iy, row_end - tx0 + 1, t.max(1), color);
+                    }
+                }
+            }
+            // /mini — mini-player window with a titlebar rule.
+            Icon::Mini => {
+                let rect = (left, top + size / 8, right - left, bottom - top - size / 4);
+                self.stroke_rounded(rect, size / 10, t, color);
+                self.fill_rect(left + t, top + size / 3, right - left - t * 2, t.max(1), color);
             }
         }
     }
@@ -1021,6 +1229,427 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+    }
+
+    /// BitBar mark: rounded-square outline with three accent waveform bars.
+    pub fn draw_bitbar_logo(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: i32,
+        color: Color,
+        accent: Color,
+        scale: f32,
+    ) {
+        let stroke = (1.8 * scale).round().max(1.0) as i32;
+        let radius = (size as f32 * 0.25).round() as i32;
+        self.stroke_rounded((x, y, size, size), radius, stroke, color);
+        let unit = size as f32 / 24.0;
+        let bars = [(6.2, 12.4, 2.6, 5.4), (10.7, 6.2, 2.6, 11.6), (15.2, 9.6, 2.6, 8.2)];
+        for (bx, by, bw, bh) in bars {
+            let rx = x + (bx * unit).round() as i32;
+            let ry = y + (by * unit).round() as i32;
+            let rw = ((bw * unit).round() as i32).max(1);
+            let rh = ((bh * unit).round() as i32).max(1);
+            self.fill_rounded(rx, ry, rw, rh, (rw / 2).max(1), accent);
+        }
+    }
+
+    /// 3x3 grid icon used in the search header.
+    pub fn draw_grid_icon(&mut self, x: i32, y: i32, size: i32, color: Color, scale: f32) {
+        let dot = (3.5 * scale).round().max(1.5) as i32;
+        let gap = (2.5 * scale).round().max(1.5) as i32;
+        let total = dot * 3 + gap * 2;
+        let ox = x + (size - total) / 2;
+        let oy = y + (size - total) / 2;
+        for row in 0..3 {
+            for col in 0..3 {
+                self.fill_rounded(
+                    ox + col * (dot + gap),
+                    oy + row * (dot + gap),
+                    dot,
+                    dot,
+                    1,
+                    color,
+                );
+            }
+        }
+    }
+
+    /// Rest-dashboard horizon wave across the bottom of the hero card.
+    pub fn draw_horizon_wave(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        phase: f32,
+        theme: &Theme,
+        scale: f32,
+    ) {
+        if w <= 2 || h <= 10 {
+            return;
+        }
+        let base = y as f32 + h as f32 * 0.66;
+        let amp = 4.8 * scale;
+        let node_x = x as f32 + w as f32 * 0.67;
+        let ridge = |px: f32| {
+            base + amp * ((px - x as f32) / w as f32 * std::f32::consts::PI * 3.0 + phase).sin()
+                + amp
+                    * 0.4
+                    * ((px - x as f32) / w as f32 * std::f32::consts::PI * 7.0 - phase * 0.7).sin()
+        };
+        let sun = bgra(0xFF, 0xC7, 0x77);
+        let fill = if theme.is_light { theme.text } else { theme.text };
+        let steps = 3;
+        let col_w = (w / steps).max(1);
+        for col in 0..steps {
+            let sx = x + col * col_w;
+            let sw = if col == steps - 1 { x + w - sx } else { col_w };
+            let alpha = (60.0 * (col as f32 + 1.0) / steps as f32).round() as u8;
+            for px in sx..sx + sw {
+                let ry = ridge(px as f32 + 0.5) as i32;
+                if px as f32 <= node_x {
+                    self.fill_rect(px, ry, 1, y + h - ry, with_alpha(sun, alpha));
+                } else {
+                    self.fill_rect(px, ry, 1, y + h - ry, with_alpha(fill, 22));
+                }
+            }
+        }
+        // Ridge strokes.
+        let stroke_w = scale.round().max(1.0) as i32;
+        let mut px = x;
+        while px < x + w {
+            let frac = (px - x) as f32 / w as f32;
+            let left = frac <= 0.67;
+            let ry = ridge(px as f32 + 0.5).round() as i32;
+            let col = if left {
+                with_alpha(sun, 235)
+            } else {
+                with_alpha(fill, 90)
+            };
+            self.fill_rounded(px, ry - stroke_w / 2, (w / 220).clamp(1, 4), stroke_w, 1, col);
+            px += (w / 180).max(1);
+        }
+        let ny = ridge(node_x).round() as i32;
+        let r = (13.0 * scale).round() as i32;
+        for ring in (2..=r).rev() {
+            let a = ((1.0 - ring as f32 / r as f32) * 74.0).round() as u8;
+            self.fill_rounded(
+                node_x.round() as i32 - ring,
+                ny - ring,
+                ring * 2,
+                ring * 2,
+                ring,
+                with_alpha(sun, a),
+            );
+        }
+        let dot = (5.0 * scale).round().max(2.0) as i32;
+        self.fill_rounded(
+            node_x.round() as i32 - dot / 2,
+            ny - dot / 2,
+            dot,
+            dot,
+            dot / 2,
+            sun,
+        );
+    }
+
+    /// Wavy seek bar inside the Now Playing card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_wave_seek(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ratio: f32,
+        playing: bool,
+        phase: f32,
+        accent: Color,
+        muted: Color,
+        thumb: Color,
+        scale: f32,
+    ) {
+        if w <= 2 {
+            return;
+        }
+        let ratio = ratio.clamp(0.0, 1.0);
+        let mid = y as f32 + h as f32 / 2.0;
+        let nx = x as f32 + w as f32 * ratio;
+        let amp = if playing { 2.6 * scale } else { 0.0 };
+        let wave_y = |px: f32| mid + amp * ((px - x as f32) * 0.14 - phase).sin();
+        let thickness = (2.2 * scale).round().max(1.0) as i32;
+        let mut px = x;
+        while px as f32 <= nx {
+            let py = wave_y(px as f32 + 0.5).round() as i32;
+            self.fill_rounded(px, py - thickness / 2, 1, thickness, 1, accent);
+            px += 1;
+        }
+        let rest_x = (nx.round() as i32).max(x);
+        self.fill_rounded(rest_x, mid.round() as i32 - thickness / 2, (x + w - rest_x).max(0), thickness, 1, muted);
+        let thumb_r = (4.2 * scale).round().max(2.0) as i32;
+        let ty = if ratio > 0.0 {
+            wave_y(nx).round() as i32
+        } else {
+            mid.round() as i32
+        };
+        self.fill_rounded(
+            nx.round() as i32 - thumb_r,
+            ty - thumb_r,
+            thumb_r * 2,
+            thumb_r * 2,
+            thumb_r,
+            thumb,
+        );
+    }
+
+    /// Fill a rounded rectangle with a per-pixel straight-alpha color function,
+    /// compositing over the existing canvas content.
+    pub fn fill_rounded_fn(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        mut color_at: impl FnMut(i32, i32) -> Option<Color>,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let radius = radius.clamp(0, w.min(h) / 2);
+        for row in 0..h {
+            let py = y + row;
+            if py < self.clip_top || py >= self.clip_bottom || py < 0 || py >= self.height as i32 {
+                continue;
+            }
+            let inset = rounded_inset(row, h, radius);
+            for col in inset..(w - inset) {
+                let px = x + col;
+                if px < 0 || px >= self.width as i32 {
+                    continue;
+                }
+                if let Some(color) = color_at(px, py) {
+                    if color[3] == 0 {
+                        continue;
+                    }
+                    blend_pixel(
+                        self.pixels,
+                        (py as usize * self.width + px as usize) * 4,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rest-dashboard hero glow (prototype `.hero::before` + `.hero::after`):
+    /// warm sun bloom top-left, accent bloom top-right, diagonal sheen and a top hairline.
+    pub fn draw_hero_glow(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, theme: &Theme) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        // Farthest-corner radii for the two radial blooms (CSS default sizing).
+        let sun_c = (0.20 * wf, 0.20 * hf);
+        let acc_c = (0.82 * wf, 0.18 * hf);
+        let far = |cx: f32, cy: f32| {
+            let dx = (wf - cx).max(cx);
+            let dy = (hf - cy).max(cy);
+            (dx * dx + dy * dy).sqrt().max(1.0)
+        };
+        let sun_r = far(sun_c.0, sun_c.1);
+        let acc_r = far(acc_c.0, acc_c.1);
+        // 125deg gradient axis (CSS angles: 0deg = up, clockwise).
+        let ang = 125.0f32.to_radians();
+        let (ax, ay) = (ang.sin(), -ang.cos());
+        let axis_len = (wf * ax.abs() + hf * ay.abs()).max(1.0);
+        let sun_rgb = [255.0f32, 199.0, 119.0];
+        let acc = theme.accent;
+        let acc_rgb = [f32::from(acc[2]), f32::from(acc[1]), f32::from(acc[0])];
+        let ink = theme.text;
+        let ink_rgb = [f32::from(ink[2]), f32::from(ink[1]), f32::from(ink[0])];
+
+        self.fill_rounded_fn(x, y, w, h, radius, |px, py| {
+            let u = (px - x) as f32;
+            let v = (py - y) as f32;
+            // Layers bottom -> top: linear sheen, accent bloom, sun bloom.
+            let t = ((u * ax + v * ay) / axis_len).clamp(0.0, 1.0);
+            let a_lin = 0.06 * (1.0 - (t / 0.55).min(1.0));
+            let d_acc = (((u - acc_c.0).powi(2) + (v - acc_c.1).powi(2)).sqrt() / acc_r) as f32;
+            let a_acc = 0.16 * (1.0 - (d_acc / 0.50).min(1.0));
+            let d_sun = (((u - sun_c.0).powi(2) + (v - sun_c.1).powi(2)).sqrt() / sun_r) as f32;
+            let a_sun = 0.20 * (1.0 - (d_sun / 0.55).min(1.0));
+            // Composite the three premultiplied layers bottom -> top.
+            let mut rgb = [0.0f32; 3];
+            let mut alpha = 0.0f32;
+            for (layer_rgb, layer_a) in [(ink_rgb, a_lin), (acc_rgb, a_acc), (sun_rgb, a_sun)] {
+                for i in 0..3 {
+                    rgb[i] = layer_rgb[i] * layer_a + rgb[i] * (1.0 - layer_a);
+                }
+                alpha = layer_a + alpha * (1.0 - layer_a);
+            }
+            if alpha <= 0.002 {
+                return None;
+            }
+            Some(bgra_a(
+                (rgb[0] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[1] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[2] / alpha).round().clamp(0.0, 255.0) as u8,
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ))
+        });
+
+        // Top sheen hairline (`.hero::after`).
+        let sheen = if theme.is_light {
+            bgra_a(255, 255, 255, 191)
+        } else {
+            with_alpha(ink, 20)
+        };
+        let inset = (12.0 * (wf / 528.0).max(1.0)).round() as i32;
+        self.fill_rect(x + inset, y, (w - 2 * inset).max(0), 1, sheen);
+    }
+
+    /// Now Playing card ambience (prototype `.np-bleed` + `.np-veil`):
+    /// cover-tinted blurred color bleed under a readability veil.
+    pub fn draw_np_bleed_veil(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        theme: &Theme,
+        accent: Color,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        // Bleed box is inset -16px in the prototype; gradient stops are relative to it.
+        let bleed = 16.0f32;
+        let bw = wf + 2.0 * bleed;
+        let bh = hf + 2.0 * bleed;
+        let blob1_c = (0.22 * bw - bleed, 0.40 * bh - bleed);
+        let blob2_c = (0.75 * bw - bleed, 0.65 * bh - bleed);
+        // Blur(28px) softening: smoothstep falloff, radius ~55% of the bleed box.
+        let blob_r = 0.55 * bw.max(bh);
+        let blob1_rgb = [f32::from(accent[2]), f32::from(accent[1]), f32::from(accent[0])];
+        let blob2_rgb = [61.0f32, 53.0, 96.0]; // #3d3560
+        let (veil_rgb, veil_a0, veil_a1): ([f32; 3], f32, f32) = if theme.is_light {
+            ([236.0, 229.0, 216.0], 0.50, 0.84)
+        } else {
+            ([22.0, 17.0, 11.0], 0.55, 0.82)
+        };
+
+        self.fill_rounded_fn(x, y, w, h, radius, |px, py| {
+            let u = (px - x) as f32;
+            let v = (py - y) as f32;
+            let smooth = |d: f32| -> f32 {
+                let t = (1.0 - (d / blob_r).min(1.0)).max(0.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let d1 = ((u - blob1_c.0).powi(2) + (v - blob1_c.1).powi(2)).sqrt();
+            let d2 = ((u - blob2_c.0).powi(2) + (v - blob2_c.1).powi(2)).sqrt();
+            let veil_a = veil_a0 + (veil_a1 - veil_a0) * (u / wf).clamp(0.0, 1.0);
+            // Composite bottom -> top: bleed blob2, bleed blob1 (overall 0.42), veil.
+            let mut rgb = [0.0f32; 3];
+            let mut alpha = 0.0f32;
+            for (layer_rgb, layer_a) in [
+                (blob2_rgb, smooth(d2) * 0.42),
+                (blob1_rgb, smooth(d1) * 0.42),
+                (veil_rgb, veil_a),
+            ] {
+                for i in 0..3 {
+                    rgb[i] = layer_rgb[i] * layer_a + rgb[i] * (1.0 - layer_a);
+                }
+                alpha = layer_a + alpha * (1.0 - layer_a);
+            }
+            if alpha <= 0.002 {
+                return None;
+            }
+            Some(bgra_a(
+                (rgb[0] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[1] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[2] / alpha).round().clamp(0.0, 255.0) as u8,
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ))
+        });
+    }
+}
+
+pub fn with_color_alpha(color: Color, alpha: u8) -> Color {
+    with_alpha(color, alpha)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTimeParts {
+    pub hour: u32,
+    pub minute: u32,
+    pub weekday: usize,
+    pub month: u32,
+    pub day: u32,
+}
+
+pub fn local_time_parts() -> Option<LocalTimeParts> {
+    #[cfg(unix)]
+    unsafe {
+        let mut now: libc::time_t = 0;
+        if libc::time(&mut now) == -1 {
+            return None;
+        }
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return None;
+        }
+        Some(LocalTimeParts {
+            hour: tm.tm_hour.clamp(0, 23) as u32,
+            minute: tm.tm_min.clamp(0, 59) as u32,
+            weekday: tm.tm_wday.clamp(0, 6) as usize,
+            month: (tm.tm_mon + 1).clamp(1, 12) as u32,
+            day: tm.tm_mday.clamp(1, 31) as u32,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let days = (secs / 86_400) as i64;
+        let hour = ((secs % 86_400) / 3_600) as u32;
+        let minute = ((secs % 3_600) / 60) as u32;
+        let weekday = ((days + 4).rem_euclid(7)) as usize;
+        // Civil-from-days conversion (Howard Hinnant).
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+        Some(LocalTimeParts {
+            hour,
+            minute,
+            weekday,
+            month,
+            day,
+        })
+    }
+}
+
+pub fn greeting_for_hour(hour: u32) -> &'static str {
+    match hour {
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        18..=21 => "Good evening",
+        _ => "Good night",
     }
 }
 
