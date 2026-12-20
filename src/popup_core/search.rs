@@ -399,32 +399,86 @@ impl PopupCore {
         }
     }
 
+    /// True while the search result rows are visible and navigable.
+    pub fn showing_result_rows(&self) -> bool {
+        self.mode == PopupMode::Search
+            && !self.command_palette
+            && !self.search_help_open
+            && !self.search_grid_open
+            && !self.query.trim().is_empty()
+    }
+
+    /// Ctrl+K: open the track actions popover for the selected result.
+    pub(super) fn toggle_search_actions(&mut self) {
+        if self.search_actions_open {
+            self.search_actions_open = false;
+            return;
+        }
+        if self.showing_result_rows() && self.selected_search_track().is_some() {
+            self.search_actions_open = true;
+            self.search_action_selected = 0;
+            self.search_help_open = false;
+            self.search_grid_open = false;
+            self.close_picker();
+        } else {
+            self.set_transient_message("Search for a track first".into());
+        }
+    }
+
+    /// Run one row action from the Ctrl+K popover (prototype `.actions-popover`):
+    /// 0 Play now, 1 Play next, 2 Add to queue, 3 Add to playlist….
+    pub(super) fn run_search_action(&mut self, action: usize, flush_wait: &mut dyn FnMut(&mut PopupCore)) {
+        self.search_actions_open = false;
+        match action {
+            0 => self.submit(KeyMods::default(), flush_wait),
+            1 => self.queue_track_command("enqueue-next", "Playing next:"),
+            2 => self.queue_track_command("enqueue-selection", "Queued"),
+            3 => {
+                let track = self.selected_search_track();
+                self.open_picker(track);
+            }
+            _ => {}
+        }
+    }
+
+    /// Queue the selected result with a single-track daemon command, then exit.
+    pub(super) fn queue_track_command(&mut self, cmd: &str, past: &str) {
+        let Some(track) = self.selected_search_track() else {
+            self.set_transient_message("Search for a track first".into());
+            return;
+        };
+        if let Err(error) = daemon::start_if_needed() {
+            self.message = error;
+            return;
+        }
+        let response = daemon::send(&daemon::Request {
+            cmd: cmd.into(),
+            query: self.query.clone(),
+            value: None,
+            tracks: vec![track.clone()],
+            index: 0,
+        });
+        match response {
+            Ok(response) if response.ok => {
+                self.outcome = Some(format!("{past} {}", track.label()));
+                self.exit = true;
+            }
+            Ok(response) => {
+                self.message = response
+                    .error
+                    .unwrap_or_else(|| "Could not queue the selected song".into());
+            }
+            Err(error) => {
+                self.message = error;
+            }
+        }
+    }
+
     pub(super) fn submit(&mut self, mods: KeyMods, flush_wait: &mut dyn FnMut(&mut PopupCore)) {
-        if self.showing_home_queue() {
-            let Some(status) = self.status.clone() else {
-                return;
-            };
-            let result = if self.selected == 0 {
-                self.send_palette("toggle", "", None, 0)
-            } else if let Some(target) = daemon::upcoming_index(
-                status.queue_index,
-                status.queue_length,
-                status.repeat,
-                self.selected - 1,
-            ) {
-                self.send_palette("queue-select", "", None, target)
-            } else {
-                Ok(())
-            };
-            match result {
-                Ok(()) => {
-                    self.selected = 0;
-                    self.search_scroll.reset();
-                    self.refresh_status();
-                }
-                Err(error) => {
-                    self.message = error;
-                }
+        // Rest dashboard: Enter toggles playback (the visible Play button action).
+        if self.results.is_empty() && self.query.trim().is_empty() {
+            if self.status.as_ref().is_some_and(|s| s.track.is_some()) {
+                self.mini_command("toggle", None);
             }
             return;
         }
@@ -435,23 +489,23 @@ impl PopupCore {
         if self.selected >= self.results.len() {
             return;
         }
-        let command = if mods.shift {
-            "enqueue-selection"
-        } else {
-            "play-selection"
-        };
+        if mods.shift {
+            // Prototype Shift+↵: "Play next" — insert right after the current track.
+            self.queue_track_command("enqueue-next", "Playing next:");
+            return;
+        }
         let track = self.results[self.selected].clone();
         if let Err(error) = daemon::start_if_needed() {
             self.message = error;
             return;
         }
-        let (tracks, selected) = if command == "play-selection" && self.settings.autoplay {
+        let (tracks, selected) = if self.settings.autoplay {
             (vec![track.clone()], 0)
         } else {
             (self.results.clone(), self.selected)
         };
         let response = daemon::send(&daemon::Request {
-            cmd: command.into(),
+            cmd: "play-selection".into(),
             query: self.query.clone(),
             value: None,
             tracks,
@@ -459,11 +513,7 @@ impl PopupCore {
         });
         match response {
             Ok(response) if response.ok => {
-                self.outcome = Some(if command == "enqueue-selection" {
-                    format!("Queued {}", track.label())
-                } else {
-                    format!("Playing {}", track.label())
-                });
+                self.outcome = Some(format!("Playing {}", track.label()));
                 self.exit = true;
             }
             Ok(response) => {

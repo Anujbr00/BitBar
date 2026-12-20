@@ -269,7 +269,7 @@ impl PopupCore {
         }
     }
 
-    fn send_search_or_mini_command(&mut self, cmd: &str, query: &str, value: Option<f64>) {
+    pub(super) fn send_search_or_mini_command(&mut self, cmd: &str, query: &str, value: Option<f64>) {
         if self.mode == PopupMode::Mini {
             self.mini_request(cmd, query, value, Vec::new(), 0);
         } else {

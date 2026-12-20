@@ -1254,6 +1254,182 @@ impl<'a> Canvas<'a> {
             thumb,
         );
     }
+
+    /// Fill a rounded rectangle with a per-pixel straight-alpha color function,
+    /// compositing over the existing canvas content.
+    pub fn fill_rounded_fn(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        mut color_at: impl FnMut(i32, i32) -> Option<Color>,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let radius = radius.clamp(0, w.min(h) / 2);
+        for row in 0..h {
+            let py = y + row;
+            if py < self.clip_top || py >= self.clip_bottom || py < 0 || py >= self.height as i32 {
+                continue;
+            }
+            let inset = rounded_inset(row, h, radius);
+            for col in inset..(w - inset) {
+                let px = x + col;
+                if px < 0 || px >= self.width as i32 {
+                    continue;
+                }
+                if let Some(color) = color_at(px, py) {
+                    if color[3] == 0 {
+                        continue;
+                    }
+                    blend_pixel(
+                        self.pixels,
+                        (py as usize * self.width + px as usize) * 4,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rest-dashboard hero glow (prototype `.hero::before` + `.hero::after`):
+    /// warm sun bloom top-left, accent bloom top-right, diagonal sheen and a top hairline.
+    pub fn draw_hero_glow(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, theme: &Theme) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        // Farthest-corner radii for the two radial blooms (CSS default sizing).
+        let sun_c = (0.20 * wf, 0.20 * hf);
+        let acc_c = (0.82 * wf, 0.18 * hf);
+        let far = |cx: f32, cy: f32| {
+            let dx = (wf - cx).max(cx);
+            let dy = (hf - cy).max(cy);
+            (dx * dx + dy * dy).sqrt().max(1.0)
+        };
+        let sun_r = far(sun_c.0, sun_c.1);
+        let acc_r = far(acc_c.0, acc_c.1);
+        // 125deg gradient axis (CSS angles: 0deg = up, clockwise).
+        let ang = 125.0f32.to_radians();
+        let (ax, ay) = (ang.sin(), -ang.cos());
+        let axis_len = (wf * ax.abs() + hf * ay.abs()).max(1.0);
+        let sun_rgb = [255.0f32, 199.0, 119.0];
+        let acc = theme.accent;
+        let acc_rgb = [f32::from(acc[2]), f32::from(acc[1]), f32::from(acc[0])];
+        let ink = theme.text;
+        let ink_rgb = [f32::from(ink[2]), f32::from(ink[1]), f32::from(ink[0])];
+
+        self.fill_rounded_fn(x, y, w, h, radius, |px, py| {
+            let u = (px - x) as f32;
+            let v = (py - y) as f32;
+            // Layers bottom -> top: linear sheen, accent bloom, sun bloom.
+            let t = ((u * ax + v * ay) / axis_len).clamp(0.0, 1.0);
+            let a_lin = 0.06 * (1.0 - (t / 0.55).min(1.0));
+            let d_acc = (((u - acc_c.0).powi(2) + (v - acc_c.1).powi(2)).sqrt() / acc_r) as f32;
+            let a_acc = 0.16 * (1.0 - (d_acc / 0.50).min(1.0));
+            let d_sun = (((u - sun_c.0).powi(2) + (v - sun_c.1).powi(2)).sqrt() / sun_r) as f32;
+            let a_sun = 0.20 * (1.0 - (d_sun / 0.55).min(1.0));
+            // Composite the three premultiplied layers bottom -> top.
+            let mut rgb = [0.0f32; 3];
+            let mut alpha = 0.0f32;
+            for (layer_rgb, layer_a) in [(ink_rgb, a_lin), (acc_rgb, a_acc), (sun_rgb, a_sun)] {
+                for i in 0..3 {
+                    rgb[i] = layer_rgb[i] * layer_a + rgb[i] * (1.0 - layer_a);
+                }
+                alpha = layer_a + alpha * (1.0 - layer_a);
+            }
+            if alpha <= 0.002 {
+                return None;
+            }
+            Some(bgra_a(
+                (rgb[0] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[1] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[2] / alpha).round().clamp(0.0, 255.0) as u8,
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ))
+        });
+
+        // Top sheen hairline (`.hero::after`).
+        let sheen = if theme.is_light {
+            bgra_a(255, 255, 255, 191)
+        } else {
+            with_alpha(ink, 20)
+        };
+        let inset = (12.0 * (wf / 528.0).max(1.0)).round() as i32;
+        self.fill_rect(x + inset, y, (w - 2 * inset).max(0), 1, sheen);
+    }
+
+    /// Now Playing card ambience (prototype `.np-bleed` + `.np-veil`):
+    /// cover-tinted blurred color bleed under a readability veil.
+    pub fn draw_np_bleed_veil(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        theme: &Theme,
+        accent: Color,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        // Bleed box is inset -16px in the prototype; gradient stops are relative to it.
+        let bleed = 16.0f32;
+        let bw = wf + 2.0 * bleed;
+        let bh = hf + 2.0 * bleed;
+        let blob1_c = (0.22 * bw - bleed, 0.40 * bh - bleed);
+        let blob2_c = (0.75 * bw - bleed, 0.65 * bh - bleed);
+        // Blur(28px) softening: smoothstep falloff, radius ~55% of the bleed box.
+        let blob_r = 0.55 * bw.max(bh);
+        let blob1_rgb = [f32::from(accent[2]), f32::from(accent[1]), f32::from(accent[0])];
+        let blob2_rgb = [61.0f32, 53.0, 96.0]; // #3d3560
+        let (veil_rgb, veil_a0, veil_a1): ([f32; 3], f32, f32) = if theme.is_light {
+            ([236.0, 229.0, 216.0], 0.50, 0.84)
+        } else {
+            ([22.0, 17.0, 11.0], 0.55, 0.82)
+        };
+
+        self.fill_rounded_fn(x, y, w, h, radius, |px, py| {
+            let u = (px - x) as f32;
+            let v = (py - y) as f32;
+            let smooth = |d: f32| -> f32 {
+                let t = (1.0 - (d / blob_r).min(1.0)).max(0.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let d1 = ((u - blob1_c.0).powi(2) + (v - blob1_c.1).powi(2)).sqrt();
+            let d2 = ((u - blob2_c.0).powi(2) + (v - blob2_c.1).powi(2)).sqrt();
+            let veil_a = veil_a0 + (veil_a1 - veil_a0) * (u / wf).clamp(0.0, 1.0);
+            // Composite bottom -> top: bleed blob2, bleed blob1 (overall 0.42), veil.
+            let mut rgb = [0.0f32; 3];
+            let mut alpha = 0.0f32;
+            for (layer_rgb, layer_a) in [
+                (blob2_rgb, smooth(d2) * 0.42),
+                (blob1_rgb, smooth(d1) * 0.42),
+                (veil_rgb, veil_a),
+            ] {
+                for i in 0..3 {
+                    rgb[i] = layer_rgb[i] * layer_a + rgb[i] * (1.0 - layer_a);
+                }
+                alpha = layer_a + alpha * (1.0 - layer_a);
+            }
+            if alpha <= 0.002 {
+                return None;
+            }
+            Some(bgra_a(
+                (rgb[0] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[1] / alpha).round().clamp(0.0, 255.0) as u8,
+                (rgb[2] / alpha).round().clamp(0.0, 255.0) as u8,
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ))
+        });
+    }
 }
 
 pub fn with_color_alpha(color: Color, alpha: u8) -> Color {

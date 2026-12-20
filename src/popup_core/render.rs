@@ -15,9 +15,15 @@ impl PopupCore {
     pub fn step_animations(&mut self) -> bool {
         let dt = self.last_anim_tick.elapsed().as_secs_f64();
         self.last_anim_tick = Instant::now();
+        let dt32 = dt as f32;
+        // Prototype animations: horizon wave `ts / 900`, colon breathe 2.4s cycle.
+        self.horizon_phase = (self.horizon_phase + dt32 * (1000.0 / 900.0))
+            % std::f32::consts::TAU;
+        self.breath_phase = (self.breath_phase + dt32 / 2.4) % 1.0;
         let a = self.search_scroll.step(dt);
         let b = self.command_scroll.step(dt);
-        a || b
+        let dashboard = self.mode == PopupMode::Search && !self.command_palette;
+        a || b || dashboard
     }
 
     pub fn paint(&self, canvas: &mut [u8], buffer_width: u32, buffer_height: u32, scale_120: u32) {
@@ -232,6 +238,75 @@ fn draw_scrollbar(
     cv.fill_rounded(bar_x, thumb_y, bar_w, thumb_h, 1, thumb_color);
 }
 
+/// Draw a row title with the first case-insensitive needle match in the
+/// highlight color (prototype `.row-title mark`). Falls back to plain ellipsis
+/// when the title does not fit the budget.
+fn draw_title_highlight(
+    cv: &mut Canvas<'_>,
+    ui_font: &Font,
+    title: &str,
+    needle: &str,
+    (x, y): (i32, i32),
+    size: f32,
+    budget: i32,
+    base: crate::ui::Color,
+    highlight: crate::ui::Color,
+) {
+    let Some((start, len)) = find_case_insensitive(title, needle) else {
+        cv.draw_text_ellipsis(ui_font, title, (x, y), size, base, budget);
+        return;
+    };
+    let parts: [(&str, crate::ui::Color); 3] = [
+        (&title[..start], base),
+        (&title[start..start + len], highlight),
+        (&title[start + len..], base),
+    ];
+    let total: i32 = parts
+        .iter()
+        .map(|(seg, _)| text_width(ui_font, seg, size).ceil() as i32)
+        .sum();
+    if total > budget {
+        cv.draw_text_ellipsis(ui_font, title, (x, y), size, base, budget);
+        return;
+    }
+    let mut cursor = x;
+    for (seg, color) in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        let w = text_width(ui_font, seg, size).ceil() as i32;
+        cv.draw_text(ui_font, seg, (cursor, y), size, color, w + 4);
+        cursor += w;
+    }
+}
+
+/// Byte range of the first case-insensitive `needle` occurrence in `text`.
+fn find_case_insensitive(text: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let hay: Vec<char> = text.chars().collect();
+    let pat: Vec<char> = needle.chars().collect();
+    if pat.len() > hay.len() {
+        return None;
+    }
+    'outer: for start in 0..=(hay.len() - pat.len()) {
+        for (j, pc) in pat.iter().enumerate() {
+            let hc = hay[start + j];
+            if hc != *pc
+                && !hc.eq_ignore_ascii_case(pc)
+                && hc.to_lowercase().ne(pc.to_lowercase())
+            {
+                continue 'outer;
+            }
+        }
+        let byte_start = hay[..start].iter().map(|c| c.len_utf8()).sum();
+        let byte_len = hay[start..start + pat.len()].iter().map(|c| c.len_utf8()).sum();
+        return Some((byte_start, byte_len));
+    }
+    None
+}
+
 fn draw_section_head(
     cv: &mut Canvas<'_>,
     mono_font: &Font,
@@ -281,12 +356,21 @@ fn draw_now_playing(
         px(card.y),
         px(card.w),
         px(card.h),
-        px(10),
+        px(9),
         theme.drawer,
+    );
+    cv.draw_np_bleed_veil(
+        px(card.x),
+        px(card.y),
+        px(card.w),
+        px(card.h),
+        px(9),
+        theme,
+        theme.accent,
     );
     cv.stroke_rounded(
         (px(card.x), px(card.y), px(card.w), px(card.h)),
-        px(10),
+        px(9),
         px(1).max(1),
         theme.border,
     );
@@ -333,12 +417,28 @@ fn draw_now_playing(
     } else {
         "IDLE"
     };
+    // Prototype eyebrow: "NOW PLAYING · SOURCE".
+    let source_label = status
+        .map(|s| s.pipeline.as_str())
+        .filter(|label| !label.is_empty())
+        .or_else(|| track.map(|t| t.source.as_str()))
+        .unwrap_or("");
+    let eyebrow_text = if source_label.is_empty() {
+        eyebrow.to_string()
+    } else {
+        format!("{} · {}", eyebrow, source_label.to_ascii_uppercase())
+    };
     let meta_w = px(geom.meta_right - geom.meta_x);
+    let eyebrow_size = if geom.style == NowPlayingStyle::Search {
+        9.0
+    } else {
+        7.0
+    } * scale;
     cv.draw_text(
         mono_font,
-        eyebrow,
+        &eyebrow_text,
         (px(geom.meta_x), px(geom.eyebrow_baseline)),
-        8.5 * scale,
+        eyebrow_size,
         theme.text_muted,
         (meta_w - px(64)).max(0),
     );
@@ -349,7 +449,11 @@ fn draw_now_playing(
     } else {
         quality.to_ascii_uppercase()
     };
-    let qsize = 8.0 * scale;
+    let qsize = if geom.style == NowPlayingStyle::Search {
+        9.0
+    } else {
+        7.5
+    } * scale;
     let qtw = text_width(mono_font, &qlabel, qsize).ceil() as i32;
     let qw = qtw + px(12);
     let qh = px(geom.quality_h);
@@ -418,7 +522,11 @@ fn draw_now_playing(
     );
 
     let time_label = format!("{} / {}", format_clock(pos), format_clock(duration));
-    let tsize = 9.5 * scale;
+    let tsize = if geom.style == NowPlayingStyle::Search {
+        10.0
+    } else {
+        9.0
+    } * scale;
     let tw = text_width(mono_font, &time_label, tsize).ceil() as i32;
     cv.draw_text(
         mono_font,
@@ -469,7 +577,7 @@ fn draw_now_playing(
                 px(r.y),
                 px(r.w),
                 px(r.h),
-                px(6),
+                px(7),
                 theme.hover,
             );
         }
@@ -722,8 +830,10 @@ fn render_search(
     let total_results = core.visible_search_count();
     let counter_text = if query.is_empty() {
         String::new()
+    } else if total_results == 0 {
+        "0 / 0".to_owned()
     } else {
-        format!("{} / {}", total_results, total_results)
+        format!("{} / {}", core.selected + 1, total_results)
     };
     let csize = 9.5 * scale;
     let counter_w = if counter_text.is_empty() {
@@ -731,7 +841,28 @@ fn render_search(
     } else {
         text_width(mono_font, &counter_text, csize).ceil() as i32 + px(10)
     };
-    let field_max_w = (px(input_right) - px(input_left) - counter_w).max(px(40));
+    // Prototype mode chip (SONGS / COMMANDS) sits between the field and the counter.
+    let mode_text: &str = if query.trim().is_empty() {
+        ""
+    } else if query.trim_start().starts_with('/') {
+        "COMMANDS"
+    } else {
+        "SONGS"
+    };
+    let chip_size = 9.0 * scale;
+    let chip_text_w = if mode_text.is_empty() {
+        0
+    } else {
+        text_width(mono_font, mode_text, chip_size).ceil() as i32
+    };
+    let chip_w = if mode_text.is_empty() {
+        0
+    } else {
+        chip_text_w + px(16)
+    };
+    let chip_gap = if mode_text.is_empty() { 0 } else { px(8) };
+    let field_max_w =
+        (px(input_right) - px(input_left) - counter_w - chip_w - chip_gap).max(px(40));
     let caret_w = (1.5 * scale).ceil().max(1.0) as i32;
     if query.is_empty() {
         cv.fill_rect(px(input_left), px(SEARCH_HEADER_TOP + 16), caret_w, px(16), theme.accent_lit);
@@ -779,6 +910,21 @@ fn render_search(
                 csize,
                 theme.text_muted,
                 counter_w,
+            );
+        }
+        if !mode_text.is_empty() {
+            let chip_h = px(20);
+            let chip_y = px(SEARCH_HEADER_TOP + (SEARCH_HEADER_H - 20) / 2);
+            let chip_x = px(input_right) - counter_w - chip_w - chip_gap;
+            cv.fill_rounded(chip_x, chip_y, chip_w, chip_h, px(6), theme.accent_bg);
+            cv.stroke_rounded((chip_x, chip_y, chip_w, chip_h), px(6), bw, theme.border_strong);
+            cv.draw_text(
+                mono_font,
+                mode_text,
+                (chip_x + px(8), chip_y + px(14)),
+                chip_size,
+                theme.accent_lit,
+                chip_text_w + 4,
             );
         }
     }
@@ -1001,37 +1147,45 @@ fn render_search(
                     px(tile.y),
                     px(tile.w),
                     px(tile.h),
-                    px(8),
+                    px(10),
                     if hovered { theme.hover } else { theme.drawer },
                 );
                 cv.stroke_rounded(
                     (px(tile.x), px(tile.y), px(tile.w), px(tile.h)),
-                    px(8),
+                    px(10),
                     bw,
                     if hovered { theme.border_strong } else { theme.border },
                 );
-                cv.fill_rounded(
-                    px(tile.x + 10),
-                    px(tile.y + 10),
-                    px(34),
-                    px(34),
-                    px(7),
-                    theme.accent_bg,
-                );
+                // Full-width swatch (prototype `.pl-swatch`) with an accent wash + initials.
+                let sw = px(tile.w - 20);
+                let sh = px(48);
+                let sx = px(tile.x + 10);
+                let sy = px(tile.y + 10);
+                cv.fill_rounded(sx, sy, sw, sh, px(6), theme.elevated);
+                let accent = theme.accent;
+                cv.fill_rounded_fn(sx, sy, sw, sh, px(6), |pxx, pyy| {
+                    let t = 1.0 - ((pxx - sx) as f32 / sw.max(1) as f32
+                        + (pyy - sy) as f32 / sh.max(1) as f32)
+                        / 2.0;
+                    let a = (0.30 * t * 255.0).round().clamp(0.0, 255.0) as u8;
+                    (a > 0).then(|| crate::ui::with_color_alpha(accent, a))
+                });
                 let init = initials(&item.name);
+                let isz = 11.0 * scale;
+                let iw = text_width(mono_font, &init, isz).ceil() as i32;
                 cv.draw_text(
                     mono_font,
                     &init,
-                    (px(tile.x + 18), px(tile.y + 33)),
-                    12.0 * scale,
-                    theme.accent_lit,
-                    px(26),
+                    (sx + (sw - iw) / 2, sy + sh / 2 + px(4)),
+                    isz,
+                    theme.text,
+                    iw + 4,
                 );
                 cv.draw_text_ellipsis(
                     ui_font,
                     &item.name,
-                    (px(tile.x + 10), px(tile.y + 64)),
-                    11.0 * scale,
+                    (px(tile.x + 10), px(tile.y + 72)),
+                    12.0 * scale,
                     theme.text,
                     px(tile.w - 20),
                 );
@@ -1039,8 +1193,8 @@ fn render_search(
                 cv.draw_text(
                     mono_font,
                     &count_label,
-                    (px(tile.x + 10), px(tile.y + 82)),
-                    8.5 * scale,
+                    (px(tile.x + 10), px(tile.y + 88)),
+                    10.0 * scale,
                     theme.text_muted,
                     px(tile.w - 20),
                 );
@@ -1053,12 +1207,13 @@ fn render_search(
             px(hero.y),
             px(hero.w),
             px(hero.h),
-            px(10),
+            px(12),
             theme.drawer,
         );
+        cv.draw_hero_glow(px(hero.x), px(hero.y), px(hero.w), px(hero.h), px(12), theme);
         cv.stroke_rounded(
             (px(hero.x), px(hero.y), px(hero.w), px(hero.h)),
-            px(10),
+            px(12),
             bw,
             theme.border,
         );
@@ -1067,7 +1222,7 @@ fn render_search(
             px(hero.y + hero.h - 42),
             px(hero.w),
             px(42),
-            core.disc_angle,
+            core.horizon_phase,
             theme,
             scale,
         );
@@ -1081,15 +1236,69 @@ fn render_search(
                 theme.text_dim,
                 px(hero.w / 2),
             );
-            let clock = format!("{:02}:{:02}", parts.hour, parts.minute);
+            // Clock with the prototype's breathing sun-colored colon.
+            let csize = 36.0 * scale;
+            let hour_text = format!("{:02}", parts.hour);
+            let minute_text = format!("{:02}", parts.minute);
+            let hw = text_width(ui_font, &hour_text, csize).ceil() as i32;
+            let colon_w = text_width(ui_font, ":", csize).ceil() as i32;
+            let mw = text_width(ui_font, &minute_text, csize).ceil() as i32;
+            let clock_x = px(hero.x + 16);
+            let clock_base = px(hero.y + 66);
             cv.draw_text(
                 ui_font,
-                &clock,
-                (px(hero.x + 16), px(hero.y + 66)),
-                36.0 * scale,
+                &hour_text,
+                (clock_x, clock_base),
+                csize,
                 theme.text,
-                px(hero.w / 2),
+                hw + 4,
             );
+            let breath = 0.66 + 0.34 * (core.breath_phase * std::f32::consts::TAU).cos();
+            let colon_col = crate::ui::with_color_alpha(
+                crate::ui::bgra(0xFF, 0xC7, 0x77),
+                (breath * 255.0).round().clamp(0.0, 255.0) as u8,
+            );
+            cv.draw_text(
+                ui_font,
+                ":",
+                (clock_x + hw, clock_base),
+                csize,
+                colon_col,
+                colon_w + 4,
+            );
+            cv.draw_text(
+                ui_font,
+                &minute_text,
+                (clock_x + hw + colon_w, clock_base),
+                csize,
+                theme.text,
+                mw + 4,
+            );
+            // Right-top status block (prototype weather slot).
+            let queue_len = core.status.as_ref().map(|s| s.queue_length).unwrap_or(0);
+            let stat_top = format!("\u{266b} {}", queue_len);
+            let stat_sub = "In queue \u{b7} BitBar Ready";
+            let tsize = 16.0 * scale;
+            let tw = text_width(ui_font, &stat_top, tsize).ceil() as i32;
+            cv.draw_text(
+                ui_font,
+                &stat_top,
+                (px(hero.right() - 16) - tw, px(hero.y + 28)),
+                tsize,
+                theme.text,
+                tw + 4,
+            );
+            let ssize = 11.0 * scale;
+            let sw = text_width(ui_font, stat_sub, ssize).ceil() as i32;
+            cv.draw_text(
+                ui_font,
+                stat_sub,
+                (px(hero.right() - 16) - sw, px(hero.y + 44)),
+                ssize,
+                theme.text_dim,
+                sw + 4,
+            );
+            // Date + version line (prototype `.date-line`).
             let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
             let months = [
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
@@ -1101,11 +1310,11 @@ fn render_search(
                 .copied()
                 .unwrap_or("Jan");
             let date = format!(
-                "{weekday}, {month} {} · v{}",
+                "{weekday}, {month} {} \u{b7} v{}",
                 parts.day,
                 env!("CARGO_PKG_VERSION")
             );
-            let dsize = 9.5 * scale;
+            let dsize = 10.0 * scale;
             let dw = text_width(mono_font, &date, dsize).ceil() as i32;
             cv.draw_text(
                 mono_font,
@@ -1190,12 +1399,12 @@ fn render_search(
                             row_y,
                             px(rect.w),
                             row_h,
-                            px(8),
+                            px(9),
                             theme.selected,
                         );
                         list_cv.stroke_rounded(
                             (px(rect.x), row_y, px(rect.w), row_h),
-                            px(8),
+                            px(9),
                             bw,
                             theme.border_strong,
                         );
@@ -1205,19 +1414,19 @@ fn render_search(
                             row_y,
                             px(rect.w),
                             row_h,
-                            px(8),
+                            px(9),
                             theme.hover,
                         );
                     }
                     let art_x = px(rect.x + 10);
-                    let art_y = row_y + px((rect.h - 28) / 2);
-                    let art_sz = px(28);
-                    list_cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(5), theme.elevated);
+                    let art_y = row_y + px((rect.h - 26) / 2);
+                    let art_sz = px(26);
+                    list_cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(6), theme.elevated);
                     if let Some(bytes) = cached_cover(&track.thumbnail) {
                         list_cv.draw_cover(
                             (art_x, art_y),
                             art_sz,
-                            px(5),
+                            px(6),
                             if is_sel { 255 } else { 230 },
                             &bytes,
                         );
@@ -1226,22 +1435,71 @@ fn render_search(
                         list_cv.draw_text(
                             mono_font,
                             &init,
-                            (art_x + px(3), art_y + px(18)),
+                            (art_x + px(3), art_y + px(17)),
                             9.5 * scale,
                             theme.text_muted,
                             art_sz - px(6),
                         );
                     }
+                    // Right-side meta: quality · duration · verb pill (selected rows).
+                    let mut right_x = px(rect.right()) - px(10);
+                    let msize = 10.0 * scale;
+                    if is_sel {
+                        let verb = "PLAY";
+                        let vw = text_width(mono_font, verb, 9.0 * scale).ceil() as i32;
+                        let pill_w = vw + px(12);
+                        let pill_h = px(16);
+                        let pill_x = right_x - pill_w;
+                        let pill_y = row_y + (row_h - pill_h) / 2;
+                        list_cv.fill_rounded(pill_x, pill_y, pill_w, pill_h, px(5), theme.text);
+                        list_cv.draw_text(
+                            mono_font,
+                            verb,
+                            (pill_x + px(6), pill_y + pill_h - px(4)),
+                            9.0 * scale,
+                            theme.accent_on,
+                            vw + 4,
+                        );
+                        right_x = pill_x - px(8);
+                    }
+                    let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
+                    let dw = text_width(mono_font, &dur, msize).ceil() as i32;
+                    list_cv.draw_text(
+                        mono_font,
+                        &dur,
+                        (right_x - dw, row_y + px(25)),
+                        msize,
+                        theme.text_muted,
+                        dw + 4,
+                    );
+                    right_x -= dw + px(8);
+                    if !track.quality.is_empty() {
+                        let q = track.quality.to_ascii_uppercase();
+                        let qw = text_width(mono_font, &q, msize).ceil() as i32;
+                        if qw + px(8) < right_x - px(120) {
+                            list_cv.draw_text(
+                                mono_font,
+                                &q,
+                                (right_x - qw, row_y + px(25)),
+                                msize,
+                                theme.text_muted,
+                                qw + 4,
+                            );
+                            right_x -= qw + px(8);
+                        }
+                    }
                     let text_x = art_x + art_sz + px(11);
-                    let right_w = px(44);
-                    let text_w = (px(rect.right()) - right_w - text_x).max(px(20));
-                    list_cv.draw_text_ellipsis(
+                    let text_w = (right_x - text_x).max(px(20));
+                    draw_title_highlight(
+                        &mut list_cv,
                         ui_font,
                         &track.title,
+                        query.trim().trim_start_matches('/'),
                         (text_x, row_y + px(18)),
-                        12.5 * scale,
-                        theme.text,
+                        13.0 * scale,
                         text_w,
+                        theme.text,
+                        theme.accent_lit,
                     );
                     let sub = if track.album.is_empty() {
                         track.artist.clone()
@@ -1252,20 +1510,9 @@ fn render_search(
                         ui_font,
                         &sub,
                         (text_x, row_y + px(33)),
-                        10.0 * scale,
+                        11.0 * scale,
                         if is_sel { theme.text_dim } else { theme.text_muted },
                         text_w,
-                    );
-let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
-                    let dsize = 9.5 * scale;
-                    let dw = text_width(mono_font, &dur, dsize).ceil() as i32;
-                    list_cv.draw_text(
-                        mono_font,
-                        &dur,
-                        (px(rect.right()) - px(10) - dw, row_y + px(25)),
-                        dsize,
-                        theme.text_muted,
-                        dw + 4,
                     );
                 }
             }
@@ -1287,47 +1534,82 @@ let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
         }
     }
 
-    // Footer hints.
-    let foot_base = px(content_bottom + 27);
-    let fsize = 9.5 * scale;
+    // Footer hint line (prototype `.footer`): hairline + key caps + results count.
+    let foot_base = px(content_bottom + 31);
+    cv.fill_rect(
+        px(SEARCH_PAD_X),
+        px(content_bottom + 10),
+        px(logical_width - 2 * SEARCH_PAD_X),
+        bw,
+        theme.border,
+    );
+    let fsize = 9.0 * scale;
     let hints: &[(&str, &str)] = &[
-        ("enter", "play"),
-        ("ctrl+k", "actions"),
-        ("/", "commands"),
-        ("esc", "close"),
+        ("Enter", "Play"),
+        ("Ctrl+K", "Actions"),
+        ("/", "Commands"),
+        ("Esc", "Close"),
     ];
     let mut hx = px(SEARCH_PAD_X + 2);
+    let chip_top = px(content_bottom + 18);
     for (key, label) in hints {
         let kw = text_width(mono_font, key, fsize).ceil() as i32;
-        cv.fill_rounded(hx, px(content_bottom + 10), kw + px(8), px(18), px(4), theme.drawer);
+        let chip_w = kw + px(10);
+        cv.stroke_rounded((hx, chip_top, chip_w, px(18)), px(3), bw, theme.border);
         cv.draw_text(
             mono_font,
             key,
-            (hx + px(4), foot_base - px(1)),
+            (hx + px(5), foot_base),
             fsize,
             theme.text_dim,
             kw + 4,
         );
-        hx += kw + px(8) + px(5);
-        let lw = text_width(ui_font, label, 10.5 * scale).ceil() as i32;
+        hx += chip_w + px(5);
+        let lw = text_width(ui_font, label, 10.0 * scale).ceil() as i32;
         cv.draw_text(
             ui_font,
             label,
             (hx, foot_base),
-            10.5 * scale,
+            10.0 * scale,
             theme.text_muted,
             lw + 4,
         );
         hx += lw + px(12);
     }
-    if !tracks.is_empty() {
-        let count_label = format!("{} results", tracks.len());
-        let cw = text_width(mono_font, &count_label, fsize).ceil() as i32;
+    if !core.message.is_empty() && query.trim().is_empty() {
+        // Transient status in the dashboard (rows area shows messages while searching).
+        let msg = core.message.as_str();
+        let lower = msg.to_ascii_lowercase();
+        let is_err = lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("offline")
+            || lower.contains("could not");
+        let msize = 10.0 * scale;
+        let budget = px(230);
+        let mw = text_width(ui_font, msg, msize).ceil() as i32;
+        let draw_w = mw.min(budget);
+        cv.draw_text_ellipsis(
+            ui_font,
+            msg,
+            (px(logical_width - SEARCH_PAD_X - 2) - draw_w, foot_base),
+            msize,
+            if is_err { theme.error } else { theme.text_dim },
+            draw_w,
+        );
+    } else {
+        let count_label = if query.trim().is_empty() {
+            let n = core.status.as_ref().map_or(0, |s| s.queue_length);
+            format!("{} IN QUEUE", n)
+        } else {
+            format!("{} RESULTS", tracks.len())
+        };
+        let csize = 10.0 * scale;
+        let cw = text_width(mono_font, &count_label, csize).ceil() as i32;
         cv.draw_text(
             mono_font,
             &count_label,
             (px(logical_width - SEARCH_PAD_X - 2) - cw, foot_base),
-            fsize,
+            csize,
             theme.text_muted,
             cw + 4,
         );
@@ -1340,20 +1622,30 @@ let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
             px(pop.y),
             px(pop.w),
             px(pop.h),
-            px(9),
+            px(10),
             theme.drawer,
         );
         cv.stroke_rounded(
             (px(pop.x), px(pop.y), px(pop.w), px(pop.h)),
-            px(9),
+            px(10),
             bw,
             theme.border_strong,
         );
+        // Header: "ACTIONS · {item}" (prototype `.actions-popover h4`).
+        let item_title = core
+            .selected_search_track()
+            .map(|t| t.title)
+            .unwrap_or_default();
+        let head = if item_title.is_empty() {
+            "ACTIONS".to_string()
+        } else {
+            format!("ACTIONS · {}", item_title.to_ascii_uppercase())
+        };
         cv.draw_text(
             mono_font,
-            "ACTIONS",
-            (px(pop.x + 12), px(pop.y + 18)),
-            8.0 * scale,
+            &head,
+            (px(pop.x + 12), px(pop.y + 20)),
+            9.0 * scale,
             theme.text_muted,
             px(pop.w - 24),
         );
@@ -1373,24 +1665,32 @@ let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
                     px(row.y),
                     px(row.w),
                     px(row.h),
-                    px(5),
-                    theme.hover,
+                    px(6),
+                    theme.accent_bg,
                 );
             }
             cv.draw_text(
                 ui_font,
                 label,
-                (px(row.x + 8), px(row.y + 19)),
-                11.0 * scale,
-                if active { theme.text } else { theme.text_dim },
+                (px(row.x + 8), px(row.y + 20)),
+                12.0 * scale,
+                if active { theme.accent_lit } else { theme.text },
                 px(row.w - 70),
             );
-            let ks = 8.5 * scale;
+            let ks = 10.0 * scale;
             let kw = text_width(mono_font, key, ks).ceil() as i32;
+            let chip_w = kw + px(12);
+            let chip_x = px(row.right() - 8) - chip_w;
+            cv.stroke_rounded(
+                (chip_x, px(row.y + 7), chip_w, px(16)),
+                px(4),
+                bw,
+                theme.border,
+            );
             cv.draw_text(
                 mono_font,
                 key,
-                (px(row.right() - 8) - kw, px(row.y + 18)),
+                (chip_x + px(6), px(row.y + 19)),
                 ks,
                 theme.text_muted,
                 kw + 4,
@@ -2032,7 +2332,7 @@ fn render_mini(
         MINI_PAD + 2,
         logical_width - MINI_PAD,
         MINI_NP_BOTTOM + MINI_SECTION_MT,
-        "Up next",
+        "Up next & recent",
         scale,
         &px,
     );
@@ -2051,12 +2351,12 @@ fn render_mini(
                 px(rect.y),
                 px(rect.w),
                 px(rect.h),
-                px(8),
+                px(9),
                 theme.selected,
             );
             cv.stroke_rounded(
                 (px(rect.x), px(rect.y), px(rect.w), px(rect.h)),
-                px(8),
+                px(9),
                 bw,
                 theme.border_strong,
             );
@@ -2066,7 +2366,7 @@ fn render_mini(
                 px(rect.y),
                 px(rect.w),
                 px(rect.h),
-                px(8),
+                px(9),
                 theme.hover,
             );
         }
@@ -2094,9 +2394,9 @@ fn render_mini(
         let art_x = px(rect.x + 8);
         let art_y = px(rect.y + 9);
         let art_sz = px(24);
-        cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(5), theme.elevated);
+        cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(6), theme.elevated);
         if let Some(bytes) = cached_cover(&track.thumbnail) {
-            cv.draw_cover((art_x, art_y), art_sz, px(5), 240, &bytes);
+            cv.draw_cover((art_x, art_y), art_sz, px(6), 240, &bytes);
         } else {
             let init = initials(&track.title);
             cv.draw_text(
@@ -2108,16 +2408,60 @@ fn render_mini(
                 art_sz - px(6),
             );
         }
-        let text_x = art_x + art_sz + px(9);
+        // Right-side meta: quality · duration · verb pill (selected rows).
+        let mut right_x = px(rect.right()) - px(8);
+        let msize = 9.5 * scale;
+        if selected {
+            let verb = "PLAY";
+            let vw = text_width(mono_font, verb, 8.0 * scale).ceil() as i32;
+            let pill_w = vw + px(10);
+            let pill_h = px(14);
+            let pill_x = right_x - pill_w;
+            let pill_y = px(rect.y) + (px(rect.h) - pill_h) / 2;
+            cv.fill_rounded(pill_x, pill_y, pill_w, pill_h, px(5), theme.text);
+            cv.draw_text(
+                mono_font,
+                verb,
+                (pill_x + px(5), pill_y + pill_h - px(4)),
+                8.0 * scale,
+                theme.accent_on,
+                vw + 4,
+            );
+            right_x = pill_x - px(6);
+        }
         let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
-        let dsize = 9.0 * scale;
-        let dw = text_width(mono_font, &dur, dsize).ceil() as i32;
-        let text_w = (px(rect.right()) - px(8) - dw - px(8) - text_x).max(px(20));
+        let dw = text_width(mono_font, &dur, msize).ceil() as i32;
+        cv.draw_text(
+            mono_font,
+            &dur,
+            (right_x - dw, px(rect.y + 25)),
+            msize,
+            theme.text_muted,
+            dw + 4,
+        );
+        right_x -= dw + px(6);
+        if !track.quality.is_empty() {
+            let q = track.quality.to_ascii_uppercase();
+            let qw = text_width(mono_font, &q, msize).ceil() as i32;
+            if qw + px(6) < right_x - px(110) {
+                cv.draw_text(
+                    mono_font,
+                    &q,
+                    (right_x - qw, px(rect.y + 25)),
+                    msize,
+                    theme.text_muted,
+                    qw + 4,
+                );
+                right_x -= qw + px(6);
+            }
+        }
+        let text_x = art_x + art_sz + px(9);
+        let text_w = (right_x - text_x).max(px(20));
         cv.draw_text_ellipsis(
             ui_font,
             &track.title,
             (text_x, px(rect.y + 19)),
-            if selected { 12.5 } else { 12.0 } * scale,
+            12.0 * scale,
             theme.text,
             text_w,
         );
@@ -2128,14 +2472,6 @@ fn render_mini(
             10.0 * scale,
             theme.text_dim,
             text_w,
-        );
-        cv.draw_text(
-            mono_font,
-            &dur,
-            (px(rect.right()) - px(8) - dw, px(rect.y + 25)),
-            dsize,
-            theme.text_muted,
-            dw + 4,
         );
     }
 

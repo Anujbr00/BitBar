@@ -23,6 +23,19 @@ pub struct KeyMods {
     pub alt: bool,
 }
 
+/// True when the cursor is over the volume button or its popover (the small
+/// bridge around the popover keeps the 2px gap from flickering it closed).
+fn hover_over_volume(geom: &NowPlayingGeometry, x: f64, y: f64) -> bool {
+    if geom.volume.contains(x, y) {
+        return true;
+    }
+    let r = geom.volume_pop;
+    x >= f64::from(r.x - 4)
+        && x < f64::from(r.right() + 4)
+        && y >= f64::from(r.y - 4)
+        && y < f64::from(r.bottom() + 4)
+}
+
 impl PopupCore {
     #[allow(dead_code)]
     pub fn wants_exclusive_keyboard(&self) -> bool {
@@ -295,10 +308,75 @@ impl PopupCore {
         if self.command_palette {
             return self.handle_command_key(&key, mods);
         }
+        // Ctrl+K actions popover consumes its own keys; anything else closes it
+        // and falls through to normal handling (prototype input behavior).
+        if self.search_actions_open {
+            let action_key = match &key {
+                PopupKey::Escape => Some(-1),
+                PopupKey::Up => Some(-2),
+                PopupKey::Down => Some(-3),
+                PopupKey::Enter if mods.shift => Some(1),
+                PopupKey::Enter => Some(self.search_action_selected.min(3) as i32),
+                PopupKey::Char(ch) if mods.ctrl && ch.eq_ignore_ascii_case("k") => Some(-1),
+                PopupKey::Char(ch)
+                    if !mods.ctrl && !mods.alt && ch.eq_ignore_ascii_case("q") =>
+                {
+                    Some(2)
+                }
+                PopupKey::Char(ch)
+                    if !mods.ctrl && !mods.alt && ch.eq_ignore_ascii_case("p") =>
+                {
+                    Some(3)
+                }
+                _ => None,
+            };
+            match action_key {
+                Some(-1) => {
+                    self.search_actions_open = false;
+                    return true;
+                }
+                Some(-2) => {
+                    self.search_action_selected = self.search_action_selected.saturating_sub(1);
+                    return true;
+                }
+                Some(-3) => {
+                    self.search_action_selected = (self.search_action_selected + 1).min(3);
+                    return true;
+                }
+                Some(n) => {
+                    self.run_search_action(n as usize, flush_wait);
+                    return true;
+                }
+                None => {
+                    self.search_actions_open = false;
+                }
+            }
+        }
         match key {
             PopupKey::Escape => {
+                if self.picker_open {
+                    self.close_picker();
+                    return true;
+                }
+                if self.search_actions_open {
+                    self.search_actions_open = false;
+                    return true;
+                }
+                if self.search_help_open {
+                    self.search_help_open = false;
+                    return true;
+                }
+                if self.search_grid_open {
+                    self.search_grid_open = false;
+                    return true;
+                }
                 if self.has_update_strip() {
                     self.dismiss_update_strip();
+                    return true;
+                }
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.reset_home_view();
                     return true;
                 }
                 self.exit = true;
@@ -343,22 +421,30 @@ impl PopupCore {
                 true
             }
             PopupKey::Up => {
-                let count = self.visible_search_count();
-                if count > 0 {
-                    self.selected = self.selected.saturating_sub(1);
-                    self.adjust_search_scroll();
-                    return true;
+                if self.showing_result_rows() {
+                    let count = self.visible_search_count();
+                    if count > 0 {
+                        self.selected = self.selected.saturating_sub(1);
+                        self.adjust_search_scroll();
+                        return true;
+                    }
                 }
                 false
             }
             PopupKey::Down => {
-                let count = self.visible_search_count();
-                if count > 0 {
-                    self.selected = (self.selected + 1).min(count - 1);
-                    self.adjust_search_scroll();
-                    return true;
+                if self.showing_result_rows() {
+                    let count = self.visible_search_count();
+                    if count > 0 {
+                        self.selected = (self.selected + 1).min(count - 1);
+                        self.adjust_search_scroll();
+                        return true;
+                    }
                 }
                 false
+            }
+            PopupKey::Char(ref ch) if mods.ctrl && ch.eq_ignore_ascii_case("k") => {
+                self.toggle_search_actions();
+                true
             }
             PopupKey::Char(ref ch) if mods.ctrl && ch.eq_ignore_ascii_case("a") => {
                 self.query.clear();
@@ -427,6 +513,98 @@ impl PopupCore {
             self.click_palette(y);
             return true;
         }
+        // Floating picker popover (Add to playlist…).
+        if self.picker_open {
+            if let Some(pop) = self.picker_pop_rect() {
+                if pop.contains(x, y) {
+                    for row in 0..self.picker_row_count() {
+                        if search_picker_row_rect(pop, row).contains(x, y) {
+                            self.add_picker_row(row);
+                        }
+                    }
+                    return true;
+                }
+                self.close_picker();
+            }
+        }
+        // Ctrl+K actions popover.
+        if self.search_actions_open {
+            let content_bottom = self.search_content_bottom();
+            let pop = search_actions_rect(content_bottom);
+            if pop.contains(x, y) {
+                for i in 0..4 {
+                    if search_action_row_rect(content_bottom, i).contains(x, y) {
+                        self.search_action_selected = i;
+                        self.run_search_action(i, flush_wait);
+                        break;
+                    }
+                }
+                return true;
+            }
+            self.search_actions_open = false;
+            return true;
+        }
+        // Volume popover (clicks outside close it).
+        if self.volume_pop_open() {
+            let geom = self.np_geometry();
+            let pop = geom.volume_pop;
+            if pop.contains(x, y) {
+                if geom.volume_slider.contains(x, y) {
+                    self.drag_target = Some(MiniDrag::Volume);
+                    self.update_drag(x, false);
+                }
+                return true;
+            }
+            self.volume_pop_hover = false;
+        }
+        // Now Playing transport + seek (search dashboard).
+        let dashboard =
+            self.query.trim().is_empty() && !self.search_help_open && !self.search_grid_open;
+        if dashboard {
+            let geom = self.np_geometry();
+            if let Some(button) = geom.transport_at(x, y) {
+                match button {
+                    TransportButton::Prev => self.mini_command("prev", None),
+                    TransportButton::Toggle => self.mini_command("toggle", None),
+                    TransportButton::Next => self.mini_command("next", None),
+                    TransportButton::Add => self.open_picker(None),
+                    TransportButton::Volume => self.volume_pop_hover = true,
+                }
+                return true;
+            }
+            if geom.seek.contains(x, y) {
+                self.drag_target = Some(MiniDrag::Scrub);
+                self.update_drag(x, false);
+                return true;
+            }
+        }
+        // Header buttons: help sheet and playlists grid.
+        if search_help_button_rect().contains(x, y) {
+            self.search_help_open = !self.search_help_open;
+            self.search_grid_open = false;
+            self.search_actions_open = false;
+            return true;
+        }
+        if search_grid_button_rect().contains(x, y) {
+            self.search_grid_open = !self.search_grid_open;
+            self.search_help_open = false;
+            self.search_actions_open = false;
+            self.query.clear();
+            self.reset_home_view();
+            return true;
+        }
+        // Playlists grid tiles.
+        if self.search_grid_open {
+            let count = self.search_playlists.len().min(6);
+            for i in 0..count {
+                if search_grid_tile_rect(self.search_content_top(), i).contains(x, y) {
+                    if let Some(item) = self.search_playlists.get(i).cloned() {
+                        self.send_search_or_mini_command("playlist-open", &item.name, None);
+                    }
+                    return true;
+                }
+            }
+        }
         if self.has_update_strip() {
             if let Some(hit) = update_strip_hit(WIDTH, x, y, 1 + INPUT_HEIGHT) {
                 match hit {
@@ -451,75 +629,157 @@ impl PopupCore {
                 return true;
             }
         }
-        let total = self.visible_search_count();
-        if let Some(index) = search_row_at(
-            self.search_content_top(),
-            x,
-            y,
-            VISIBLE_ROWS,
-            self.search_scroll.current,
-            total,
-        ) {
-            self.selected = index;
-            self.submit(mods, flush_wait);
-            return true;
+        if self.showing_result_rows() {
+            let total = self.visible_search_count();
+            if let Some(index) = search_row_at(
+                self.search_content_top(),
+                x,
+                y,
+                VISIBLE_ROWS,
+                self.search_scroll.current,
+                total,
+            ) {
+                self.selected = index;
+                self.submit(mods, flush_wait);
+                return true;
+            }
         }
         false
     }
 
     pub fn handle_mouse_move(&mut self, x: f64, y: f64) -> bool {
         if self.drag_target.is_some() {
-            return self.update_drag(mini_base_coord(x), false);
+            let drag_x = if self.mode == PopupMode::Mini {
+                mini_base_coord(x)
+            } else {
+                x
+            };
+            return self.update_drag(drag_x, false);
         }
         if self.mode == PopupMode::Mini {
             let bx = mini_base_coord(x);
             let by = mini_base_coord(y);
-            let transport = now_playing_geometry(NowPlayingStyle::Mini, mini_np_rect()).transport_at(bx, by);
+            let geom = now_playing_geometry(NowPlayingStyle::Mini, mini_np_rect());
+            let transport = geom.transport_at(bx, by);
             let hover_row = mini_row_at(mini_rows_slots(self.status.as_ref()), bx, by);
-            if transport != self.mini_hover
-                || hover_row != self.mini_hover_row
-            {
+            let over_volume = hover_over_volume(&geom, bx, by);
+            let mut changed = false;
+            if self.volume_pop_hover != over_volume {
+                self.volume_pop_hover = over_volume;
+                changed = true;
+            }
+            if transport != self.mini_hover || hover_row != self.mini_hover_row {
                 self.mini_hover = transport;
                 self.mini_hover_row = hover_row;
-                return true;
+                changed = true;
             }
-            return false;
+            return changed;
         }
         if !self.command_palette {
+            let mut changed = false;
+            let hover = self.search_hover_at(x, y);
+            if hover != self.search_hover {
+                self.search_hover = hover;
+                changed = true;
+            }
+            let dashboard =
+                self.query.trim().is_empty() && !self.search_help_open && !self.search_grid_open;
+            let over_volume = if dashboard {
+                hover_over_volume(&self.np_geometry(), x, y)
+            } else {
+                false
+            };
+            if self.volume_pop_hover != over_volume {
+                self.volume_pop_hover = over_volume;
+                changed = true;
+            }
             let strip_hit = if self.has_update_strip() {
                 update_strip_hit(WIDTH, x, y, 1 + INPUT_HEIGHT)
             } else {
                 None
             };
-            let hover_row = search_row_at(
-                self.search_content_top(),
-                x,
-                y,
-                VISIBLE_ROWS,
-                self.search_scroll.current,
-                self.visible_search_count(),
-            );
+            let hover_row = if self.showing_result_rows() {
+                search_row_at(
+                    self.search_content_top(),
+                    x,
+                    y,
+                    VISIBLE_ROWS,
+                    self.search_scroll.current,
+                    self.visible_search_count(),
+                )
+            } else {
+                None
+            };
             if strip_hit != self.search_strip_hover || hover_row != self.search_hover_row {
                 self.search_strip_hover = strip_hit;
                 self.search_hover_row = hover_row;
-                return true;
+                changed = true;
             }
+            return changed;
         }
         false
     }
 
+    /// Hover target for the search surface with popover/button priority.
+    fn search_hover_at(&self, x: f64, y: f64) -> Option<SearchHover> {
+        if self.search_actions_open {
+            let content_bottom = self.search_content_bottom();
+            if search_actions_rect(content_bottom).contains(x, y) {
+                for i in 0..4 {
+                    if search_action_row_rect(content_bottom, i).contains(x, y) {
+                        return Some(SearchHover::Action(i));
+                    }
+                }
+                return None;
+            }
+        }
+        if search_help_button_rect().contains(x, y) {
+            return Some(SearchHover::Help);
+        }
+        if search_grid_button_rect().contains(x, y) {
+            return Some(SearchHover::Grid);
+        }
+        if self.search_grid_open {
+            let count = self.search_playlists.len().min(6);
+            for i in 0..count {
+                if search_grid_tile_rect(self.search_content_top(), i).contains(x, y) {
+                    return Some(SearchHover::GridTile(i));
+                }
+            }
+            return None;
+        }
+        if self.query.trim().is_empty() && !self.search_help_open {
+            if let Some(button) = self.np_geometry().transport_at(x, y) {
+                return Some(SearchHover::Transport(button));
+            }
+        }
+        None
+    }
+
     pub fn handle_left_up(&mut self, x: f64) -> bool {
         if self.drag_target.is_some() {
-            return self.update_drag(mini_base_coord(x), true);
+            let drag_x = if self.mode == PopupMode::Mini {
+                mini_base_coord(x)
+            } else {
+                x
+            };
+            return self.update_drag(drag_x, true);
         }
         false
     }
 
     pub fn handle_mouse_leave(&mut self) -> bool {
-        self.mini_hover.take().is_some()
-            || self.mini_hover_row.take().is_some()
-            || self.search_hover_row.take().is_some()
-            || self.search_strip_hover.take().is_some()
+        let mut changed = false;
+        changed |= self.mini_hover.take().is_some();
+        changed |= self.mini_hover_row.take().is_some();
+        changed |= self.search_hover_row.take().is_some();
+        changed |= self.search_strip_hover.take().is_some();
+        changed |= self.search_hover.take().is_some();
+        if self.volume_pop_hover {
+            self.volume_pop_hover = false;
+            changed = true;
+        }
+        changed
     }
 
     pub fn handle_scroll(&mut self, absolute: f64, discrete: i32) -> bool {

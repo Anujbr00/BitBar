@@ -1463,6 +1463,7 @@ pub fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
         }
         "play-selection" => play_tracks(request.tracks, request.index, state),
         "enqueue-selection" => enqueue_track(request.tracks, request.index, state),
+        "enqueue-next" => enqueue_track_next(request.tracks, request.index, state),
         "status" => with_state_mode(state, false, |state| state.status().map(Some)),
         "toggle" | "mpris-play" => with_state(state, |state| {
             state.play_or_toggle(request.cmd == "toggle")?;
@@ -2096,6 +2097,29 @@ fn enqueue_track(
     let track = tracks.swap_remove(selected);
     with_state(state, |state| {
         state.queue.push(track);
+        state.status().map(Some)
+    })
+}
+
+/// Insert the selected track right after the current one ("Play next").
+fn enqueue_track_next(
+    mut tracks: Vec<Track>,
+    selected: usize,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Response {
+    if tracks.is_empty() {
+        return Response::failure("there are no search results to queue");
+    }
+    if selected >= tracks.len() {
+        return Response::failure("the selected search result is no longer available");
+    }
+    let track = tracks.swap_remove(selected);
+    with_state(state, |state| {
+        let at = match state.index {
+            Some(i) => (i + 1).min(state.queue.len()),
+            None => 0,
+        };
+        state.queue.insert(at, track);
         state.status().map(Some)
     })
 }

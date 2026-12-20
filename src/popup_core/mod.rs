@@ -387,6 +387,10 @@ pub struct PopupCore {
     pub mini_added_flash: Option<(String, Instant)>,
     pub disc_angle: f32,
     pub disc_last_tick: Instant,
+    /// Colon "breathe" animation phase in 0..1 (2.4s cycle, prototype `.clock .colon`).
+    pub breath_phase: f32,
+    /// Hero horizon wave animation phase (prototype `ts / 900`).
+    pub horizon_phase: f32,
     pub font: Font,
     pub mono_font: Font,
     pub query: String,
@@ -465,6 +469,8 @@ impl PopupCore {
             mini_added_flash: None,
             disc_angle: 0.0,
             disc_last_tick: Instant::now(),
+            breath_phase: 0.0,
+            horizon_phase: 0.0,
             font,
             mono_font,
             query: String::new(),
@@ -635,7 +641,10 @@ impl PopupCore {
             .status
             .as_ref()
             .is_some_and(|s| s.playing && !s.paused);
+        // The search dashboard animates continuously (hero wave, breathing clock colon).
+        let search_dashboard = self.mode == PopupMode::Search && !self.command_palette;
         self.mode == PopupMode::Mini
+            || search_dashboard
             || self.showing_home_queue()
             || self.palette_job.is_some()
             || self.update_check_rx.is_some()

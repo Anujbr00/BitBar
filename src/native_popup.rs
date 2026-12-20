@@ -474,6 +474,7 @@ fn keysym_to_popup_key(event: &KeyEvent) -> Option<PopupKey> {
         Keysym::End => PopupKey::End,
         Keysym::space => PopupKey::Space,
         Keysym::a => PopupKey::Char("a".into()),
+        Keysym::k => PopupKey::Char("k".into()),
         Keysym::m => PopupKey::Char("m".into()),
         Keysym::v => PopupKey::Char("v".into()),
         Keysym::_1 => PopupKey::Char("1".into()),
