@@ -26,6 +26,9 @@ use symphonia::core::units::Time;
 
 const RING_BUFFER_SECONDS: usize = 4;
 const PREBUFFER_MS: u64 = 160;
+/// Prebuffer for byte sources that are already local (files, prefetched streams):
+/// the ring absorbs jitter afterwards, so we can start much sooner.
+const PREBUFFER_FAST_MS: u64 = 50;
 const CLEAR_SENTINEL: usize = 1;
 
 fn codec_registry() -> &'static CodecRegistry {
@@ -261,17 +264,29 @@ impl IncrementalResampler {
         };
 
         let mut pos = self.frac_pos;
+        // Catmull-Rom cubic interpolation (clamped at both ends) — noticeably
+        // cleaner than linear at a negligible cost at audio rates.
+        let frame_clamped = |v_idx: usize| -> [f32; 2] { frame_at(v_idx.min(total_v - 1)) };
         while pos < total_v as f64 {
             let left = pos.floor() as usize;
             let right = left + 1;
             if right >= total_v {
                 break;
             }
-            let a = frame_at(left);
-            let b = frame_at(right);
-            let frac = (pos - left as f64) as f32;
+            let p0 = frame_clamped(left.saturating_sub(1));
+            let p1 = frame_at(left);
+            let p2 = frame_at(right);
+            let p3 = frame_clamped(right + 1);
+            let t = (pos - left as f64) as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
             for ch in 0..out_ch {
-                out.push(a[ch] + (b[ch] - a[ch]) * frac);
+                let a = p0[ch];
+                let b = p1[ch];
+                let c = p2[ch];
+                let d = p3[ch];
+                out.push(0.5 * (2.0 * b + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (-a + 3.0 * b - 3.0 * c + d) * t3));
             }
             pos += self.step;
         }
@@ -552,28 +567,19 @@ impl Drop for WarmAudioEngine {
     }
 }
 
-fn build_warm_stream(
-    swap_slot: Arc<AtomicArcSlot<TrackPlaybackSource>>,
-    volume: Arc<AtomicU32>,
-    eq_snapshot: Arc<AtomicEqSnapshot>,
-) -> Result<(WarmSpec, Stream), String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default audio output device".to_owned())?;
-    let device_name = device.name().unwrap_or_else(|_| "Default Output".into());
-    let supported = device
-        .default_output_config()
-        .map_err(|_| "could not read the default audio format".to_owned())?;
-    let format = supported.sample_format();
-    let buffer_info = match supported.buffer_size() {
-        cpal::SupportedBufferSize::Range { min, max } => format!("{min}-{max} frames"),
-        cpal::SupportedBufferSize::Unknown => "Auto (CPAL)".into(),
-    };
-    let config = supported.config();
-    let sample_rate = config.sample_rate.0;
-    let channels = config.channels as usize;
-
+/// Build the CPAL output stream for one concrete buffer-size attempt. Each call
+/// creates its own callback state (the closures own it).
+#[allow(clippy::too_many_arguments)]
+fn build_warm_attempt(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    format: SampleFormat,
+    swap_slot: &Arc<AtomicArcSlot<TrackPlaybackSource>>,
+    volume: &Arc<AtomicU32>,
+    eq_snapshot: &Arc<AtomicEqSnapshot>,
+    sample_rate: u32,
+    channels: usize,
+) -> Result<(&'static str, Stream), String> {
     let mut eq = Equalizer::new(
         sample_rate,
         channels,
@@ -582,12 +588,15 @@ fn build_warm_stream(
     let mut eq_raw = eq_snapshot.load_raw();
     let mut active: Option<Arc<TrackPlaybackSource>> = None;
     let mut scratch: Vec<f32> = Vec::with_capacity(4096);
+    let swap_slot = Arc::clone(swap_slot);
+    let volume = Arc::clone(volume);
+    let eq_snapshot = Arc::clone(eq_snapshot);
 
     let (output_format_name, stream_res) = match format {
         SampleFormat::F32 => (
             "Float32",
             device.build_output_stream::<f32, _, _>(
-                &config,
+                config,
                 move |output, _| {
                     render_callback_f32(
                         output,
@@ -607,7 +616,7 @@ fn build_warm_stream(
         SampleFormat::I16 => (
             "PCM16",
             device.build_output_stream::<i16, _, _>(
-                &config,
+                config,
                 move |output, _| {
                     render_callback_i16(
                         output,
@@ -627,7 +636,7 @@ fn build_warm_stream(
         SampleFormat::U16 => (
             "U16",
             device.build_output_stream::<u16, _, _>(
-                &config,
+                config,
                 move |output, _| {
                     render_callback_u16(
                         output,
@@ -652,6 +661,68 @@ fn build_warm_stream(
     };
     let stream =
         stream_res.map_err(|_| "could not open the default audio output stream".to_owned())?;
+    Ok((output_format_name, stream))
+}
+
+fn build_warm_stream(
+    swap_slot: Arc<AtomicArcSlot<TrackPlaybackSource>>,
+    volume: Arc<AtomicU32>,
+    eq_snapshot: Arc<AtomicEqSnapshot>,
+) -> Result<(WarmSpec, Stream), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "no default audio output device".to_owned())?;
+    let device_name = device.name().unwrap_or_else(|_| "Default Output".into());
+    let supported = device
+        .default_output_config()
+        .map_err(|_| "could not read the default audio format".to_owned())?;
+    let format = supported.sample_format();
+    let default_buffer_info = match supported.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => format!("{min}-{max} frames"),
+        cpal::SupportedBufferSize::Unknown => "Auto (CPAL)".into(),
+    };
+    let config = supported.config();
+    let sample_rate = config.sample_rate.0;
+    let channels = config.channels as usize;
+    // Let the stream resolver prefer formats that decode at the device rate
+    // (no resampling on the hot path).
+    crate::stream::note_output_sample_rate(sample_rate);
+
+    // Attempt a small fixed period (~10 ms) for lower output latency, falling
+    // back to the device default when the backend refuses it.
+    let fixed_frames = match supported.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => 480_u32.clamp(*min, *max),
+        cpal::SupportedBufferSize::Unknown => 480,
+    };
+    let mut small_config = config.clone();
+    small_config.buffer_size = cpal::BufferSize::Fixed(fixed_frames);
+
+    let (output_format_name, stream, buffer_info) = match build_warm_attempt(
+        &device,
+        &small_config,
+        format,
+        &swap_slot,
+        &volume,
+        &eq_snapshot,
+        sample_rate,
+        channels,
+    ) {
+        Ok((name, stream)) => (name, stream, format!("{fixed_frames} frames")),
+        Err(_) => {
+            let (name, stream) = build_warm_attempt(
+                &device,
+                &config,
+                format,
+                &swap_slot,
+                &volume,
+                &eq_snapshot,
+                sample_rate,
+                channels,
+            )?;
+            (name, stream, default_buffer_info)
+        }
+    };
     // Keep stream paused while idle so daemon uses 0% CPU until audio starts playing.
     let _ = stream.pause();
     Ok((
@@ -867,6 +938,8 @@ enum AudioInput {
     Source {
         source: Box<dyn MediaSource>,
         hint_ext: Option<&'static str>,
+        /// Bytes are already warm (prefetched stream) — start with the fast prebuffer.
+        fast_start: bool,
     },
 }
 
@@ -925,7 +998,11 @@ impl NativeAudioHandle {
     ) -> Result<Self, String> {
         Self::start_input_on_engine(
             None,
-            AudioInput::Source { source, hint_ext },
+            AudioInput::Source {
+                source,
+                hint_ext,
+                fast_start: false,
+            },
             volume,
             gains,
             false,
@@ -943,7 +1020,11 @@ impl NativeAudioHandle {
     ) -> Result<Self, String> {
         Self::start_input_on_engine(
             None,
-            AudioInput::Source { source, hint_ext },
+            AudioInput::Source {
+                source,
+                hint_ext,
+                fast_start: false,
+            },
             volume,
             gains,
             true,
@@ -976,11 +1057,16 @@ impl NativeAudioHandle {
         volume: u8,
         gains: [i8; 5],
         initial_paused: bool,
+        fast_start: bool,
         timing: Option<Arc<PlayTiming>>,
     ) -> Result<Self, String> {
         Self::start_input_on_engine(
             engine,
-            AudioInput::Source { source, hint_ext },
+            AudioInput::Source {
+                source,
+                hint_ext,
+                fast_start,
+            },
             volume,
             gains,
             initial_paused,
@@ -1490,6 +1576,12 @@ fn run_decode_worker(
         Result<(Arc<TrackCounters>, crate::daemon::AudioPipelineInfo), String>,
     >,
 ) {
+    // Local files and prefetched streams carry bytes already: start after a short
+    // prebuffer; cold network streams keep the conservative one.
+    let fast_start = match &input {
+        AudioInput::File(_) => true,
+        AudioInput::Source { fast_start, .. } => *fast_start,
+    };
     let media_res: Result<(Box<dyn MediaSource>, Option<&str>), String> = match input {
         AudioInput::File(path) => File::open(&path)
             .map(|f| {
@@ -1516,7 +1608,11 @@ fn run_decode_worker(
                 )
             })
             .map_err(|_| "could not open the audio file".to_owned()),
-        AudioInput::Source { source, hint_ext } => Ok((source, hint_ext)),
+        AudioInput::Source {
+            source,
+            hint_ext,
+            ..
+        } => Ok((source, hint_ext)),
     };
     let (media, hint_ext) = match media_res {
         Ok(m) => m,
@@ -1587,8 +1683,13 @@ fn run_decode_worker(
     let mut prefill_samples = current_source.ring.push_slice(&resampled_buf);
     let mut decoded_samples_total = resampled_buf.len();
 
+    let prebuffer_ms = if fast_start {
+        PREBUFFER_FAST_MS
+    } else {
+        PREBUFFER_MS
+    };
     let prebuffer_target =
-        ((sample_rate_out as u64 * channels_out as u64 * PREBUFFER_MS) / 1000) as usize;
+        ((sample_rate_out as u64 * channels_out as u64 * prebuffer_ms) / 1000) as usize;
     let mut format = opened.format;
     let mut decoder = opened.decoder;
     let track_id = opened.track_id;

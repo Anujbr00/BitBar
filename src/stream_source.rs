@@ -19,6 +19,12 @@ pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_PREFETCH_CHUNK_BYTES: u64 = 256 * 1024;
 const READ_SLICE_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: usize = 256 * 1024 * 1024;
+/// Sliding window: spans this far behind the reader are dropped (re-fetchable
+/// via HTTP Range on a backward seek). Keeps long tracks bounded in memory.
+const EVICT_BEHIND_BYTES: u64 = 8 * 1024 * 1024;
+/// Stream positions below this use the smaller initial chunk size so rapid
+/// skips waste fewer downloaded bytes before ramping to full-size chunks.
+const CHUNK_RAMP_BYTES: u64 = 4 * 1024 * 1024;
 const SEEK_AHEAD_INTERRUPT_MARGIN: u64 = 128 * 1024;
 const MAX_CHUNK_RETRIES: u32 = 2;
 const CHUNK_RETRY_DELAYS_MS: [u64; 2] = [250, 750];
@@ -178,6 +184,23 @@ impl ByteCache {
         n
     }
 
+    /// Drop spans entirely before `floor` (sliding window).
+    fn evict_before(&mut self, floor: u64) {
+        if floor == 0 {
+            return;
+        }
+        let mut freed = 0usize;
+        self.segments.retain(|start, data| {
+            if (*start).saturating_add(data.len() as u64) <= floor {
+                freed += data.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+
     fn next_uncovered_from(&self, mut pos: u64) -> u64 {
         while let Some((&start, seg)) = self.segments.range(..=pos).next_back() {
             let end = start.saturating_add(seg.len() as u64);
@@ -211,6 +234,8 @@ struct SharedState {
     active_start: u64,
     active_end: u64,
     worker_active: bool,
+    /// Where the reader (decoder) currently is; anchors the sliding cache window.
+    reader_pos: u64,
     prefetch_limit_bytes: Option<u64>,
     range_requests: u64,
     closed: bool,
@@ -237,6 +262,7 @@ impl StreamShared {
                 active_start: 0,
                 active_end: 0,
                 worker_active: false,
+                reader_pos: 0,
                 prefetch_limit_bytes,
                 range_requests: 0,
                 closed: false,
@@ -390,6 +416,7 @@ impl Read for StreamingMediaSource {
             .map_err(|_| io::Error::other("HTTP stream lock was poisoned"))?;
 
         loop {
+            guard.reader_pos = self.pos;
             let copied = guard.cache.read_at(self.pos, buf);
             if copied > 0 {
                 self.pos = self.pos.saturating_add(copied as u64);
@@ -482,6 +509,9 @@ impl Seek for StreamingMediaSource {
             ));
         }
         self.pos = target as u64;
+        if let Ok(mut guard) = self.shared.lock.lock() {
+            guard.reader_pos = self.pos;
+        }
         Ok(self.pos)
     }
 }
@@ -596,6 +626,8 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     let use_rng = guard.supports_range != Some(false);
                     let len = if cursor == 0 && !guard.headers_ready {
                         initial_chunk
+                    } else if cursor < CHUNK_RAMP_BYTES {
+                        initial_chunk
                     } else {
                         chunk_size
                     };
@@ -612,10 +644,12 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     break (cursor, Some(end), is_first, use_rng);
                 }
 
-                // Nothing left at `cursor`. If the entire stream is present, exit cleanly;
-                // otherwise sleep until a seek, resume, or drop wakes us.
+                // Nothing left at `cursor`. Exit only for non-range streams (they can
+                // never re-fetch an evicted span); range streams park until a seek,
+                // resume, or drop wakes us.
                 guard.worker_active = false;
-                let fully_done = !reached_prefetch_cap
+                let fully_done = guard.supports_range == Some(false)
+                    && !reached_prefetch_cap
                     && (guard.eof_unbounded
                         || guard
                             .total_len
@@ -775,6 +809,12 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                     }
                     offset = offset.saturating_add(n as u64);
                     guard.active_start = offset;
+                    // Sliding window: drop spans far behind the reader so long tracks
+                    // stay bounded in memory. Only when ranges allow re-fetching.
+                    if guard.supports_range == Some(true) {
+                        let floor = guard.reader_pos.saturating_sub(EVICT_BEHIND_BYTES);
+                        guard.cache.evict_before(floor);
+                    }
                     if !guard.first_byte_marked {
                         guard.first_byte_marked = true;
                         if let Some(t) = guard.timing.as_ref() {
