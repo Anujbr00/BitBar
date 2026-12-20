@@ -1,27 +1,6 @@
 use super::*;
 use crate::search as yt_search;
 
-pub fn search_result_at(
-    width: u32,
-    x: f64,
-    y: f64,
-    list_top: u32,
-    visible: usize,
-    scroll_px: f64,
-    total: usize,
-) -> Option<usize> {
-    if total == 0 || !(1.0..f64::from(width.saturating_sub(1))).contains(&x) {
-        return None;
-    }
-    let list_bottom = f64::from(list_top) + f64::from(visible.min(total) as u32 * SONG_ROW_HEIGHT);
-    if y < f64::from(list_top) || y >= list_bottom {
-        return None;
-    }
-    let index =
-        ((y - f64::from(list_top) + scroll_px.max(0.0)) / f64::from(SONG_ROW_HEIGHT)) as usize;
-    (index < total).then_some(index)
-}
-
 fn history_path() -> Option<PathBuf> {
     crate::platform::cache_base_dir().map(|base| base.join("bitchord").join("search_history.txt"))
 }
@@ -500,9 +479,13 @@ impl PopupCore {
 
     pub(super) fn adjust_search_scroll(&mut self) {
         let total = self.visible_search_count();
-        let max_px = ScrollState::max_px(total, VISIBLE_ROWS, SONG_ROW_HEIGHT);
+        let max_px = ScrollState::max_px(total, VISIBLE_ROWS, SEARCH_ROW_PITCH);
         self.search_scroll
-            .ensure_visible(self.selected, VISIBLE_ROWS, SONG_ROW_HEIGHT, max_px);
+            .ensure_visible(self.selected, VISIBLE_ROWS, SEARCH_ROW_PITCH, max_px);
+    }
+
+    pub(super) fn selected_search_track(&self) -> Option<Track> {
+        self.visible_search_tracks().get(self.selected).cloned()
     }
 
     pub(super) fn reset_home_view(&mut self) {

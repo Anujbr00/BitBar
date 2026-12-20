@@ -26,7 +26,7 @@ pub struct KeyMods {
 impl PopupCore {
     #[allow(dead_code)]
     pub fn wants_exclusive_keyboard(&self) -> bool {
-        self.mode == PopupMode::Search || self.mini_new_playlist.is_some()
+        self.mode == PopupMode::Search
     }
 
     pub(super) fn click_palette(&mut self, y: f64) {
@@ -264,86 +264,29 @@ impl PopupCore {
         flush_wait: &mut dyn FnMut(&mut PopupCore),
     ) -> bool {
         if self.mode == PopupMode::Mini {
-            if let Some(input) = self.mini_new_playlist.as_mut() {
-                match key {
-                    PopupKey::Escape => {
-                        self.mini_new_playlist = None;
-                        return true;
-                    }
-                    PopupKey::Enter => {
-                        self.submit_mini_new_playlist();
-                        return true;
-                    }
-                    PopupKey::BackSpace => {
-                        input.pop();
-                        return true;
-                    }
-                    PopupKey::Space if !mods.ctrl && !mods.alt => {
-                        if input.len() < 64 {
-                            input.push(' ');
-                            return true;
-                        }
-                    }
-                    PopupKey::Char(ref text)
-                        if !mods.ctrl
-                            && !mods.alt
-                            && !text.chars().any(char::is_control)
-                            && input.len() + text.len() <= 64 =>
-                    {
-                        input.push_str(text);
-                        return true;
-                    }
-                    _ => {}
-                }
-                return false;
-            }
             match key {
                 PopupKey::Escape => self.exit = true,
                 PopupKey::Space => self.mini_command("toggle", None),
                 PopupKey::Left => self.mini_command("prev", None),
                 PopupKey::Right => self.mini_command("next", None),
-                PopupKey::Char(ref s) if s.eq_ignore_ascii_case("q") => {
-                    self.toggle_mini_panel(MiniPanel::Queue)
-                }
-                PopupKey::Char(ref s) if s.eq_ignore_ascii_case("l") => {
-                    self.toggle_mini_panel(MiniPanel::Playlists)
-                }
-                PopupKey::Char(ref s) if s.eq_ignore_ascii_case("p") => {
-                    self.toggle_mini_panel(MiniPanel::Pipeline)
-                }
                 PopupKey::Char(ref s) if s.eq_ignore_ascii_case("a") => {
                     self.mini_request("autoplay-set", "toggle", None, Vec::new(), 0)
                 }
-                PopupKey::Tab if self.mini_panel == MiniPanel::Pipeline => {
-                    self.mini_pipeline_stage = (self.mini_pipeline_stage + 1) % 5;
-                }
                 PopupKey::Up => {
-                    if self.mini_panel == MiniPanel::Pipeline {
-                        self.mini_pipeline_stage = self.mini_pipeline_stage.saturating_sub(1);
-                    } else {
-                        let volume = self
-                            .status
-                            .as_ref()
-                            .map(|status| status.volume)
-                            .unwrap_or(100.0);
-                        self.mini_command("mpris-volume", Some((volume + 5.0).min(130.0)));
-                    }
+                    let volume = self
+                        .status
+                        .as_ref()
+                        .map(|status| status.volume)
+                        .unwrap_or(100.0);
+                    self.mini_command("mpris-volume", Some((volume + 5.0).min(130.0)));
                 }
                 PopupKey::Down => {
-                    if self.mini_panel == MiniPanel::Pipeline {
-                        self.mini_pipeline_stage = (self.mini_pipeline_stage + 1).min(4);
-                    } else {
-                        let volume = self
-                            .status
-                            .as_ref()
-                            .map(|status| status.volume)
-                            .unwrap_or(100.0);
-                        self.mini_command("mpris-volume", Some((volume - 5.0).max(0.0)));
-                    }
-                }
-                PopupKey::Char(ref s) if matches!(s.as_str(), "1" | "2" | "3" | "4" | "5") => {
-                    self.mini_panel = MiniPanel::Pipeline;
-                    self.mini_pipeline_stage = s.as_bytes()[0].saturating_sub(b'1') as usize;
+                    let volume = self
+                        .status
+                        .as_ref()
+                        .map(|status| status.volume)
+                        .unwrap_or(100.0);
+                    self.mini_command("mpris-volume", Some((volume - 5.0).max(0.0)));
                 }
                 _ => return false,
             }
@@ -509,12 +452,10 @@ impl PopupCore {
             }
         }
         let total = self.visible_search_count();
-        let list_top = self.search_list_top();
-        if let Some(index) = search_result_at(
-            WIDTH,
+        if let Some(index) = search_row_at(
+            self.search_content_top(),
             x,
             y,
-            list_top,
             VISIBLE_ROWS,
             self.search_scroll.current,
             total,
@@ -528,43 +469,18 @@ impl PopupCore {
 
     pub fn handle_mouse_move(&mut self, x: f64, y: f64) -> bool {
         if self.drag_target.is_some() {
-            return self.update_mini_drag(mini_base_coord(x), false);
+            return self.update_drag(mini_base_coord(x), false);
         }
         if self.mode == PopupMode::Mini {
             let bx = mini_base_coord(x);
             let by = mini_base_coord(y);
-            let hover = mini_button_at(MINI_WIDTH as i32, bx, by);
-            let (hover_row, hover_plus) = if self.mini_panel == MiniPanel::Playlists
-                && by >= f64::from(MINI_QUEUE_START)
-            {
-                let total_lists = self.mini_playlist_rows_len();
-                let visible_lists = total_lists.clamp(1, MINI_MAX_PLAYLIST_ROWS);
-                let list_bottom =
-                    f64::from(MINI_QUEUE_START + visible_lists as u32 * MINI_QUEUE_ROW_HEIGHT);
-                if by >= list_bottom && by < list_bottom + f64::from(MINI_QUEUE_ROW_HEIGHT) {
-                    (Some(total_lists), false)
-                } else if total_lists > 0 && by < list_bottom {
-                    let row = ((by - f64::from(MINI_QUEUE_START)
-                        + self.mini_playlist_scroll.current.max(0.0))
-                        / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
-                    if row < total_lists {
-                        (Some(row), bx >= MINI_PLAYLIST_ADD_X)
-                    } else {
-                        (None, false)
-                    }
-                } else {
-                    (None, false)
-                }
-            } else {
-                (None, false)
-            };
-            if hover != self.mini_hover
+            let transport = now_playing_geometry(NowPlayingStyle::Mini, mini_np_rect()).transport_at(bx, by);
+            let hover_row = mini_row_at(mini_rows_slots(self.status.as_ref()), bx, by);
+            if transport != self.mini_hover
                 || hover_row != self.mini_hover_row
-                || hover_plus != self.mini_hover_plus
             {
-                self.mini_hover = hover;
+                self.mini_hover = transport;
                 self.mini_hover_row = hover_row;
-                self.mini_hover_plus = hover_plus;
                 return true;
             }
             return false;
@@ -575,12 +491,10 @@ impl PopupCore {
             } else {
                 None
             };
-            let list_top = self.search_list_top();
-            let hover_row = search_result_at(
-                WIDTH,
+            let hover_row = search_row_at(
+                self.search_content_top(),
                 x,
                 y,
-                list_top,
                 VISIBLE_ROWS,
                 self.search_scroll.current,
                 self.visible_search_count(),
@@ -596,7 +510,7 @@ impl PopupCore {
 
     pub fn handle_left_up(&mut self, x: f64) -> bool {
         if self.drag_target.is_some() {
-            return self.update_mini_drag(mini_base_coord(x), true);
+            return self.update_drag(mini_base_coord(x), true);
         }
         false
     }
@@ -604,39 +518,22 @@ impl PopupCore {
     pub fn handle_mouse_leave(&mut self) -> bool {
         self.mini_hover.take().is_some()
             || self.mini_hover_row.take().is_some()
-            || std::mem::take(&mut self.mini_hover_plus)
             || self.search_hover_row.take().is_some()
             || self.search_strip_hover.take().is_some()
     }
 
     pub fn handle_scroll(&mut self, absolute: f64, discrete: i32) -> bool {
         let row_h = if self.mode == PopupMode::Mini {
-            MINI_QUEUE_ROW_HEIGHT
+            MINI_ROW_H
         } else if self.command_palette {
-            COMMAND_ROW_HEIGHT
+            COMMAND_ROW_HEIGHT as i32
         } else {
-            SONG_ROW_HEIGHT
+            SONG_ROW_HEIGHT as i32
         };
-        let Some((delta_px, immediate)) = scroll_delta_for_wheel(absolute, discrete, row_h) else {
+        let Some((delta_px, immediate)) = scroll_delta_for_wheel(absolute, discrete, row_h as u32) else {
             return false;
         };
         if self.mode == PopupMode::Mini {
-            if self.mini_panel == MiniPanel::Playlists {
-                let max_px = ScrollState::max_px(
-                    self.mini_playlist_rows_len(),
-                    MINI_MAX_PLAYLIST_ROWS,
-                    MINI_QUEUE_ROW_HEIGHT,
-                );
-                self.mini_playlist_scroll
-                    .scroll_by(delta_px, max_px, immediate);
-                return true;
-            } else if self.mini_panel == MiniPanel::Queue {
-                let q_len = self.status.as_ref().map(|s| s.up_next.len()).unwrap_or(0);
-                let max_px = ScrollState::max_px(q_len, MINI_MAX_QUEUE_ROWS, MINI_QUEUE_ROW_HEIGHT);
-                self.mini_queue_scroll
-                    .scroll_by(delta_px, max_px, immediate);
-                return true;
-            }
             return false;
         }
         if !self.command_palette {

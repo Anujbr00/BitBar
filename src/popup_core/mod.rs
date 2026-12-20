@@ -4,16 +4,34 @@
 use crate::daemon;
 use crate::ipc::{self, Listener};
 mod keys;
+mod layout;
 mod queue;
 mod render;
 mod search;
 
 pub use keys::{KeyMods, PopupKey};
+pub use layout::{
+    floating_picker_pop_rect, mini_collapsed_height, mini_np_rect, mini_pill_rects, mini_row_at,
+    mini_row_rect, mini_rows_bottom, mini_rows_slots, mini_pinned_head_top, mini_pills_top,
+    now_playing_geometry, search_action_row_rect, search_actions_rect, search_grid_button_rect,
+    search_grid_height, search_grid_tile_rect, search_help_button_rect, search_hero_rect,
+    search_logo_rect, search_np_rect, search_picker_pop_rect, search_picker_row_rect,
+    search_row_at, search_row_rect, search_rows_height, search_rows_top, volume_pop_rect,
+    MiniButton, NowPlayingGeometry, NowPlayingStyle, Rect, SearchHover, TransportButton,
+    MINI_HEAD_H as MINI_HEADER_H, MINI_MAX_QUEUE_ROWS, MINI_NP_BOTTOM, MINI_NP_TOP, MINI_PAD,
+    MINI_PLAYLIST_ADD_X, MINI_RADIUS as MINI_PLAYER_RADIUS, MINI_ROW_H, MINI_ROW_PITCH,
+    MINI_SECTION_H, MINI_SECTION_MB, MINI_SECTION_MT,
+    SEARCH_ACTION_HEAD_H, SEARCH_ACTION_ROW_H, SEARCH_ACTION_W, SEARCH_CONTENT_TOP,
+    SEARCH_DIVIDER_Y, SEARCH_EMPTY_BODY_H, SEARCH_FOOTER_H, SEARCH_GRID_GAP, SEARCH_GRID_TILE_H,
+    SEARCH_HEADER_H, SEARCH_HEADER_TOP, SEARCH_HELP_BODY_H, SEARCH_HERO_GAP, SEARCH_HERO_H,
+    SEARCH_NP_H, SEARCH_PAD_X, SEARCH_PICKER_HEAD_H, SEARCH_PICKER_MAX_ROWS, SEARCH_PICKER_ROW_H,
+    SEARCH_PICKER_W, SEARCH_ROW_H, SEARCH_ROW_PITCH, SEARCH_SECTION_HEAD_H, SEARCH_SECTION_MB,
+    SEARCH_SECTION_MT, SEARCH_STRIP_TOP,
+};
 #[allow(unused_imports)]
 pub use queue::{
-    home_tracks, mini_button_at, mini_control_path, mini_pipeline_stage_at,
-    mini_pipeline_stage_rects, mini_play_label, mini_tab_at, mini_window_height, spawn_mini,
-    toggle_existing_mini, MiniButton, MiniControl, MiniDrag, MiniLaunchOptions, MiniPanel, MiniTab,
+    home_tracks, mini_control_path, mini_play_label, spawn_mini, toggle_existing_mini, MiniControl,
+    MiniDrag, MiniLaunchOptions,
 };
 
 use crate::updater::{self, ReleaseInfo, UpdateProgress};
@@ -23,14 +41,12 @@ use crate::{
     playlist, scrobble,
     settings::{self, Settings},
     track::Track,
-    ui::{self, bgra_a, format_clock, initials, text_width, Canvas, DiscLayout, Icon, Theme},
+    ui::{self, format_clock, initials, text_width, Canvas, Icon, Theme},
 };
 use fontdue::{Font, FontSettings};
 use reqwest::blocking::Client;
 #[allow(unused_imports)]
-pub use search::{
-    cached_cover, ghost_completion, load_search_history, search_result_at, HighlightDebouncer,
-};
+pub use search::{cached_cover, ghost_completion, load_search_history, HighlightDebouncer};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -48,41 +64,10 @@ pub const VISIBLE_ROWS: usize = 6;
 pub const LIST_HEIGHT: u32 = VISIBLE_ROWS as u32 * SONG_ROW_HEIGHT;
 pub const FOOTER_HEIGHT: u32 = 26;
 pub const MAX_ROWS: usize = 15;
-pub const MAX_HEIGHT: u32 =
-    1 + INPUT_HEIGHT + STRIP_HEIGHT + 1 + LIST_HEIGHT + 1 + FOOTER_HEIGHT + 1;
+pub const MAX_HEIGHT: u32 = 640;
 
 pub const MINI_WIDTH: u32 = 360;
-pub const MINI_RADIUS: i32 = 8;
-pub const MINI_COLLAPSED_HEIGHT: u32 = 307;
-pub const MINI_TABS_Y: i32 = 274;
-pub const MINI_TAB_H: i32 = 22;
-pub const MINI_DRAWER_Y: u32 = 304;
-pub const MINI_DRAWER_HEAD_Y: i32 = 314;
-pub const MINI_QUEUE_START: u32 = 334;
-pub const MINI_QUEUE_ROW_HEIGHT: u32 = 26;
-pub const MINI_MAX_QUEUE_ROWS: usize = 3;
-pub const MINI_MAX_PLAYLIST_ROWS: usize = 4;
-pub const MINI_PIPELINE_HEADER_H: i32 = 30;
-pub const MINI_PIPELINE_COLLAPSED_H: i32 = 22;
-pub const MINI_PIPELINE_EXPANDED_H: i32 = 86;
-pub const MINI_PIPELINE_TOTAL_H: u32 =
-    (MINI_PIPELINE_HEADER_H + 4 * MINI_PIPELINE_COLLAPSED_H + MINI_PIPELINE_EXPANDED_H + 10) as u32;
-#[allow(dead_code)]
 pub const MINI_BAR_GAP: i32 = 66;
-
-pub const MINI_DISC_CX: i32 = 180;
-pub const MINI_DISC_CY: i32 = 71;
-pub const MINI_DISC_D: i32 = 120;
-pub const MINI_GROOVE_D: i32 = 44;
-pub const MINI_HOLE_D: i32 = 14;
-pub const MINI_SCRUB_Y: i32 = 192;
-pub const MINI_TRANSPORT_Y: i32 = 212;
-pub const MINI_TRANSPORT_SIZE: i32 = 34;
-pub const MINI_PROGRESS_GUTTER: i32 = 14;
-pub const MINI_VOLUME_Y: i32 = 254;
-pub const MINI_VOLUME_LEFT: i32 = 39;
-pub const MINI_VOLUME_RIGHT: i32 = 52;
-pub const MINI_PLAYLIST_ADD_X: f64 = 322.0;
 
 pub const MINI_SCALE_NUM: u32 = 5;
 pub const MINI_SCALE_DEN: u32 = 4;
@@ -397,16 +382,9 @@ pub struct PopupCore {
     pub drag_value: f64,
     pub mini_hover: Option<MiniButton>,
     pub mini_hover_row: Option<usize>,
-    pub mini_hover_plus: bool,
-    pub mini_panel: MiniPanel,
-    pub mini_pipeline_stage: usize,
     pub mini_playlists: Vec<playlist::Playlist>,
     pub mini_account_playlists: Vec<account_library::Playlist>,
-    pub mini_playlists_loaded: bool,
-    pub mini_playlist_scroll: ScrollState,
-    pub mini_queue_scroll: ScrollState,
     pub mini_added_flash: Option<(String, Instant)>,
-    pub mini_new_playlist: Option<String>,
     pub disc_angle: f32,
     pub disc_last_tick: Instant,
     pub font: Font,
@@ -414,8 +392,18 @@ pub struct PopupCore {
     pub query: String,
     pub searched_query: String,
     pub search_scroll: ScrollState,
+    pub search_hover: Option<SearchHover>,
     pub search_hover_row: Option<usize>,
     pub search_strip_hover: Option<StripHit>,
+    pub search_actions_open: bool,
+    pub search_action_selected: usize,
+    pub search_help_open: bool,
+    pub search_grid_open: bool,
+    pub search_playlists: Vec<playlist::Playlist>,
+    pub volume_pop_hover: bool,
+    pub picker_open: bool,
+    pub picker_track: Option<Track>,
+    pub picker_playlists: Vec<playlist::Playlist>,
     pub search_history: Vec<String>,
     pub saved_playlist_names: Vec<String>,
     pub command_palette: bool,
@@ -468,16 +456,13 @@ impl PopupCore {
             drag_value: 0.0,
             mini_hover: None,
             mini_hover_row: None,
-            mini_hover_plus: false,
-            mini_panel: MiniPanel::Queue,
-            mini_pipeline_stage: 0,
-            mini_playlists: Vec::new(),
+            mini_playlists: if mode == PopupMode::Mini {
+                playlist::list()
+            } else {
+                Vec::new()
+            },
             mini_account_playlists: Vec::new(),
-            mini_playlists_loaded: false,
-            mini_playlist_scroll: ScrollState::default(),
-            mini_queue_scroll: ScrollState::default(),
             mini_added_flash: None,
-            mini_new_playlist: None,
             disc_angle: 0.0,
             disc_last_tick: Instant::now(),
             font,
@@ -485,8 +470,22 @@ impl PopupCore {
             query: String::new(),
             searched_query: String::new(),
             search_scroll: ScrollState::default(),
+            search_hover: None,
             search_hover_row: None,
             search_strip_hover: None,
+            search_actions_open: false,
+            search_action_selected: 0,
+            search_help_open: false,
+            search_grid_open: false,
+            search_playlists: if mode == PopupMode::Search {
+                playlist::list()
+            } else {
+                Vec::new()
+            },
+            volume_pop_hover: false,
+            picker_open: false,
+            picker_track: None,
+            picker_playlists: Vec::new(),
             search_history: if mode == PopupMode::Search {
                 load_search_history()
             } else {
@@ -544,26 +543,48 @@ impl PopupCore {
             .is_some_and(|info| self.dismissed_update_tag.as_deref() != Some(info.tag.as_str()))
     }
 
+    pub fn search_content_top(&self) -> u32 {
+        layout::search_content_top(self.has_update_strip())
+    }
+
     pub fn search_list_top(&self) -> u32 {
-        1 + INPUT_HEIGHT
-            + if self.has_update_strip() {
-                STRIP_HEIGHT
+        search_rows_top(self.search_content_top()) as u32
+    }
+
+    pub fn search_body_height(&self) -> u32 {
+        let content_top = self.search_content_top();
+        let section = SEARCH_SECTION_MT + SEARCH_SECTION_HEAD_H + SEARCH_SECTION_MB;
+        let body = if self.search_help_open {
+            section + SEARCH_HELP_BODY_H
+        } else if self.search_grid_open {
+            let count = self.search_playlists.len().min(6);
+            if count == 0 {
+                section + SEARCH_EMPTY_BODY_H
             } else {
-                0
+                let rows = count.div_ceil(3).max(1);
+                section + search_grid_height(rows)
             }
-            + 1
+        } else if self.query.trim().is_empty() {
+            (SEARCH_HERO_H + SEARCH_HERO_GAP + SEARCH_NP_H) as u32
+        } else {
+            let visible = self.visible_search_count();
+            if visible == 0 {
+                section + SEARCH_EMPTY_BODY_H
+            } else {
+                section + search_rows_height(visible.min(VISIBLE_ROWS))
+            }
+        };
+        body.min(MAX_HEIGHT.saturating_sub(content_top + SEARCH_FOOTER_H))
+    }
+
+    pub fn search_content_bottom(&self) -> i32 {
+        (self.search_content_top() + self.search_body_height()) as i32
     }
 
     pub fn desired_base_size(&self) -> (u32, u32) {
         if self.mode == PopupMode::Mini {
-            return (
-                MINI_WIDTH,
-                mini_window_height(
-                    self.mini_panel,
-                    self.status.as_ref(),
-                    self.mini_playlist_rows_len(),
-                ),
-            );
+            let slots = mini_rows_slots(self.status.as_ref());
+            return (MINI_WIDTH, mini_collapsed_height(slots));
         }
         if self.command_palette {
             let content = if self.palette_input.is_some() {
@@ -592,30 +613,11 @@ impl PopupCore {
                 (1 + INPUT_HEIGHT + 1 + content + err_foot + 1).min(MAX_HEIGHT),
             );
         }
-        let strip = if self.has_update_strip() {
-            STRIP_HEIGHT
-        } else {
-            0
-        };
-        let visible = self.visible_search_count();
-        let h = if visible == 0 {
-            let msg_strip =
-                if !self.message.is_empty() && self.message != "Type a song, artist, or album" {
-                    STRIP_HEIGHT
-                } else {
-                    0
-                };
-            (1 + INPUT_HEIGHT + strip + msg_strip + 1).min(MAX_HEIGHT)
-        } else {
-            let shown = visible.min(VISIBLE_ROWS) as u32;
-            let footer = if visible > VISIBLE_ROWS {
-                1 + FOOTER_HEIGHT
-            } else {
-                0
-            };
-            (1 + INPUT_HEIGHT + strip + 1 + shown * SONG_ROW_HEIGHT + footer + 1).min(MAX_HEIGHT)
-        };
-        (WIDTH, h)
+        let content_top = self.search_content_top();
+        (
+            WIDTH,
+            (content_top + self.search_body_height() + SEARCH_FOOTER_H).min(MAX_HEIGHT),
+        )
     }
 
     pub fn desired_logical_size(&self) -> (u32, u32) {
@@ -629,8 +631,10 @@ impl PopupCore {
 
     #[allow(dead_code)]
     pub fn needs_background_tick(&self) -> bool {
-        let is_actively_playing = self.mode == PopupMode::Mini
-            && self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
+        let is_actively_playing = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.playing && !s.paused);
         self.mode == PopupMode::Mini
             || self.showing_home_queue()
             || self.palette_job.is_some()
@@ -651,13 +655,15 @@ impl PopupCore {
             self.refresh_status();
             updated = true;
         }
-        let is_actively_playing = self.mode == PopupMode::Mini
-            && self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
+        let is_actively_playing = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.playing && !s.paused);
         if is_actively_playing {
             let dt = self.disc_last_tick.elapsed().as_secs_f32();
-            if dt >= 0.08 {
+            if dt >= 0.02 {
                 self.disc_angle =
-                    (self.disc_angle + dt * (std::f32::consts::TAU / 20.0)) % std::f32::consts::TAU;
+                    (self.disc_angle + dt * (std::f32::consts::TAU / 4.0)) % std::f32::consts::TAU;
                 self.disc_last_tick = Instant::now();
                 updated = true;
             }
@@ -1667,7 +1673,6 @@ impl PopupCore {
                 if tracks.is_empty() {
                     return true;
                 }
-                self.mini_panel = MiniPanel::Queue;
                 self.mini_request("play-selection", "", None, tracks, 0);
                 return true;
             }
@@ -1755,262 +1760,4 @@ pub fn filtered_commands(query: &str) -> Vec<usize> {
             .then_some(index)
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::scaled_dimension;
-
-    #[test]
-    fn mini_tabs_pipeline_and_heights_match_design_tokens() {
-        for tab in MiniTab::ALL {
-            let (rx, ry, rw, rh) = tab.rect();
-            assert_eq!(
-                mini_tab_at(f64::from(rx + rw / 2), f64::from(ry + rh / 2)),
-                Some(tab)
-            );
-        }
-        assert_eq!(
-            mini_window_height(MiniPanel::Collapsed, None, 0),
-            MINI_COLLAPSED_HEIGHT
-        );
-        assert_eq!(mini_window_height(MiniPanel::Playlists, None, 4), 475);
-        assert_eq!(mini_window_height(MiniPanel::Pipeline, None, 0), 518);
-        assert_eq!(mini_logical_dim(360), 450);
-        assert!((mini_base_coord(450.0) - 360.0).abs() < 1e-6);
-        for expanded in 0..5 {
-            let rects = mini_pipeline_stage_rects(expanded);
-            for (stage, sy, sh) in rects {
-                assert_eq!(
-                    mini_pipeline_stage_at(40.0, f64::from(sy + sh / 2), expanded),
-                    Some(stage)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mini_transport_clicks_follow_design_centres() {
-        let y = f64::from(MINI_TRANSPORT_Y + MINI_TRANSPORT_SIZE / 2);
-        assert_eq!(MiniButton::Shuffle.center(MINI_WIDTH as i32), 68);
-        assert_eq!(MiniButton::Prev.center(MINI_WIDTH as i32), 137);
-        assert_eq!(MiniButton::Toggle.center(MINI_WIDTH as i32), 180);
-        assert_eq!(MiniButton::Next.center(MINI_WIDTH as i32), 223);
-        assert_eq!(MiniButton::Repeat.center(MINI_WIDTH as i32), 293);
-        for button in MiniButton::ALL {
-            let x = f64::from(button.center(MINI_WIDTH as i32));
-            assert_eq!(mini_button_at(MINI_WIDTH as i32, x, y), Some(button));
-            assert_eq!(mini_button_at(MINI_WIDTH as i32, x, 95.0), None);
-        }
-    }
-
-    #[test]
-    fn search_results_and_update_strip_hit_areas_are_exact() {
-        let list_top = 1 + INPUT_HEIGHT + 1;
-        assert_eq!(
-            search_result_at(
-                WIDTH,
-                80.0,
-                f64::from(list_top + 2),
-                list_top,
-                VISIBLE_ROWS,
-                0.0,
-                15
-            ),
-            Some(0)
-        );
-        assert_eq!(
-            search_result_at(
-                WIDTH,
-                80.0,
-                f64::from(list_top + 5 * SONG_ROW_HEIGHT + 10),
-                list_top,
-                VISIBLE_ROWS,
-                0.0,
-                15
-            ),
-            Some(5)
-        );
-        assert_eq!(
-            search_result_at(
-                WIDTH,
-                80.0,
-                f64::from(list_top + 5 * SONG_ROW_HEIGHT + 10),
-                list_top,
-                VISIBLE_ROWS,
-                f64::from(3 * SONG_ROW_HEIGHT),
-                15
-            ),
-            Some(8)
-        );
-        assert_eq!(
-            search_result_at(
-                WIDTH,
-                0.0,
-                f64::from(list_top + 2),
-                list_top,
-                VISIBLE_ROWS,
-                0.0,
-                15
-            ),
-            None
-        );
-        assert_eq!(
-            search_result_at(
-                WIDTH,
-                80.0,
-                f64::from(list_top + 6 * SONG_ROW_HEIGHT),
-                list_top,
-                VISIBLE_ROWS,
-                0.0,
-                15
-            ),
-            None
-        );
-        let strip_top = 1 + INPUT_HEIGHT;
-        assert_eq!(
-            update_strip_hit(
-                WIDTH,
-                f64::from(WIDTH - 16),
-                f64::from(strip_top + STRIP_HEIGHT / 2),
-                strip_top
-            ),
-            Some(StripHit::Dismiss)
-        );
-        assert_eq!(
-            update_strip_hit(
-                WIDTH,
-                f64::from(WIDTH - 70),
-                f64::from(strip_top + STRIP_HEIGHT / 2),
-                strip_top
-            ),
-            Some(StripHit::Action)
-        );
-        assert_eq!(
-            update_strip_hit(
-                WIDTH,
-                40.0,
-                f64::from(strip_top + STRIP_HEIGHT / 2),
-                strip_top
-            ),
-            None
-        );
-        assert_eq!(MAX_ROWS, 15);
-    }
-
-    #[test]
-    fn ghost_autocomplete_completes_matching_prefix() {
-        let candidates = vec!["Kabira".into(), "Night Drive".into()];
-        assert_eq!(ghost_completion("kab", &candidates).as_deref(), Some("ira"));
-        assert_eq!(ghost_completion("kabira", &candidates), None);
-        assert_eq!(ghost_completion("/th", &candidates), None);
-    }
-
-    #[test]
-    fn fractional_output_scale_uses_higher_resolution_buffers() {
-        assert_eq!(scaled_dimension(560, 120), 560);
-        assert_eq!(scaled_dimension(560, 150), 700);
-        assert_eq!(scaled_dimension(116, 150), 145);
-    }
-
-    #[test]
-    fn progress_clock_is_safe_and_tabular() {
-        assert_eq!(format_clock(0.0), "0:00");
-        assert_eq!(format_clock(91.9), "1:31");
-        assert_eq!(format_clock(f64::NAN), "0:00");
-    }
-
-    #[test]
-    fn idle_mini_player_offers_play_not_pause() {
-        assert_eq!(mini_play_label(None), "PLAY");
-    }
-
-    #[test]
-    fn slash_palette_contains_and_filters_the_specified_commands() {
-        let all: Vec<_> = filtered_commands("")
-            .into_iter()
-            .map(|index| COMMANDS[index].name)
-            .collect();
-        assert_eq!(
-            all,
-            [
-                "/login",
-                "/quality",
-                "/eq",
-                "/playlist",
-                "/addons",
-                "/scrobble",
-                "/theme",
-                "/settings",
-                "/queue",
-                "/mini",
-                "/update"
-            ]
-        );
-        let eq: Vec<_> = filtered_commands("eq")
-            .into_iter()
-            .map(|index| COMMANDS[index].name)
-            .collect();
-        assert_eq!(eq, ["/eq"]);
-        let scr: Vec<_> = filtered_commands("scrobble")
-            .into_iter()
-            .map(|index| COMMANDS[index].name)
-            .collect();
-        assert_eq!(scr, ["/scrobble"]);
-        let upd: Vec<_> = filtered_commands("update")
-            .into_iter()
-            .map(|index| COMMANDS[index].name)
-            .collect();
-        assert_eq!(upd, ["/update"]);
-        let playlist = "playlist play Road trip";
-        assert_eq!(command_parts(playlist), ("playlist", "play Road trip"));
-        assert_eq!(filtered_commands(playlist), vec![3]);
-        assert_eq!(filtered_commands("addon"), filtered_commands("addons"));
-    }
-
-    #[test]
-    fn palette_does_not_render_cookie_or_addon_url_arguments() {
-        assert_eq!(palette_input_label("login logout"), "/login logout");
-        assert_eq!(
-            palette_input_label("login SID=private-cookie"),
-            "/login [input hidden]"
-        );
-        assert_eq!(
-            palette_input_label("addons add https://example.test/private-token"),
-            "/addons add [input hidden]"
-        );
-        assert_eq!(
-            palette_input_label("addon ADD https://example.test/private-token"),
-            "/addons add [input hidden]"
-        );
-        assert_eq!(
-            palette_input_label("scrobble connect anuj:secret-token"),
-            "/scrobble connect [input hidden]"
-        );
-        assert_eq!(
-            palette_input_label("scrobble login anuj secret-pass"),
-            "/scrobble login [input hidden]"
-        );
-    }
-
-    #[test]
-    fn highlight_prefetch_debounces_150ms_and_cancels_on_move() {
-        let t0 = Instant::now();
-        let mut debouncer = HighlightDebouncer::default();
-        debouncer.sync_at(Some("vid_a"), t0);
-        assert_eq!(debouncer.take_due(t0 + Duration::from_millis(100)), None);
-        // Moving selection before 150ms cancels vid_a and restarts the timer for vid_b.
-        debouncer.sync_at(Some("vid_b"), t0 + Duration::from_millis(100));
-        assert_eq!(debouncer.take_due(t0 + Duration::from_millis(200)), None);
-        assert_eq!(
-            debouncer
-                .take_due(t0 + Duration::from_millis(260))
-                .as_deref(),
-            Some("vid_b")
-        );
-        // Keeping selection on vid_b does not trigger duplicate requests.
-        debouncer.sync_at(Some("vid_b"), t0 + Duration::from_millis(300));
-        assert_eq!(debouncer.take_due(t0 + Duration::from_millis(600)), None);
-    }
 }

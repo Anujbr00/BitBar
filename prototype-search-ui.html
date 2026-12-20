@@ -1,0 +1,1696 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE — BitBar Search UI (Super+Space inspired)</title>
+<!--
+  THROWAWAY UI PROTOTYPE (do not merge into production).
+  Updated selection:
+    Search Popup  — A (Main Faithful): 560px card with Hero clock/wave + Now Playing + grouped results
+    Mini Player   — B (Music-First):   360px compact card with Now Playing + Up next/recent + Pinned playlists
+  Shared additions:
+    - BitBar logo mark replaces the old Ryoku 力 mark in the top bar and search row
+    - Speaker/music icon next to Add to playlist; hover shows the volume slider
+  Switch surfaces via ?surface=search|mini, bottom switcher bar, or Left/Right arrow keys.
+  Search states: Rest / Search / "/" commands / Ctrl+K actions. Themes: Dark / Glass / Light.
+-->
+<style>
+  :root {
+    --font-ui: "Space Grotesk", "Inter", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
+
+    /* Lithic Dark (Ryoku Main fallback tokens) */
+    --backdrop-top: #1a1714;
+    --backdrop-bot: #0c0a08;
+    --scrim: rgba(0, 0, 0, 0.35);
+    --card: #16110b;
+    --card-alpha: 0.96;
+    --drawer: #1c160f;
+    --tile: #211a12;
+    --ink: #f3ede1;
+    --ink-dim: rgba(243, 237, 225, 0.72);
+    --ink-faint: rgba(243, 237, 225, 0.48);
+    --hair: rgba(243, 237, 225, 0.13);
+    --line: rgba(243, 237, 225, 0.18);
+    --line-strong: rgba(236, 226, 205, 0.40);
+    --sheen: rgba(243, 237, 225, 0.08);
+    --accent: #e2342a;
+    --accent-lit: #f05a4d;
+    --accent-bg: rgba(226, 52, 42, 0.15);
+    --row-hover: rgba(243, 237, 225, 0.05);
+    --bone: #f3ede1;
+    --ink-on-bone: #16110b;
+    --sun: #ffc777;
+    --moon: #7aa2f7;
+    --blur: 0px;
+    --radius: 16px;
+    --radius-card: 12px;
+    --radius-row: 9px;
+    --radius-chip: 6px;
+    --shadow: 0 28px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--line);
+  }
+
+  [data-theme="glass"] {
+    --card: rgba(24, 20, 18, 0.56);
+    --drawer: rgba(255, 255, 255, 0.06);
+    --tile: rgba(255, 255, 255, 0.08);
+    --hair: rgba(255, 255, 255, 0.14);
+    --line: rgba(255, 255, 255, 0.22);
+    --line-strong: rgba(255, 255, 255, 0.44);
+    --sheen: rgba(255, 255, 255, 0.24);
+    --accent: #ff6b4a;
+    --accent-lit: #ff8a6b;
+    --accent-bg: rgba(255, 107, 74, 0.22);
+    --row-hover: rgba(255, 255, 255, 0.08);
+    --blur: 22px;
+    --shadow: 0 30px 90px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255,255,255,0.22), 0 0 0 1px var(--line);
+  }
+
+  [data-theme="light"] {
+    --scrim: rgba(20, 16, 12, 0.16);
+    --card: #f5f0e6;
+    --drawer: #ece5d8;
+    --tile: #e2d9c8;
+    --ink: #1a1510;
+    --ink-dim: rgba(26, 21, 16, 0.70);
+    --ink-faint: rgba(26, 21, 16, 0.48);
+    --hair: rgba(26, 21, 16, 0.12);
+    --line: rgba(26, 21, 16, 0.18);
+    --line-strong: rgba(26, 21, 16, 0.42);
+    --sheen: rgba(255, 255, 255, 0.75);
+    --accent: #c92d24;
+    --accent-lit: #b02018;
+    --accent-bg: rgba(201, 45, 36, 0.12);
+    --row-hover: rgba(26, 21, 16, 0.05);
+    --bone: #1a1510;
+    --ink-on-bone: #f5f0e6;
+    --shadow: 0 24px 64px rgba(24, 18, 12, 0.24), 0 0 0 1px var(--line);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    font-family: var(--font-ui);
+    color: var(--ink);
+    background: #0d0b09;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Fake desktop wallpaper backdrop so glass/frost & scrim read accurately */
+  .desktop {
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 65% 55% at 18% 22%, rgba(226, 52, 42, 0.34), transparent 62%),
+      radial-gradient(ellipse 55% 60% at 84% 78%, rgba(217, 164, 65, 0.24), transparent 60%),
+      radial-gradient(ellipse 45% 45% at 72% 18%, rgba(122, 162, 247, 0.20), transparent 58%),
+      linear-gradient(155deg, #211812 0%, #120e0b 48%, #0a0807 100%);
+  }
+  [data-theme="light"] .desktop {
+    background:
+      radial-gradient(ellipse 60% 55% at 18% 20%, rgba(226, 90, 62, 0.22), transparent 60%),
+      radial-gradient(ellipse 55% 55% at 82% 80%, rgba(217, 164, 65, 0.28), transparent 60%),
+      linear-gradient(155deg, #d8cfc0 0%, #c8beb0 50%, #b8aea0 100%);
+  }
+  .desktop::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px);
+    background-size: 48px 48px;
+    pointer-events: none;
+  }
+
+  /* Fake top bar for desktop context */
+  .topbar {
+    position: fixed;
+    top: 8px;
+    left: 16px;
+    right: 16px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: rgba(243,237,225,0.65);
+    pointer-events: none;
+    z-index: 1;
+  }
+  [data-theme="light"] .topbar { color: rgba(26,21,16,0.65); }
+
+  .scrim {
+    position: fixed;
+    inset: 0;
+    background: var(--scrim);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    z-index: 2;
+  }
+
+  /* Launcher shell anchored near top so typing grows downward */
+  .stage {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: clamp(56px, 14vh, 148px);
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .card {
+    pointer-events: auto;
+    position: relative;
+    width: 560px;
+    max-width: calc(100vw - 32px);
+    background: var(--card);
+    backdrop-filter: blur(var(--blur));
+    -webkit-backdrop-filter: blur(var(--blur));
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 12px 16px 16px;
+    transition: width 200ms cubic-bezier(0.2, 0.8, 0.2, 1), background 180ms ease;
+    overflow: hidden;
+  }
+  .card.wide { width: 720px; }
+  .card.mini {
+    width: 360px;
+    padding: 12px;
+  }
+  .mini-head {
+    height: 34px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 2px 6px;
+  }
+  .mini-head .brand-mark {
+    width: 22px;
+    height: 22px;
+  }
+  .mini-wordmark {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.1px;
+  }
+  .mini-tag {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 8px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+  .card.mini .np-card {
+    height: 128px;
+    gap: 10px;
+    padding: 10px;
+  }
+  .card.mini .np-cover {
+    width: 86px;
+    height: 86px;
+    font-size: 9px;
+  }
+  .card.mini .np-title { font-size: 14px; }
+  .card.mini .np-artist { font-size: 11px; }
+  .card.mini .np-controls { gap: 4px; }
+  .card.mini .t-btn {
+    width: 24px;
+    height: 24px;
+    font-size: 11px;
+  }
+  .card.mini .t-btn.play {
+    width: 29px;
+    height: 24px;
+    font-size: 10px;
+  }
+  .card.mini .np-time {
+    font-size: 9px;
+    margin-left: 2px;
+  }
+  .card.mini .np-meta { gap: 2px; }
+  .card.mini .np-eyebrow {
+    gap: 4px;
+    font-size: 7px;
+    letter-spacing: 0.45px;
+  }
+  .card.mini .np-eyebrow > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .card.mini .quality-pill {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 1px 4px;
+    font-size: 7.5px;
+  }
+  .card.mini .section-head { margin-top: 8px; }
+  .card.mini .row { padding: 0 6px; gap: 8px; }
+  .card.mini .row-art { width: 24px; height: 24px; font-size: 9px; }
+  .card.mini .row-title { font-size: 12px; }
+  .card.mini .row-sub { font-size: 10px; }
+  .card.mini .pill-row { padding: 4px 0 0; }
+  .card.mini .pill { padding: 5px 8px; font-size: 10px; }
+
+  /* Subtle top sheen */
+  .card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: var(--radius);
+    right: var(--radius);
+    height: 1px;
+    background: var(--sheen);
+    pointer-events: none;
+  }
+
+  /* Search Row — matches variants/main/SearchRow.qml */
+  .search-row {
+    height: 46px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 2px;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    color: var(--ink);
+    flex-shrink: 0;
+  }
+  .brand-mark .bitbar-logo {
+    width: 22px;
+    height: 22px;
+    display: block;
+  }
+  .volume-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .volume-btn {
+    position: relative;
+    z-index: 2;
+  }
+  .volume-btn svg { width: 14px; height: 14px; display: block; }
+  .volume-pop {
+    position: absolute;
+    left: 50%;
+    bottom: 100%;
+    transform: translate(-50%, 2px);
+    width: 152px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--drawer);
+    border: 1px solid var(--line-strong);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 120ms ease, transform 120ms ease, visibility 120ms ease;
+    z-index: 20;
+  }
+  .volume-wrap:hover .volume-pop,
+  .volume-wrap:focus-within .volume-pop {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translate(-50%, 0);
+  }
+  .volume-pop .vol-label {
+    font-family: var(--font-mono);
+    font-size: 8px;
+    letter-spacing: 0.8px;
+    color: var(--ink-faint);
+  }
+  .volume-pop .vol-value {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    min-width: 28px;
+    text-align: right;
+    color: var(--ink-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .vol-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    height: 16px;
+    background: transparent;
+    cursor: pointer;
+    --vol: 72%;
+  }
+  .vol-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(
+      90deg,
+      var(--accent-lit) 0 var(--vol),
+      var(--hair) var(--vol) 100%
+    );
+  }
+  .vol-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--hair);
+  }
+  .vol-slider::-moz-range-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--accent-lit);
+  }
+  .vol-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border-radius: 50%;
+    background: var(--bone);
+    border: 2px solid var(--accent-lit);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+  .vol-slider::-moz-range-thumb {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--bone);
+    border: 2px solid var(--accent-lit);
+  }
+  .topbar-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .topbar-brand svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+  .eq-bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 16px;
+  }
+  .eq-bars i {
+    display: block;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent-lit);
+    animation: eq 1.1s ease-in-out infinite alternate;
+  }
+  .eq-bars i:nth-child(1) { height: 7px; animation-delay: 0s; }
+  .eq-bars i:nth-child(2) { height: 14px; animation-delay: 0.22s; }
+  .eq-bars i:nth-child(3) { height: 10px; animation-delay: 0.44s; }
+  .eq-bars i:nth-child(4) { height: 13px; animation-delay: 0.12s; }
+  .eq-bars.paused i { animation-play-state: paused; height: 4px !important; opacity: 0.55; }
+  @keyframes eq { from { transform: scaleY(0.45); } to { transform: scaleY(1); } }
+
+  .search-input {
+    flex: 1;
+    min-width: 0;
+    background: none;
+    border: none;
+    outline: none;
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 14px;
+    font-weight: 500;
+    caret-color: var(--accent-lit);
+  }
+  .search-input::placeholder { color: var(--ink-faint); font-weight: 400; }
+
+  .mode-chip {
+    height: 20px;
+    padding: 0 8px;
+    border-radius: var(--radius-chip);
+    background: var(--accent-bg);
+    border: 1px solid var(--line-strong);
+    color: var(--accent-lit);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .counter {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-faint);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .icon-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    border: none;
+    background: transparent;
+    color: var(--ink-faint);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 120ms ease, color 120ms ease;
+    font-family: var(--font-ui);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .icon-btn:hover, .icon-btn.active {
+    background: var(--accent-bg);
+    color: var(--accent-lit);
+  }
+  .grid-icon {
+    display: grid;
+    grid-template-columns: repeat(3, 3.5px);
+    gap: 2.5px;
+  }
+  .grid-icon span {
+    width: 3.5px;
+    height: 3.5px;
+    border-radius: 1px;
+    background: currentColor;
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--hair);
+    margin: 4px 0 10px;
+  }
+
+  /* Rest Dashboard (Variant A) */
+  .hero {
+    position: relative;
+    height: 106px;
+    border-radius: var(--radius-card);
+    background: var(--drawer);
+    border: 1px solid var(--hair);
+    overflow: hidden;
+    display: flex;
+    justify-content: space-between;
+    padding: 15px 16px;
+    margin-bottom: 10px;
+  }
+  .hero::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(255, 199, 119, 0.20), transparent 55%),
+      radial-gradient(circle at 82% 18%, rgba(226, 52, 42, 0.16), transparent 50%),
+      linear-gradient(125deg, rgba(243,237,225,0.06), transparent 55%);
+    pointer-events: none;
+  }
+  .hero::after {
+    content: "";
+    position: absolute;
+    top: 0; left: 12px; right: 12px; height: 1px;
+    background: var(--sheen);
+  }
+  .hero-left, .hero-right { position: relative; z-index: 2; }
+  .hero-right { text-align: right; display: flex; flex-direction: column; justify-content: space-between; }
+  .greeting {
+    font-size: 11px;
+    color: var(--ink-dim);
+    margin-bottom: 2px;
+  }
+  .clock {
+    font-size: 36px;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -1px;
+    font-variant-numeric: tabular-nums;
+  }
+  .clock .colon { color: var(--sun); animation: breathe 2.4s ease-in-out infinite; }
+  @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.32; } }
+  .weather-top {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .weather-sub { font-size: 11px; color: var(--ink-dim); }
+  .date-line { font-family: var(--font-mono); font-size: 10px; color: var(--ink-faint); }
+  .hero canvas {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    width: 100%; height: 42px;
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  /* Now Playing Card (Variants A & B) */
+  .np-card {
+    position: relative;
+    height: 142px;
+    border-radius: var(--radius-row);
+    background: var(--drawer);
+    border: 1px solid var(--hair);
+    overflow: hidden;
+    display: flex;
+    gap: 14px;
+    padding: 12px;
+  }
+  .np-bleed {
+    position: absolute;
+    inset: -16px;
+    background:
+      radial-gradient(circle at 22% 40%, #c93d2e 0%, transparent 55%),
+      radial-gradient(circle at 75% 65%, #3d3560 0%, transparent 55%);
+    filter: blur(28px);
+    opacity: 0.42;
+    pointer-events: none;
+  }
+  .np-veil {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, rgba(22,17,11,0.55), rgba(22,17,11,0.82));
+    pointer-events: none;
+  }
+  [data-theme="light"] .np-veil {
+    background: linear-gradient(90deg, rgba(236,229,216,0.50), rgba(236,229,216,0.84));
+  }
+  .np-cover {
+    position: relative;
+    z-index: 1;
+    width: 116px;
+    height: 116px;
+    border-radius: 8px;
+    flex-shrink: 0;
+    overflow: hidden;
+    background: linear-gradient(135deg, #2a1014 0%, #c92f29 52%, #1d1633 100%);
+    box-shadow: 0 8px 20px rgba(0,0,0,0.35);
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: rgba(255,255,255,0.8);
+    letter-spacing: 2px;
+  }
+  .np-meta {
+    position: relative;
+    z-index: 1;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .np-eyebrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+  .quality-pill {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--accent-bg);
+    border: 1px solid var(--line);
+    color: var(--accent-lit);
+    font-size: 9px;
+  }
+  .np-title {
+    font-size: 17px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .np-artist {
+    font-size: 12px;
+    color: var(--ink-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .np-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .t-btn {
+    width: 28px; height: 28px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-dim);
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+    font-size: 13px;
+    transition: all 120ms ease;
+  }
+  .t-btn:hover { background: var(--row-hover); color: var(--ink); }
+  .t-btn.play {
+    width: 32px; height: 32px;
+    background: var(--bone);
+    color: var(--ink-on-bone);
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .t-btn.play:hover { opacity: 0.92; }
+  .np-time {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .wave-seek {
+    width: 100%;
+    height: 16px;
+    display: block;
+    cursor: pointer;
+  }
+
+  /* Quick section + pills (Variant B) */
+  .section-head {
+    height: 20px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    margin-top: 8px;
+    margin-bottom: 2px;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+  .section-head::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--hair);
+  }
+  .pill-row {
+    display: flex;
+    gap: 6px;
+    padding: 4px 2px 0;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+  .pill {
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--drawer);
+    border: 1px solid var(--hair);
+    color: var(--ink-dim);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+  .pill:hover { border-color: var(--line-strong); color: var(--ink); background: var(--row-hover); }
+
+  /* Result list (Variants A & B) */
+  .rows { display: flex; flex-direction: column; gap: 2px; }
+  .row {
+    height: 42px;
+    border-radius: var(--radius-row);
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 0 10px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 90ms ease, border-color 90ms ease;
+  }
+  .row:hover { background: var(--row-hover); }
+  .row.selected {
+    background: var(--accent-bg);
+    border-color: var(--line-strong);
+  }
+  .row-idx {
+    width: 18px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-faint);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .row-art {
+    width: 26px; height: 26px;
+    border-radius: 6px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: rgba(255,255,255,0.88);
+    font-weight: 600;
+  }
+  .row-text { flex: 1; min-width: 0; }
+  .row-title {
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row-title mark {
+    background: none;
+    color: var(--accent-lit);
+    font-weight: 600;
+  }
+  .row-sub {
+    font-size: 11px;
+    color: var(--ink-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-faint);
+  }
+  .row-verb {
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--bone);
+    color: var(--ink-on-bone);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+  }
+
+  /* Variant C Split Layout */
+  .tabs {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .tab {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--ink-faint);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+  .tab:hover { background: var(--row-hover); color: var(--ink-dim); }
+  .tab.active { background: var(--bone); color: var(--ink-on-bone); font-weight: 600; }
+
+  .split {
+    display: grid;
+    grid-template-columns: 58% 1fr;
+    gap: 14px;
+    min-height: 290px;
+  }
+  .split-left {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-right: 4px;
+  }
+  .split .row.selected {
+    background: var(--bone);
+    border-color: var(--bone);
+    color: var(--ink-on-bone);
+  }
+  .split .row.selected .row-idx,
+  .split .row.selected .row-sub,
+  .split .row.selected .row-meta {
+    color: var(--ink-on-bone);
+    opacity: 0.72;
+  }
+  .split .row.selected .row-title mark { color: var(--accent); }
+  .split-right {
+    border-left: 1px solid var(--hair);
+    padding-left: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .lead-art {
+    width: 100%;
+    height: 112px;
+    border-radius: 8px;
+    display: flex;
+    align-items: flex-end;
+    padding: 10px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 1px;
+    color: rgba(255,255,255,0.88);
+    text-transform: uppercase;
+  }
+  .lead-title { font-size: 15px; font-weight: 600; }
+  .lead-sub { font-size: 12px; color: var(--ink-dim); margin-top: 2px; }
+  .lead-actions { display: flex; flex-direction: column; gap: 2px; margin-top: auto; }
+  .lead-action {
+    height: 30px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--ink-dim);
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    font-family: var(--font-ui);
+    text-align: left;
+  }
+  .lead-action:hover { background: var(--row-hover); color: var(--ink); }
+  .lead-action.primary { background: var(--drawer); border: 1px solid var(--hair); color: var(--ink); }
+  .lead-action .num {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-faint);
+  }
+  .lead-action .key {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid var(--line);
+    color: var(--ink-faint);
+  }
+
+  /* Grid view (Playlists) */
+  .pl-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    padding: 4px 0;
+  }
+  .pl-tile {
+    background: var(--drawer);
+    border: 1px solid var(--hair);
+    border-radius: 10px;
+    padding: 12px;
+    cursor: pointer;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  .pl-tile:hover { border-color: var(--line-strong); background: var(--row-hover); }
+  .pl-swatch {
+    width: 100%; height: 48px; border-radius: 6px; margin-bottom: 8px;
+  }
+  .pl-name { font-size: 12px; font-weight: 600; }
+  .pl-count { font-family: var(--font-mono); font-size: 10px; color: var(--ink-faint); margin-top: 2px; }
+
+  /* Help sheet */
+  .help-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 16px;
+    padding: 6px 4px;
+    font-size: 12px;
+  }
+  .help-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--hair);
+  }
+  .help-item span:last-child { color: var(--ink-dim); }
+  .kcap {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    color: var(--ink);
+  }
+
+  /* Ctrl+K Actions Popover */
+  .actions-popover {
+    position: absolute;
+    right: 16px;
+    bottom: 42px;
+    width: 220px;
+    background: var(--drawer);
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    padding: 6px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    z-index: 10;
+  }
+  .actions-popover h4 {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    padding: 4px 8px 6px;
+  }
+  .actions-popover button {
+    width: 100%;
+    height: 30px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 8px;
+    cursor: pointer;
+  }
+  .actions-popover button:hover, .actions-popover button.active {
+    background: var(--accent-bg);
+    color: var(--accent-lit);
+  }
+
+  /* Footer hint line */
+  .footer {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--hair);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--ink-faint);
+    gap: 10px;
+  }
+  .hints { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; overflow: hidden; }
+  .hint { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .hint kbd {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid var(--line);
+    color: var(--ink-dim);
+  }
+  .footer-count {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  /* Floating prototype switcher bar (clearly separate from the UI under review) */
+  .proto-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 999px;
+    background: #111318;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
+    color: #f4f4f5;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .proto-btn {
+    height: 26px;
+    min-width: 26px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.06);
+    color: #e4e4e7;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 11px;
+  }
+  .proto-btn:hover { background: rgba(255, 255, 255, 0.14); }
+  .proto-btn.on { background: #a3e635; color: #09090b; border-color: #a3e635; font-weight: 700; }
+  .proto-sep { width: 1px; height: 16px; background: rgba(255, 255, 255, 0.16); }
+  .proto-label { padding: 0 6px; font-weight: 600; color: #fafafa; }
+  .proto-tag {
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+    font-size: 9px;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+  }
+  .toast {
+    position: fixed;
+    top: 48px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: #111318;
+    border: 1px solid rgba(255,255,255,0.18);
+    color: #f4f4f5;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    z-index: 60;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms ease;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body data-theme="dark">
+  <div class="desktop"></div>
+  <div class="topbar">
+    <span class="topbar-brand">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="21" height="21" rx="6" stroke="currentColor" stroke-width="1.8"/>
+        <rect x="6.2" y="12.4" width="2.6" height="5.4" rx="1.3" fill="var(--accent-lit)"/>
+        <rect x="10.7" y="6.2" width="2.6" height="11.6" rx="1.3" fill="var(--accent-lit)"/>
+        <rect x="15.2" y="9.6" width="2.6" height="8.2" rx="1.3" fill="var(--accent-lit)"/>
+      </svg>
+      <span>BitBar  1  2  3  4</span>
+    </span>
+    <span>Kavinsky — Nightcall  ·  FLAC 16/44</span>
+    <span>16:12</span>
+  </div>
+  <div class="scrim"></div>
+  <div class="toast" id="toast"></div>
+
+  <div class="stage">
+    <div class="card" id="card"></div>
+  </div>
+
+  <!-- Throwaway prototype switcher bar -->
+  <div class="proto-bar" role="region" aria-label="Prototype switcher">
+    <span class="proto-tag">Prototype</span>
+    <button class="proto-btn" data-surface="search" title="Search popup — Variant A Main Faithful">Search · A</button>
+    <button class="proto-btn" data-surface="mini" title="Mini player — Variant B Music-First">Mini · B</button>
+    <span class="proto-sep"></span>
+    <button class="proto-btn" data-view="rest">Rest</button>
+    <button class="proto-btn" data-view="search">Search</button>
+    <button class="proto-btn" data-view="slash">/</button>
+    <button class="proto-btn" data-view="actions">Ctrl+K</button>
+    <span class="proto-sep"></span>
+    <button class="proto-btn" data-theme-btn="dark">Dark</button>
+    <button class="proto-btn" data-theme-btn="glass">Glass</button>
+    <button class="proto-btn" data-theme-btn="light">Light</button>
+  </div>
+
+<script>
+const SURFACES = [
+  { id: "search", name: "Search Popup · A (Main Faithful)" },
+  { id: "mini", name: "Mini Player · B (Music-First)" },
+];
+
+const TRACKS = [
+  { title: "Nightcall", artist: "Kavinsky", album: "OutRun", dur: "4:18", q: "FLAC", grad: "linear-gradient(135deg,#2a1014,#c92f29 52%,#1d1633)", mono: "NC" },
+  { title: "Midnight City", artist: "M83", album: "Hurry Up, We're Dreaming", dur: "4:03", q: "FLAC", grad: "linear-gradient(135deg,#1d1b4b,#7c3aed 55%,#ec4899)", mono: "MC" },
+  { title: "Starboy (feat. Daft Punk)", artist: "The Weeknd", album: "Starboy", dur: "3:50", q: "FLAC", grad: "linear-gradient(135deg,#450a0a,#dc2626 55%,#f59e0b)", mono: "SB" },
+  { title: "Blinding Lights", artist: "The Weeknd", album: "After Hours", dur: "3:22", q: "AAC", grad: "linear-gradient(135deg,#171717,#b91c1c 58%,#f97316)", mono: "BL" },
+  { title: "Save Your Tears", artist: "The Weeknd", album: "After Hours", dur: "3:36", q: "AAC", grad: "linear-gradient(135deg,#0f172a,#334155 50%,#e11d48)", mono: "SY" },
+  { title: "Resonance", artist: "HOME", album: "Odyssey", dur: "3:32", q: "OPUS", grad: "linear-gradient(135deg,#0c4a6e,#7e22ce 55%,#fb923c)", mono: "RS" },
+  { title: "Instant Crush", artist: "Daft Punk, Julian Casablancas", album: "RAM", dur: "5:37", q: "FLAC", grad: "linear-gradient(135deg,#1c1917,#a16207 52%,#44403c)", mono: "IC" },
+];
+
+const PLAYLISTS = [
+  { name: "Night Drive", count: "24 tracks", grad: "linear-gradient(135deg,#1f1014,#b82924)" },
+  { name: "Synth Favorites", count: "41 tracks", grad: "linear-gradient(135deg,#1e1b4b,#6d28d9)" },
+  { name: "Focus FLAC", count: "18 tracks", grad: "linear-gradient(135deg,#123524,#1f7a5c)" },
+  { name: "Late Coding", count: "32 tracks", grad: "linear-gradient(135deg,#172554,#0ea5e9)" },
+  { name: "Gym Hits", count: "27 tracks", grad: "linear-gradient(135deg,#431407,#ea580c)" },
+  { name: "Saved Liked", count: "112 tracks", grad: "linear-gradient(135deg,#27272a,#71717a)" },
+];
+
+const COMMANDS = [
+  { title: "/theme", sub: "Switch between dark, light and liquid glass", badge: "glass" },
+  { title: "/quality", sub: "Choose audio quality (auto / high / low)", badge: "auto" },
+  { title: "/eq", sub: "Open 5-band equalizer presets", badge: "flat" },
+  { title: "/playlist", sub: "Manage local and account playlists", badge: "6 saved" },
+  { title: "/scrobble", sub: "Resonance now-playing & scrobbling", badge: "on" },
+  { title: "/update", sub: "Check GitHub for BitBar updates", badge: "v0.1.12" },
+];
+
+const ROW_ACTIONS = [
+  { label: "Play now", key: "Enter" },
+  { label: "Play next", key: "Shift+↵" },
+  { label: "Add to queue", key: "Q" },
+  { label: "Add to playlist…", key: "P" },
+];
+
+const params = new URLSearchParams(location.search);
+const requestedSurface = params.get("surface") || (params.get("variant") === "mini" || params.get("variant") === "B" ? "mini" : "search");
+const state = {
+  surface: SURFACES.some(s => s.id === requestedSurface) ? requestedSurface : "search",
+  theme: "dark",
+  query: "",
+  selected: 0,
+  playing: true,
+  progress: 0.36,
+  volume: 72,
+  gridOpen: false,
+  helpOpen: false,
+  actionsOpen: false,
+};
+
+const card = document.getElementById("card");
+const toastEl = document.getElementById("toast");
+let toastTimer = null;
+
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1300);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function logoMarkup() {
+  return `<svg class="bitbar-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <rect x="1.5" y="1.5" width="21" height="21" rx="6" stroke="currentColor" stroke-width="1.8"/>
+    <rect x="6.2" y="12.4" width="2.6" height="5.4" rx="1.3" fill="var(--accent-lit)"/>
+    <rect x="10.7" y="6.2" width="2.6" height="11.6" rx="1.3" fill="var(--accent-lit)"/>
+    <rect x="15.2" y="9.6" width="2.6" height="8.2" rx="1.3" fill="var(--accent-lit)"/>
+  </svg>`;
+}
+
+function volumeControlMarkup() {
+  const v = state.volume;
+  const label = v === 0 ? "Muted" : `Volume ${v}%`;
+  return `
+    <div class="volume-wrap" title="${label}">
+      <button class="t-btn volume-btn" id="volumeBtn" type="button" aria-label="${label}" title="${label}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 9.5h3.1L11.4 6v12l-4.3-3.5H4z"/>
+          <path class="vol-wave" d="M15.2 9.2a3.9 3.9 0 0 1 0 5.6" opacity="${v > 0 ? "1" : ".25"}"/>
+          <path class="vol-wave" d="M17.8 6.6a7.6 7.6 0 0 1 0 10.8" opacity="${v > 0 ? ".65" : ".2"}"/>
+        </svg>
+      </button>
+      <div class="volume-pop" role="group" aria-label="Volume control">
+        <span class="vol-label">VOL</span>
+        <input class="vol-slider" id="volumeSlider" type="range" min="0" max="100" value="${v}" style="--vol:${v}%" aria-label="Volume">
+        <span class="vol-value" id="volumeValue">${v}%</span>
+      </div>
+    </div>
+  `;
+}
+
+function highlight(text, q) {
+  const clean = escapeHtml(text);
+  const needle = q.trim().replace(/^\//, "");
+  if (!needle) return clean;
+  const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx < 0) return clean;
+  return escapeHtml(text.slice(0, idx)) + "<mark>" + escapeHtml(text.slice(idx, idx + needle.length)) + "</mark>" + escapeHtml(text.slice(idx + needle.length));
+}
+
+function getItems() {
+  const q = state.query.trim();
+  const isSlash = q.startsWith("/");
+  if (isSlash) {
+    const f = q.toLowerCase();
+    return {
+      mode: "COMMANDS",
+      groups: [{
+        label: "Commands",
+        items: COMMANDS.filter(c => c.title.toLowerCase().includes(f) || c.sub.toLowerCase().includes(f))
+          .map(c => ({ kind: "command", title: c.title, sub: c.sub, badge: c.badge, grad: "linear-gradient(135deg,#2a2119,#443628)", mono: ">" }))
+      }]
+    };
+  }
+  const f = q.toLowerCase();
+  const songs = TRACKS.filter(t => !f || t.title.toLowerCase().includes(f) || t.artist.toLowerCase().includes(f) || t.album.toLowerCase().includes(f))
+    .map(t => ({ kind: "song", ...t, sub: `${t.artist} · ${t.album}` }));
+  const pls = PLAYLISTS.filter(p => !f || p.name.toLowerCase().includes(f))
+    .slice(0, 2)
+    .map(p => ({ kind: "playlist", title: p.name, sub: p.count, badge: "LIST", grad: p.grad, mono: "≡" }));
+  const groups = [];
+  if (songs.length) groups.push({ label: q ? "Songs" : "Up next & recent", items: q ? songs.slice(0, 5) : songs.slice(0, 3) });
+  if (q && pls.length) groups.push({ label: "Playlists", items: pls });
+  return { mode: q ? "SONGS" : "", groups };
+}
+
+function flatItems(data) {
+  return data.groups.flatMap(g => g.items);
+}
+
+function renderSearchRow(modeLabel, count, total) {
+  return `
+    <div class="search-row">
+      <div class="brand-mark" title="BitBar">${logoMarkup()}</div>
+      <input class="search-input" id="searchInput" type="text"
+        placeholder="Search music, type / for commands"
+        value="${escapeHtml(state.query)}" autocomplete="off" spellcheck="false" />
+      ${modeLabel ? `<span class="mode-chip">${modeLabel}</span>` : ""}
+      <span class="counter">${state.query ? `${count} / ${total}` : ""}</span>
+      <button class="icon-btn ${state.helpOpen ? "active" : ""}" id="helpBtn" title="Shortcuts & help (?)">?</button>
+      <button class="icon-btn ${state.gridOpen ? "active" : ""}" id="gridBtn" title="Playlists grid">
+        <span class="grid-icon">${"<span></span>".repeat(9)}</span>
+      </button>
+    </div>
+    <div class="divider"></div>
+  `;
+}
+
+function renderHero() {
+  return `
+    <div class="hero">
+      <canvas id="horizonCanvas" width="528" height="42"></canvas>
+      <div class="hero-left">
+        <div class="greeting">Good afternoon</div>
+        <div class="clock">16<span class="colon">:</span>12</div>
+      </div>
+      <div class="hero-right">
+        <div>
+          <div class="weather-top"><span>☀</span><span>26°</span></div>
+          <div class="weather-sub">Clear · BitBar Ready</div>
+        </div>
+        <div class="date-line">Sun, Dec 20 · v0.1.12</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderNowPlaying() {
+  const cur = TRACKS[0];
+  return `
+    <div class="np-card">
+      <div class="np-bleed"></div>
+      <div class="np-veil"></div>
+      <div class="np-cover">${cur.mono} · ART</div>
+      <div class="np-meta">
+        <div>
+          <div class="np-eyebrow">
+            <span>${state.playing ? "NOW PLAYING" : "PAUSED"} · NULLBEAT</span>
+            <span class="quality-pill">${cur.q} 16/44</span>
+          </div>
+          <div class="np-title">${cur.title}</div>
+          <div class="np-artist">${cur.artist} — ${cur.album}</div>
+        </div>
+        <div>
+          <canvas class="wave-seek" id="seekCanvas" width="380" height="16"></canvas>
+          <div class="np-controls">
+            <button class="t-btn" data-act="Prev track" title="Prev">⏮</button>
+            <button class="t-btn play" id="playToggle" title="Play/Pause">${state.playing ? "❚❚" : "▶"}</button>
+            <button class="t-btn" data-act="Next track" title="Next">⏭</button>
+            <button class="t-btn" data-act="Added to playlist" title="Add to playlist">＋</button>
+            ${volumeControlMarkup()}
+            <span class="np-time">1:32 / ${cur.dur}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderRows(groups, numbered) {
+  let idx = 0;
+  return groups.map(g => `
+    ${g.label ? `<div class="section-head">${g.label}</div>` : ""}
+    <div class="rows">
+      ${g.items.map(it => {
+        const i = idx++;
+        const sel = i === state.selected;
+        return `
+          <div class="row ${sel ? "selected" : ""}" data-row="${i}">
+            ${numbered ? `<span class="row-idx">${String(i + 1).padStart(2, "0")}</span>` : ""}
+            <div class="row-art" style="background:${it.grad}">${it.mono}</div>
+            <div class="row-text">
+              <div class="row-title">${highlight(it.title, state.query)}</div>
+              <div class="row-sub">${escapeHtml(it.sub)}</div>
+            </div>
+            <div class="row-meta">
+              ${it.q ? `<span>${it.q}</span>` : ""}
+              ${it.dur ? `<span>${it.dur}</span>` : (it.badge ? `<span>${it.badge}</span>` : "")}
+              ${sel && !numbered ? `<span class="row-verb">${it.kind === "command" ? "Run" : "Play"}</span>` : ""}
+            </div>
+          </div>`;
+      }).join("")}
+    </div>
+  `).join("");
+}
+
+function renderGrid() {
+  return `
+    <div class="section-head">Playlists</div>
+    <div class="pl-grid">
+      ${PLAYLISTS.map(p => `
+        <div class="pl-tile" data-act="Opened playlist: ${p.name}">
+          <div class="pl-swatch" style="background:${p.grad}"></div>
+          <div class="pl-name">${p.name}</div>
+          <div class="pl-count">${p.count}</div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+function renderHelp() {
+  const entries = [
+    ["Enter", "Play selected / run"],
+    ["Ctrl+K", "Track actions menu"],
+    ["/", "Slash command palette"],
+    ["Tab", "Switch pane / accept"],
+    ["↑ / ↓", "Move selection"],
+    ["Esc", "Back / close popup"],
+  ];
+  return `
+    <div class="section-head">Keyboard shortcuts</div>
+    <div class="help-grid">
+      ${entries.map(([k, v]) => `<div class="help-item"><span class="kcap">${k}</span><span>${v}</span></div>`).join("")}
+    </div>
+  `;
+}
+
+function renderActionsPopover(item) {
+  if (!state.actionsOpen || !item) return "";
+  return `
+    <div class="actions-popover">
+      <h4>Actions · ${escapeHtml(item.title)}</h4>
+      ${ROW_ACTIONS.map((a, i) => `
+        <button class="${i === 0 ? "active" : ""}" data-act="${a.label}: ${item.title}">
+          <span>${a.label}</span>
+          <span class="kcap">${a.key}</span>
+        </button>`).join("")}
+    </div>
+  `;
+}
+
+function render() {
+  const inputWasFocused = document.activeElement?.id === "searchInput";
+  const caret = document.activeElement?.selectionStart ?? state.query.length;
+
+  const isMini = state.surface === "mini";
+  card.classList.toggle("mini", isMini);
+  document.body.dataset.theme = state.theme;
+
+  const data = getItems();
+  const items = flatItems(data);
+  if (state.selected >= items.length) state.selected = Math.max(0, items.length - 1);
+
+  const isRest = !state.query.trim() && !state.gridOpen && !state.helpOpen;
+  let body = "";
+
+  if (isMini) {
+    body = `
+      <div class="mini-head">
+        <div class="brand-mark" title="BitBar">${logoMarkup()}</div>
+        <span class="mini-wordmark">BitBar</span>
+        <span class="mini-tag">Music-First</span>
+      </div>
+      ${renderNowPlaying()}
+      ${renderRows(data.groups, false)}
+      <div class="section-head">Pinned playlists</div>
+      <div class="pill-row">${PLAYLISTS.slice(0, 4).map(p => `<button class="pill" data-act="Playlist: ${p.name}">${p.name}</button>`).join("")}</div>
+    `;
+  } else {
+    if (state.helpOpen) {
+      body = renderHelp();
+    } else if (state.gridOpen) {
+      body = renderGrid();
+    } else {
+      body = isRest ? renderHero() + renderNowPlaying() : renderRows(data.groups, false);
+    }
+  }
+
+  const footer = `
+    <div class="footer">
+      <div class="hints">
+        <span class="hint"><kbd>Enter</kbd> Play</span>
+        <span class="hint"><kbd>Ctrl+K</kbd> Actions</span>
+        <span class="hint"><kbd>/</kbd> Commands</span>
+        <span class="hint"><kbd>Esc</kbd> Close</span>
+      </div>
+      <span class="footer-count">${items.length} results</span>
+    </div>
+  `;
+
+  card.innerHTML = isMini
+    ? body
+    : renderSearchRow(data.mode, items.length, TRACKS.length)
+      + body
+      + renderActionsPopover(items[state.selected])
+      + footer;
+
+  // Bind controls
+  const input = document.getElementById("searchInput");
+  if (input) {
+    input.addEventListener("input", e => {
+      state.query = e.target.value;
+      state.gridOpen = false;
+      state.helpOpen = false;
+      state.actionsOpen = false;
+      state.selected = 0;
+      render();
+    });
+    input.addEventListener("keydown", e => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.selected = Math.min(Math.max(0, items.length - 1), state.selected + 1);
+        render();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.selected = Math.max(0, state.selected - 1);
+        render();
+      } else if (e.key === "Enter" && items[state.selected]) {
+        toast(`Playing ${items[state.selected].title}`);
+      } else if (e.key === "Escape") {
+        if (state.actionsOpen) state.actionsOpen = false;
+        else if (state.helpOpen) state.helpOpen = false;
+        else if (state.gridOpen) state.gridOpen = false;
+        else state.query = "";
+        render();
+      } else if (e.key === "k" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        state.actionsOpen = !state.actionsOpen;
+        render();
+      }
+    });
+    if (inputWasFocused) {
+      input.focus();
+      input.setSelectionRange(caret, caret);
+    }
+  }
+
+  document.getElementById("helpBtn")?.addEventListener("click", () => {
+    state.helpOpen = !state.helpOpen;
+    state.gridOpen = false;
+    state.actionsOpen = false;
+    render();
+  });
+  document.getElementById("gridBtn")?.addEventListener("click", () => {
+    state.gridOpen = !state.gridOpen;
+    state.helpOpen = false;
+    state.actionsOpen = false;
+    state.query = "";
+    render();
+  });
+  document.getElementById("playToggle")?.addEventListener("click", () => {
+    state.playing = !state.playing;
+    toast(state.playing ? "Resumed playback" : "Paused playback");
+    render();
+  });
+
+  const slider = document.getElementById("volumeSlider");
+  if (slider) {
+    slider.addEventListener("input", e => {
+      const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+      state.volume = v;
+      e.target.style.setProperty("--vol", `${v}%`);
+      const valueEl = document.getElementById("volumeValue");
+      if (valueEl) valueEl.textContent = `${v}%`;
+      const wrap = e.target.closest(".volume-wrap");
+      const btn = wrap?.querySelector("#volumeBtn");
+      const label = v === 0 ? "Muted" : `Volume ${v}%`;
+      if (wrap) wrap.title = label;
+      if (btn) {
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+        const waves = btn.querySelectorAll(".vol-wave");
+        waves.forEach((wave, i) => {
+          wave.setAttribute("opacity", v > 0 ? (i === 0 ? "1" : "0.65") : (i === 0 ? "0.25" : "0.2"));
+        });
+      }
+    });
+  }
+
+  card.querySelectorAll("[data-row]").forEach(el => {
+    el.addEventListener("mouseenter", () => {
+      const idx = Number(el.dataset.row);
+      if (idx !== state.selected) { state.selected = idx; render(); }
+    });
+    el.addEventListener("click", () => {
+      const it = items[Number(el.dataset.row)];
+      if (it) toast(it.kind === "command" ? `Ran ${it.title}` : `Playing ${it.title}`);
+    });
+  });
+  card.querySelectorAll("[data-act]").forEach(el => {
+    el.addEventListener("click", () => { toast(el.dataset.act); state.actionsOpen = false; render(); });
+  });
+
+  // Update switcher bar
+  document.querySelectorAll("[data-surface]").forEach(b => b.classList.toggle("on", b.dataset.surface === state.surface));
+  document.querySelectorAll("[data-theme-btn]").forEach(b => b.classList.toggle("on", b.dataset.themeBtn === state.theme));
+  document.querySelectorAll("[data-view]").forEach(b => {
+    const active = !isMini && (
+      (b.dataset.view === "rest" && isRest) ||
+      (b.dataset.view === "search" && state.query === "night") ||
+      (b.dataset.view === "slash" && state.query === "/") ||
+      (b.dataset.view === "actions" && state.actionsOpen)
+    );
+    b.classList.toggle("on", active);
+    b.style.opacity = isMini ? "0.38" : "";
+  });
+
+  drawCanvases(performance.now());
+}
+
+function setSurface(id) {
+  const surface = SURFACES.find(s => s.id === id) || SURFACES[0];
+  state.surface = surface.id;
+  state.actionsOpen = false;
+  state.helpOpen = false;
+  state.gridOpen = false;
+  if (surface.id === "mini") state.query = "";
+  state.selected = 0;
+  const url = new URL(location.href);
+  url.searchParams.set("surface", surface.id);
+  url.searchParams.delete("variant");
+  history.replaceState(null, "", url);
+  render();
+}
+
+function cycleSurface(delta) {
+  const i = SURFACES.findIndex(s => s.id === state.surface);
+  setSurface(SURFACES[(i + delta + SURFACES.length) % SURFACES.length].id);
+}
+
+document.querySelectorAll("[data-surface]").forEach(b => b.onclick = () => setSurface(b.dataset.surface));
+document.querySelectorAll("[data-theme-btn]").forEach(b => b.onclick = () => { state.theme = b.dataset.themeBtn; render(); });
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => {
+  state.surface = "search";
+  state.gridOpen = false;
+  state.helpOpen = false;
+  state.actionsOpen = false;
+  if (b.dataset.view === "rest") state.query = "";
+  else if (b.dataset.view === "search") state.query = "night";
+  else if (b.dataset.view === "slash") state.query = "/";
+  else if (b.dataset.view === "actions") { if (!state.query) state.query = "the"; state.actionsOpen = true; }
+  state.selected = 0;
+  const url = new URL(location.href);
+  url.searchParams.set("surface", "search");
+  url.searchParams.delete("variant");
+  history.replaceState(null, "", url);
+  render();
+});
+
+window.addEventListener("keydown", e => {
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (e.key === "ArrowLeft") cycleSurface(-1);
+  if (e.key === "ArrowRight") cycleSurface(1);
+});
+
+/* Animated horizon wave + wavy seekbar */
+function drawCanvases(ts) {
+  const hc = document.getElementById("horizonCanvas");
+  if (hc) {
+    const ctx = hc.getContext("2d");
+    const w = hc.width, h = hc.height, frac = 0.67, phase = ts / 900;
+    const base = h * 0.66, amp = 4.8;
+    const ridge = x => base + amp * Math.sin((x / w) * Math.PI * 3 + phase) + amp * 0.4 * Math.sin((x / w) * Math.PI * 7 - phase * 0.7);
+    ctx.clearRect(0, 0, w, h);
+    const nx = w * frac;
+
+    const gA = ctx.createLinearGradient(0, base - amp * 2, 0, h);
+    gA.addColorStop(0, "rgba(255,199,119,0)");
+    gA.addColorStop(1, "rgba(255,199,119,0.34)");
+    ctx.beginPath(); ctx.moveTo(0, h);
+    for (let x = 0; x <= nx; x += 4) ctx.lineTo(x, ridge(x));
+    ctx.lineTo(nx, h); ctx.closePath(); ctx.fillStyle = gA; ctx.fill();
+
+    const gF = ctx.createLinearGradient(0, base - amp * 2, 0, h);
+    gF.addColorStop(0, "rgba(243,237,225,0)");
+    gF.addColorStop(1, "rgba(243,237,225,0.14)");
+    ctx.beginPath(); ctx.moveTo(nx, h);
+    for (let x = nx; x <= w; x += 4) ctx.lineTo(x, ridge(x));
+    ctx.lineTo(w, h); ctx.closePath(); ctx.fillStyle = gF; ctx.fill();
+
+    ctx.lineWidth = 2; ctx.lineCap = "round";
+    ctx.strokeStyle = "rgba(255,199,119,0.92)";
+    ctx.beginPath(); for (let x = 0; x <= nx; x += 4) x === 0 ? ctx.moveTo(x, ridge(x)) : ctx.lineTo(x, ridge(x)); ctx.stroke();
+    ctx.strokeStyle = "rgba(243,237,225,0.35)";
+    ctx.beginPath(); for (let x = nx; x <= w; x += 4) x === nx ? ctx.moveTo(x, ridge(x)) : ctx.lineTo(x, ridge(x)); ctx.stroke();
+
+    const sy = ridge(nx);
+    const glow = ctx.createRadialGradient(nx, sy, 0, nx, sy, 14);
+    glow.addColorStop(0, "rgba(255,199,119,0.55)");
+    glow.addColorStop(1, "rgba(255,199,119,0)");
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(nx, sy, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffc777"; ctx.beginPath(); ctx.arc(nx, sy, 5, 0, Math.PI * 2); ctx.fill();
+  }
+
+  const sc = document.getElementById("seekCanvas");
+  if (sc) {
+    const ctx = sc.getContext("2d");
+    const w = sc.width, h = sc.height, mid = h / 2, nx = w * state.progress;
+    const amp = state.playing ? 2.6 : 0, phase = ts / 240;
+    const yAt = x => mid + amp * Math.sin(x * 0.14 - phase);
+    ctx.clearRect(0, 0, w, h);
+    ctx.lineWidth = 2.2; ctx.lineCap = "round";
+    ctx.strokeStyle = state.theme === "light" ? "#c92d24" : "#f05a4d";
+    ctx.beginPath(); for (let x = 0; x <= nx; x += 3) x === 0 ? ctx.moveTo(x, yAt(x)) : ctx.lineTo(x, yAt(x)); ctx.stroke();
+    ctx.strokeStyle = state.theme === "light" ? "rgba(26,21,16,0.22)" : "rgba(243,237,225,0.25)";
+    ctx.beginPath(); ctx.moveTo(nx, mid); ctx.lineTo(w, mid); ctx.stroke();
+    ctx.fillStyle = state.theme === "light" ? "#1a1510" : "#f3ede1";
+    ctx.beginPath(); ctx.arc(nx, yAt(nx), 4.2, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function tick(ts) {
+  drawCanvases(ts);
+  requestAnimationFrame(tick);
+}
+render();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

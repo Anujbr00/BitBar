@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::{local_time_parts, greeting_for_hour};
+use super::layout::MINI_RADIUS;
 
 fn format_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -7,10 +9,7 @@ fn format_mb(bytes: u64) -> String {
 impl PopupCore {
     #[allow(dead_code)]
     pub fn has_active_scroll(&self) -> bool {
-        self.search_scroll.animating()
-            || self.command_scroll.animating()
-            || self.mini_playlist_scroll.animating()
-            || self.mini_queue_scroll.animating()
+        self.search_scroll.animating() || self.command_scroll.animating()
     }
 
     pub fn step_animations(&mut self) -> bool {
@@ -18,9 +17,7 @@ impl PopupCore {
         self.last_anim_tick = Instant::now();
         let a = self.search_scroll.step(dt);
         let b = self.command_scroll.step(dt);
-        let c = self.mini_playlist_scroll.step(dt);
-        let d = self.mini_queue_scroll.step(dt);
-        a || b || c || d
+        a || b
     }
 
     pub fn paint(&self, canvas: &mut [u8], buffer_width: u32, buffer_height: u32, scale_120: u32) {
@@ -50,16 +47,6 @@ impl PopupCore {
         };
         let accent = ui::accent_from_cover(cover.as_deref());
         let theme = Theme::from_name(&self.settings.theme, accent);
-        let tracks = if self.mode == PopupMode::Search && !self.command_palette {
-            self.visible_search_tracks()
-        } else {
-            Vec::new()
-        };
-        let ghost = if self.mode == PopupMode::Search && !self.command_palette {
-            self.ghost_suffix()
-        } else {
-            None
-        };
         let show_strip = self.mode == PopupMode::Search && self.has_update_strip();
 
         let frame = FrameMetrics {
@@ -75,30 +62,21 @@ impl PopupCore {
                 .mini_added_flash
                 .as_ref()
                 .and_then(|(m, t)| (t.elapsed() < Duration::from_secs(3)).then_some(m.as_str()));
+            let playing_cover = self
+                .status
+                .as_ref()
+                .and_then(|s| s.track.as_ref())
+                .and_then(|t| cached_cover(&t.thumbnail))
+                .or_else(|| cover.clone());
             render_mini(
                 &mut cv,
                 frame,
                 &self.font,
                 &self.mono_font,
                 &theme,
-                MiniRender {
-                    status: self.status.as_ref(),
-                    cover: cover.as_ref(),
-                    disc_angle: self.disc_angle,
-                    drag_target: self.drag_target,
-                    drag_value: self.drag_value,
-                    hover: self.mini_hover,
-                    hover_row: self.mini_hover_row,
-                    hover_plus: self.mini_hover_plus,
-                    message: flash_msg.unwrap_or(&self.message),
-                    panel: self.mini_panel,
-                    pipeline_stage: self.mini_pipeline_stage,
-                    playlists: &self.mini_playlists,
-                    account_playlists: &self.mini_account_playlists,
-                    playlist_scroll_px: self.mini_playlist_scroll.current,
-                    queue_scroll_px: self.mini_queue_scroll.current,
-                    new_playlist_input: self.mini_new_playlist.as_deref(),
-                },
+                self,
+                playing_cover.as_ref(),
+                flash_msg.unwrap_or(&self.message),
             );
         } else if self.command_palette {
             render_commands(
@@ -124,27 +102,21 @@ impl PopupCore {
                 },
             );
         } else {
-            render(
+            let playing_cover = self
+                .status
+                .as_ref()
+                .and_then(|s| s.track.as_ref())
+                .and_then(|t| cached_cover(&t.thumbnail));
+            render_search(
                 &mut cv,
                 frame,
                 &self.font,
                 &self.mono_font,
                 &theme,
-                SearchRender {
-                    query: &self.query,
-                    ghost: ghost.as_deref(),
-                    tracks: &tracks,
-                    selected: self.selected,
-                    scroll_px: self.search_scroll.current,
-                    hover_row: self.search_hover_row,
-                    strip_hover: self.search_strip_hover,
-                    message: &self.message,
-                    available_update: show_strip
-                        .then_some(self.available_update.as_ref())
-                        .flatten(),
-                    update_state: show_strip.then_some(self.update_state.as_ref()).flatten(),
-                    cover_bg: cover.as_deref(),
-                },
+                self,
+                cover.as_deref(),
+                playing_cover.as_ref(),
+                show_strip,
             );
         }
     }
@@ -260,120 +232,578 @@ fn draw_scrollbar(
     cv.fill_rounded(bar_x, thumb_y, bar_w, thumb_h, 1, thumb_color);
 }
 
-struct SearchRender<'a> {
-    query: &'a str,
-    ghost: Option<&'a str>,
-    tracks: &'a [Track],
-    selected: usize,
-    scroll_px: f64,
-    hover_row: Option<usize>,
-    strip_hover: Option<StripHit>,
-    message: &'a str,
-    available_update: Option<&'a ReleaseInfo>,
-    update_state: Option<&'a UpdateUiState>,
-    cover_bg: Option<&'a [u8]>,
+fn draw_section_head(
+    cv: &mut Canvas<'_>,
+    mono_font: &Font,
+    theme: &Theme,
+    x: i32,
+    right: i32,
+    y: i32,
+    label: &str,
+    scale: f32,
+    px: &dyn Fn(i32) -> i32,
+) {
+    let upper = label.to_ascii_uppercase();
+    let size = 8.5 * scale;
+    let tw = text_width(mono_font, &upper, size).ceil() as i32;
+    cv.draw_text(
+        mono_font,
+        &upper,
+        (px(x), px(y + 13)),
+        size,
+        theme.text_muted,
+        tw + 8,
+    );
+    let line_x = px(x) + tw + px(10);
+    let line_w = (px(right) - line_x).max(0);
+    if line_w > 0 {
+        cv.fill_rect(line_x, px(y + 9), line_w, px(1).max(1), theme.border);
+    }
 }
 
-fn render(
+#[allow(clippy::too_many_arguments)]
+fn draw_now_playing(
+    cv: &mut Canvas<'_>,
+    geom: &NowPlayingGeometry,
+    theme: &Theme,
+    ui_font: &Font,
+    mono_font: &Font,
+    scale: f32,
+    core: &PopupCore,
+    playing_cover: Option<&Vec<u8>>,
+) {
+    let px = |value: i32| (value as f32 * scale).round() as i32;
+    let status = core.status.as_ref();
+    let track = status.and_then(|s| s.track.as_ref());
+    let card = geom.card;
+    cv.fill_rounded(
+        px(card.x),
+        px(card.y),
+        px(card.w),
+        px(card.h),
+        px(10),
+        theme.drawer,
+    );
+    cv.stroke_rounded(
+        (px(card.x), px(card.y), px(card.w), px(card.h)),
+        px(10),
+        px(1).max(1),
+        theme.border,
+    );
+
+    let cover = geom.cover;
+    cv.fill_rounded(
+        px(cover.x),
+        px(cover.y),
+        px(cover.w),
+        px(cover.h),
+        px(8),
+        theme.elevated,
+    );
+    if let Some(bytes) = playing_cover {
+        cv.draw_cover(
+            (px(cover.x), px(cover.y)),
+            px(cover.w),
+            px(8),
+            255,
+            bytes.as_slice(),
+        );
+    } else {
+        let init = initials(track.map(|t| t.title.as_str()).unwrap_or("BitBar"));
+        let size = 16.0 * scale;
+        let tw = text_width(mono_font, &init, size).ceil() as i32;
+        cv.draw_text(
+            mono_font,
+            &init,
+            (
+                px(cover.x) + (px(cover.w) - tw) / 2,
+                px(cover.y + cover.h / 2 + 6),
+            ),
+            size,
+            theme.text_muted,
+            tw + 4,
+        );
+    }
+
+    let playing = status.is_some_and(|s| s.playing && !s.paused);
+    let eyebrow = if playing {
+        "NOW PLAYING"
+    } else if track.is_some() {
+        "PAUSED"
+    } else {
+        "IDLE"
+    };
+    let meta_w = px(geom.meta_right - geom.meta_x);
+    cv.draw_text(
+        mono_font,
+        eyebrow,
+        (px(geom.meta_x), px(geom.eyebrow_baseline)),
+        8.5 * scale,
+        theme.text_muted,
+        (meta_w - px(64)).max(0),
+    );
+
+    let quality = status.map(|s| s.quality.as_str()).unwrap_or("");
+    let qlabel = if quality.is_empty() {
+        "AUTO".to_string()
+    } else {
+        quality.to_ascii_uppercase()
+    };
+    let qsize = 8.0 * scale;
+    let qtw = text_width(mono_font, &qlabel, qsize).ceil() as i32;
+    let qw = qtw + px(12);
+    let qh = px(geom.quality_h);
+    let qx = px(geom.meta_right) - qw;
+    let qy = px(geom.quality_top);
+    cv.fill_rounded(qx, qy, qw, qh, px(4), theme.accent_bg);
+    cv.stroke_rounded((qx, qy, qw, qh), px(4), px(1).max(1), theme.border);
+    cv.draw_text(
+        mono_font,
+        &qlabel,
+        (qx + px(6), qy + qh - px(4)),
+        qsize,
+        theme.accent_lit,
+        qtw + 4,
+    );
+
+    let title = track
+        .map(|t| t.title.as_str())
+        .unwrap_or("Nothing playing");
+    cv.draw_text_ellipsis(
+        ui_font,
+        title,
+        (px(geom.meta_x), px(geom.title_baseline)),
+        geom.title_size * scale,
+        theme.text,
+        meta_w,
+    );
+    let artist_line = match track {
+        Some(t) if !t.album.is_empty() => format!("{} — {}", t.artist, t.album),
+        Some(t) => t.artist.clone(),
+        None => "Search to play music".to_string(),
+    };
+    cv.draw_text_ellipsis(
+        ui_font,
+        &artist_line,
+        (px(geom.meta_x), px(geom.artist_baseline)),
+        geom.artist_size * scale,
+        theme.text_dim,
+        meta_w,
+    );
+
+    let duration = status.map(|s| s.duration).unwrap_or(0.0).max(0.0);
+    let pos = if core.drag_target == Some(MiniDrag::Scrub) {
+        core.drag_value
+    } else {
+        status.map(|s| s.position).unwrap_or(0.0).max(0.0)
+    };
+    let ratio = if duration > 0.0 {
+        ((pos / duration).clamp(0.0, 1.0)) as f32
+    } else {
+        0.0
+    };
+    let seek = geom.seek;
+    cv.draw_wave_seek(
+        px(seek.x),
+        px(seek.y),
+        px(seek.w),
+        px(seek.h),
+        ratio,
+        playing,
+        core.disc_angle,
+        theme.accent_lit,
+        theme.border_strong,
+        theme.text,
+        scale,
+    );
+
+    let time_label = format!("{} / {}", format_clock(pos), format_clock(duration));
+    let tsize = 9.5 * scale;
+    let tw = text_width(mono_font, &time_label, tsize).ceil() as i32;
+    cv.draw_text(
+        mono_font,
+        &time_label,
+        (px(geom.meta_right) - tw, px(geom.time_baseline)),
+        tsize,
+        theme.text_muted,
+        tw + 4,
+    );
+
+    let hover = if core.mode == PopupMode::Mini {
+        core.mini_hover
+    } else {
+        match core.search_hover {
+            Some(SearchHover::Transport(button)) => Some(button),
+            _ => None,
+        }
+    };
+    let volume_open = core.volume_pop_open();
+    let play_icon = if playing { Icon::Pause } else { Icon::Play };
+    let icon_base = match geom.style {
+        NowPlayingStyle::Search => 16,
+        NowPlayingStyle::Mini => 12,
+    };
+    for button in [
+        TransportButton::Prev,
+        TransportButton::Toggle,
+        TransportButton::Next,
+        TransportButton::Add,
+        TransportButton::Volume,
+    ] {
+        let r = geom.transport_rect(button);
+        let hovered = hover == Some(button);
+        let active = button == TransportButton::Volume && volume_open;
+        let is_play = button == TransportButton::Toggle;
+        if is_play {
+            cv.fill_rounded(
+                px(r.x),
+                px(r.y),
+                px(r.w),
+                px(r.h),
+                px(8),
+                theme.text,
+            );
+        } else if hovered || active {
+            cv.fill_rounded(
+                px(r.x),
+                px(r.y),
+                px(r.w),
+                px(r.h),
+                px(6),
+                theme.hover,
+            );
+        }
+        let icon = match button {
+            TransportButton::Prev => Icon::Previous,
+            TransportButton::Toggle => play_icon,
+            TransportButton::Next => Icon::Next,
+            TransportButton::Add => Icon::Plus,
+            TransportButton::Volume => Icon::Volume,
+        };
+        let col = if is_play {
+            theme.accent_on
+        } else if hovered || active {
+            theme.text
+        } else {
+            theme.text_dim
+        };
+        let draw_sz = if is_play {
+            px(if geom.style == NowPlayingStyle::Search { 13 } else { 10 })
+        } else {
+            px(icon_base)
+        };
+        cv.draw_icon(
+            px(r.x) + (px(r.w) - draw_sz) / 2,
+            px(r.y) + (px(r.h) - draw_sz) / 2,
+            draw_sz,
+            icon,
+            col,
+        );
+    }
+
+    if volume_open {
+        draw_volume_pop(cv, geom, theme, mono_font, scale, core.volume_slider_value());
+    }
+}
+
+fn draw_volume_pop(
+    cv: &mut Canvas<'_>,
+    geom: &NowPlayingGeometry,
+    theme: &Theme,
+    mono_font: &Font,
+    scale: f32,
+    value: f64,
+) {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    let pop = geom.volume_pop;
+    cv.fill_rounded(
+        px(pop.x),
+        px(pop.y),
+        px(pop.w),
+        px(pop.h),
+        px(9),
+        theme.drawer,
+    );
+    cv.stroke_rounded(
+        (px(pop.x), px(pop.y), px(pop.w), px(pop.h)),
+        px(9),
+        px(1).max(1),
+        theme.border_strong,
+    );
+    cv.draw_text(
+        mono_font,
+        "VOL",
+        (px(pop.x + 10), px(pop.y + 21)),
+        8.0 * scale,
+        theme.text_muted,
+        px(24),
+    );
+    let slider = geom.volume_slider;
+    let mid = px(slider.y + slider.h / 2);
+    let th = px(4).max(2);
+    cv.fill_rounded(px(slider.x), mid - th / 2, px(slider.w), th, px(2), theme.border_strong);
+    let ratio = (value.clamp(0.0, 100.0) / 100.0) as f32;
+    let fillw = (px(slider.w) as f32 * ratio).round() as i32;
+    if fillw > 0 {
+        cv.fill_rounded(
+            px(slider.x),
+            mid - th / 2,
+            fillw,
+            th,
+            px(2),
+            theme.accent_lit,
+        );
+    }
+    let thumb_r = px(5).max(2);
+    let tx = px(slider.x) + fillw;
+    cv.fill_rounded(
+        tx - thumb_r,
+        mid - thumb_r,
+        thumb_r * 2,
+        thumb_r * 2,
+        thumb_r,
+        theme.text,
+    );
+    let label = format!("{:.0}%", value.clamp(0.0, 100.0));
+    let lw = text_width(mono_font, &label, 9.0 * scale).ceil() as i32;
+    cv.draw_text(
+        mono_font,
+        &label,
+        (px(pop.right() - 8) - lw, px(pop.y + 21)),
+        9.0 * scale,
+        theme.text_dim,
+        lw + 4,
+    );
+}
+
+fn draw_picker_popup(
+    cv: &mut Canvas<'_>,
+    pop: Rect,
+    playlists: &[playlist::Playlist],
+    theme: &Theme,
+    ui_font: &Font,
+    mono_font: &Font,
+    scale: f32,
+) {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    cv.fill_rounded(
+        px(pop.x),
+        px(pop.y),
+        px(pop.w),
+        px(pop.h),
+        px(9),
+        theme.drawer,
+    );
+    cv.stroke_rounded(
+        (px(pop.x), px(pop.y), px(pop.w), px(pop.h)),
+        px(9),
+        px(1).max(1),
+        theme.border_strong,
+    );
+    cv.draw_text(
+        mono_font,
+        "ADD TO PLAYLIST",
+        (px(pop.x + 10), px(pop.y + 16)),
+        8.0 * scale,
+        theme.text_muted,
+        px(pop.w - 20),
+    );
+    for (index, item) in playlists.iter().take(SEARCH_PICKER_MAX_ROWS).enumerate() {
+        let row = search_picker_row_rect(pop, index);
+        cv.fill_rounded(
+            px(row.x),
+            px(row.y),
+            px(row.w),
+            px(row.h),
+            px(5),
+            theme.elevated,
+        );
+        cv.draw_text_ellipsis(
+            ui_font,
+            &item.name,
+            (px(row.x + 8), px(row.y + 17)),
+            11.0 * scale,
+            theme.text,
+            px(row.w - 16),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_search(
     cv: &mut Canvas<'_>,
     frame: FrameMetrics,
     ui_font: &Font,
     mono_font: &Font,
     theme: &Theme,
-    app: SearchRender<'_>,
+    core: &PopupCore,
+    cover_bg: Option<&[u8]>,
+    playing_cover: Option<&Vec<u8>>,
+    show_strip: bool,
 ) {
-    let SearchRender {
-        query,
-        ghost,
-        tracks,
-        selected,
-        scroll_px,
-        hover_row,
-        strip_hover,
-        message,
-        available_update,
-        update_state,
-        cover_bg,
-    } = app;
-    let width = frame.buffer_width as usize;
     let scale = frame.scale();
     let px = |value: i32| frame.px(value);
     let bw = px(1).max(1);
-    let logical_width = frame.logical_width;
-    let _ = frame.logical_height;
+    let logical_width = frame.logical_width as i32;
 
     cv.draw_panel_frame(px(POPUP_RADIUS), bw, theme, cover_bg);
 
-    let hints: &[(&str, &str)] = &[
-        ("tab", "accept"),
-        ("enter", "play"),
-        ("/", "commands"),
-        ("esc", "close"),
-    ];
-    let rule_x = draw_field_hints(
-        cv,
-        mono_font,
-        theme,
-        px(logical_width as i32 - 12),
-        px(1),
+    // Header: logo, search field, "?" help, and playlists grid.
+    let logo = search_logo_rect();
+    cv.draw_bitbar_logo(
+        px(logo.x),
+        px(logo.y),
+        px(logo.w),
+        theme.text,
+        theme.accent_lit,
         scale,
-        hints,
     );
-    let field_max_w = (rule_x - px(24)).max(px(40));
-    let query_size = 14.0 * scale;
-    let baseline = px(29);
+    let grid_rect = search_grid_button_rect();
+    let help_rect = search_help_button_rect();
+    let hover_help = matches!(core.search_hover, Some(SearchHover::Help));
+    let hover_grid = matches!(core.search_hover, Some(SearchHover::Grid));
+    for (rect, hovered, active) in [
+        (help_rect, hover_help, core.search_help_open),
+        (grid_rect, hover_grid, core.search_grid_open),
+    ] {
+        if active {
+            cv.fill_rounded(
+                px(rect.x),
+                px(rect.y),
+                px(rect.w),
+                px(rect.h),
+                px(7),
+                theme.accent_bg,
+            );
+        } else if hovered {
+            cv.fill_rounded(
+                px(rect.x),
+                px(rect.y),
+                px(rect.w),
+                px(rect.h),
+                px(7),
+                theme.hover,
+            );
+        }
+    }
+    let btn_col = |active: bool, hovered: bool| {
+        if active || hovered {
+            theme.accent_lit
+        } else {
+            theme.text_muted
+        }
+    };
+    let q_size = 14.0 * scale;
+    let q_mark = "?";
+    let qw = text_width(ui_font, q_mark, 13.0 * scale).ceil() as i32;
+    cv.draw_text(
+        ui_font,
+        q_mark,
+        (
+            px(help_rect.x) + (px(help_rect.w) - qw) / 2,
+            px(help_rect.y + help_rect.h / 2 + 5),
+        ),
+        13.0 * scale,
+        btn_col(core.search_help_open, hover_help),
+        qw + 4,
+    );
+    cv.draw_grid_icon(
+        px(grid_rect.x) + px(10),
+        px(grid_rect.y) + px(10),
+        px(11),
+        btn_col(core.search_grid_open, hover_grid),
+        scale,
+    );
+
+    let input_left = logo.right() + 10;
+    let input_right = help_rect.x - 8;
+    let baseline = px(SEARCH_HEADER_TOP + 29);
+    let query = core.query.as_str();
+    let total_results = core.visible_search_count();
+    let counter_text = if query.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", total_results, total_results)
+    };
+    let csize = 9.5 * scale;
+    let counter_w = if counter_text.is_empty() {
+        0
+    } else {
+        text_width(mono_font, &counter_text, csize).ceil() as i32 + px(10)
+    };
+    let field_max_w = (px(input_right) - px(input_left) - counter_w).max(px(40));
     let caret_w = (1.5 * scale).ceil().max(1.0) as i32;
     if query.is_empty() {
-        cv.fill_rect(px(12), px(16), caret_w, px(16), theme.accent);
+        cv.fill_rect(px(input_left), px(SEARCH_HEADER_TOP + 16), caret_w, px(16), theme.accent_lit);
         cv.draw_text(
             ui_font,
-            "Search songs",
-            (px(12) + caret_w + px(1), baseline),
-            query_size,
+            "Search music, type / for commands",
+            (px(input_left) + caret_w + px(2), baseline),
+            q_size,
             theme.text_muted,
-            field_max_w - caret_w - px(2),
+            field_max_w,
         );
     } else {
-        let q_w = text_width(ui_font, query, query_size).ceil() as i32;
+        let q_w = text_width(ui_font, query, q_size).ceil() as i32;
         cv.draw_text(
             ui_font,
             query,
-            (px(12), baseline),
-            query_size,
+            (px(input_left), baseline),
+            q_size,
             theme.text,
             field_max_w,
         );
         if q_w < field_max_w - px(6) {
-            let caret_x = px(12) + q_w + px(2);
-            cv.fill_rect(caret_x, px(16), caret_w, px(16), theme.accent);
-            if let Some(suffix) = ghost {
+            let caret_x = px(input_left) + q_w + px(2);
+            cv.fill_rect(caret_x, px(SEARCH_HEADER_TOP + 16), caret_w, px(16), theme.accent_lit);
+            if let Some(suffix) = core.ghost_suffix() {
                 let ghost_x = caret_x + caret_w + px(1);
-                let ghost_budget = field_max_w - (ghost_x - px(12));
+                let ghost_budget = px(input_left) + field_max_w - ghost_x;
                 if ghost_budget > px(8) {
                     cv.draw_text(
                         ui_font,
-                        suffix,
+                        &suffix,
                         (ghost_x, baseline),
-                        query_size,
+                        q_size,
                         theme.ghost_text(),
                         ghost_budget,
                     );
                 }
             }
         }
+        if !counter_text.is_empty() {
+            cv.draw_text(
+                mono_font,
+                &counter_text,
+                (px(input_right) - counter_w + px(6), baseline - px(1)),
+                csize,
+                theme.text_muted,
+                counter_w,
+            );
+        }
     }
+    cv.fill_rect(
+        px(SEARCH_PAD_X),
+        px(SEARCH_DIVIDER_Y),
+        px(logical_width - 2 * SEARCH_PAD_X),
+        bw,
+        theme.border,
+    );
 
-    let mut cur_y = 1 + INPUT_HEIGHT as i32;
-    let show_strip = update_state.is_some() || available_update.is_some();
+    // Update strip.
     if show_strip {
+        let strip_top = SEARCH_DIVIDER_Y + 1;
+        let available_update = core.available_update.as_ref();
+        let update_state = core.update_state.as_ref();
+        let strip_hover = core.search_strip_hover;
         cv.fill_rect(
             bw,
-            px(cur_y),
-            px(logical_width as i32) - bw * 2,
+            px(strip_top),
+            px(logical_width) - bw * 2,
             bw,
             theme.border,
         );
-        let strip_base = px(cur_y + 20);
+        let strip_base = px(strip_top + 20);
         let ready = update_state.and_then(|s| s.ready_exe.as_ref()).is_some();
         let err_msg = update_state.and_then(|s| s.error.as_deref());
         let downloading =
@@ -385,45 +815,18 @@ fn render(
                 (px(12), strip_base),
                 11.5 * scale,
                 theme.error,
-                px(logical_width as i32 - 60),
+                px(logical_width - 60),
             );
         } else if ready {
             let tag = update_state.map(|s| s.ready_tag.as_str()).unwrap_or("");
-            let prefix = "Updated to";
-            cv.draw_text(
+            let line = format!("Updated to {tag} · restart to apply");
+            cv.draw_text_ellipsis(
                 ui_font,
-                prefix,
-                (px(12), strip_base),
-                12.0 * scale,
+                &line,
+                (px(SEARCH_PAD_X), strip_base),
+                11.5 * scale,
                 theme.text_dim,
-                px(80),
-            );
-            let pw = text_width(ui_font, prefix, 12.0 * scale).ceil() as i32;
-            cv.draw_text(
-                mono_font,
-                tag,
-                (px(12) + pw + px(8), strip_base),
-                11.0 * scale,
-                theme.text,
-                px(80),
-            );
-            let tw = text_width(mono_font, tag, 11.0 * scale).ceil() as i32;
-            let dot_x = px(12) + pw + px(8) + tw + px(8);
-            cv.draw_text(
-                ui_font,
-                "·",
-                (dot_x, strip_base),
-                12.0 * scale,
-                theme.text_muted,
-                px(12),
-            );
-            cv.draw_text(
-                ui_font,
-                "restart to apply",
-                (dot_x + px(14), strip_base),
-                12.0 * scale,
-                theme.text_dim,
-                px(140),
+                px(logical_width - 60),
             );
         } else if downloading {
             let st = update_state.unwrap();
@@ -436,45 +839,26 @@ fn render(
             cv.draw_text_ellipsis(
                 ui_font,
                 &line,
-                (px(12), strip_base),
-                12.0 * scale,
+                (px(SEARCH_PAD_X), strip_base),
+                11.5 * scale,
                 theme.text_dim,
-                px(logical_width as i32 - 60),
+                px(logical_width - 60),
             );
         } else if let Some(info) = available_update {
-            let prefix = "Update available";
-            cv.draw_text(
+            let line = format!("Update available · {}", info.tag);
+            cv.draw_text_ellipsis(
                 ui_font,
-                prefix,
-                (px(12), strip_base),
-                12.0 * scale,
+                &line,
+                (px(SEARCH_PAD_X), strip_base),
+                11.5 * scale,
                 theme.text_dim,
-                px(120),
-            );
-            let pw = text_width(ui_font, prefix, 12.0 * scale).ceil() as i32;
-            let dot_x = px(12) + pw + px(8);
-            cv.draw_text(
-                ui_font,
-                "·",
-                (dot_x, strip_base),
-                12.0 * scale,
-                theme.text_muted,
-                px(12),
-            );
-            cv.draw_text(
-                mono_font,
-                &info.tag,
-                (dot_x + px(14), strip_base),
-                11.0 * scale,
-                theme.text,
-                px(80),
+                px(logical_width - 60),
             );
         }
-
-        let x_box_x = px(logical_width as i32 - 28);
+        let x_box_x = px(logical_width - 28);
         cv.draw_icon(
             x_box_x + px(3),
-            px(cur_y + 11),
+            px(strip_top + 11),
             px(10),
             Icon::Close,
             theme.text_dim,
@@ -490,7 +874,7 @@ fn render(
             if hovered {
                 cv.fill_rounded(
                     cluster_x,
-                    px(cur_y + 6),
+                    px(strip_top + 6),
                     cluster_w,
                     px(20),
                     px(4),
@@ -506,7 +890,7 @@ fn render(
             cv.draw_text(
                 mono_font,
                 key_label,
-                (cluster_x + px(6), px(cur_y + 19)),
+                (cluster_x + px(6), px(strip_top + 19)),
                 10.0 * scale,
                 k_col,
                 kw + 4,
@@ -514,239 +898,515 @@ fn render(
             cv.draw_text(
                 mono_font,
                 act_label,
-                (cluster_x + px(6) + kw + px(5), px(cur_y + 19)),
+                (cluster_x + px(6) + kw + px(5), px(strip_top + 19)),
                 10.0 * scale,
                 l_col,
                 aw + 4,
             );
         }
-        cur_y += STRIP_HEIGHT as i32;
-    }
-
-    if tracks.is_empty() {
-        if !message.is_empty() && message != "Type a song, artist, or album" {
-            cv.fill_rect(
-                bw,
-                px(cur_y),
-                px(logical_width as i32) - bw * 2,
-                bw,
-                theme.border,
-            );
-            let lower = message.to_ascii_lowercase();
-            let color = if lower.contains("error")
-                || lower.contains("failed")
-                || lower.contains("offline")
-                || lower.contains("no results")
-            {
-                theme.error
-            } else {
-                theme.text_dim
-            };
-            cv.draw_text_ellipsis(
-                ui_font,
-                message,
-                (px(12), px(cur_y + 20)),
-                12.0 * scale,
-                color,
-                px(logical_width as i32 - 24),
-            );
-        }
-        return;
-    }
-
-    cv.fill_rect(
-        bw,
-        px(cur_y),
-        px(logical_width as i32) - bw * 2,
-        bw,
-        theme.border,
-    );
-    cur_y += 1;
-
-    let visible_count = tracks.len().min(VISIBLE_ROWS);
-    let clip_top = px(cur_y);
-    let row_h_px = px(SONG_ROW_HEIGHT as i32);
-    let clip_bottom = clip_top + visible_count as i32 * row_h_px;
-    let scroll_scaled = (scroll_px.max(0.0) * f64::from(scale)).round() as i32;
-
-    {
-        let mut list_cv = cv.clipped(clip_top, clip_bottom);
-        for (track_idx, track) in tracks.iter().enumerate() {
-            let row_y_px = clip_top + track_idx as i32 * row_h_px - scroll_scaled;
-            if row_y_px + row_h_px <= clip_top {
-                continue;
-            }
-            if row_y_px >= clip_bottom {
-                break;
-            }
-            let is_sel = track_idx == selected;
-            let is_hov = hover_row == Some(track_idx);
-            if is_sel {
-                list_cv.fill_rect(
-                    bw,
-                    row_y_px,
-                    px(logical_width as i32) - bw * 2,
-                    row_h_px,
-                    theme.selected,
-                );
-            } else if is_hov {
-                list_cv.fill_rect(
-                    bw,
-                    row_y_px,
-                    px(logical_width as i32) - bw * 2,
-                    row_h_px,
-                    theme.hover,
-                );
-            }
-
-            let art_x = px(12);
-            let art_y = row_y_px + px(6);
-            let art_sz = px(32);
-            list_cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(4), theme.elevated);
-            if let Some(bytes) = cached_cover(&track.thumbnail) {
-                list_cv.draw_cover(
-                    (art_x, art_y),
-                    art_sz,
-                    px(4),
-                    if is_sel { 255 } else { 230 },
-                    &bytes,
-                );
-            } else {
-                list_cv.draw_text(
-                    mono_font,
-                    &initials(&track.title),
-                    (art_x + px(4), art_y + px(21)),
-                    10.0 * scale,
-                    theme.text_muted,
-                    px(24),
-                );
-            }
-            list_cv.stroke_rounded((art_x, art_y, art_sz, art_sz), px(4), bw, theme.border);
-
-            let dur_str = track.display_duration();
-            let dur_w = text_width(mono_font, &dur_str, 11.0 * scale).ceil() as i32;
-            let dur_x = px(logical_width as i32 - 16) - dur_w;
-            list_cv.draw_text(
-                mono_font,
-                &dur_str,
-                (dur_x, row_y_px + px(26)),
-                11.0 * scale,
-                if is_sel {
-                    theme.text_dim
-                } else {
-                    theme.text_muted
-                },
-                dur_w + 4,
-            );
-
-            let meta_x = px(12 + 32 + 10);
-            let meta_max_x = dur_x - px(14);
-            let baseline = row_y_px + px(27);
-            let t_col = if is_sel { theme.text } else { theme.text_dim };
-            let a_col = if is_sel {
-                theme.text_dim
-            } else {
-                theme.text_muted
-            };
-            let mut cursor_x = meta_x;
-            let title_budget = px(230).min((meta_max_x - cursor_x).max(0));
-            let title_w = text_width(ui_font, &track.title, 14.0 * scale).ceil() as i32;
-            list_cv.draw_text_ellipsis(
-                ui_font,
-                &track.title,
-                (cursor_x, baseline),
-                14.0 * scale,
-                t_col,
-                title_budget,
-            );
-            cursor_x += title_w.min(title_budget);
-
-            if !track.artist.is_empty() && cursor_x + px(24) < meta_max_x {
-                list_cv.draw_text(
-                    ui_font,
-                    "·",
-                    (cursor_x + px(6), baseline),
-                    12.0 * scale,
-                    theme.border_strong,
-                    px(12),
-                );
-                cursor_x += px(14);
-                let artist_budget = (meta_max_x - cursor_x).max(0);
-                let artist_w = text_width(ui_font, &track.artist, 12.0 * scale).ceil() as i32;
-                list_cv.draw_text_ellipsis(
-                    ui_font,
-                    &track.artist,
-                    (cursor_x, baseline),
-                    12.0 * scale,
-                    a_col,
-                    artist_budget,
-                );
-                cursor_x += artist_w.min(artist_budget);
-            }
-
-            if !track.album.is_empty() && cursor_x + px(30) < meta_max_x {
-                list_cv.draw_text(
-                    ui_font,
-                    "·",
-                    (cursor_x + px(6), baseline),
-                    12.0 * scale,
-                    theme.border_strong,
-                    px(12),
-                );
-                cursor_x += px(14);
-                let album_budget = (meta_max_x - cursor_x).max(0);
-                list_cv.draw_text_ellipsis(
-                    ui_font,
-                    &track.album,
-                    (cursor_x, baseline),
-                    12.0 * scale,
-                    theme.text_muted,
-                    album_budget,
-                );
-            }
-        }
-    }
-
-    draw_scrollbar(
-        cv,
-        ScrollbarTrack {
-            right_edge_px: px(logical_width as i32),
-            top_px: clip_top,
-            track_h_px: clip_bottom - clip_top,
-            total: tracks.len(),
-            visible: VISIBLE_ROWS,
-            row_h: SONG_ROW_HEIGHT,
-            scroll_px,
-        },
-        theme,
-        scale,
-        theme.text_muted,
-    );
-
-    if tracks.len() > VISIBLE_ROWS {
-        let foot_y = cur_y + VISIBLE_ROWS as i32 * SONG_ROW_HEIGHT as i32;
         cv.fill_rect(
-            bw,
-            px(foot_y),
-            px(logical_width as i32) - bw * 2,
+            px(SEARCH_PAD_X),
+            px(strip_top + STRIP_HEIGHT as i32),
+            px(logical_width - 2 * SEARCH_PAD_X),
             bw,
             theme.border,
         );
-        let first_visible = (scroll_px.max(0.0) / f64::from(SONG_ROW_HEIGHT)).round() as usize;
-        let remaining = tracks.len().saturating_sub(first_visible + VISIBLE_ROWS);
-        let label = if remaining > 0 {
-            format!("{remaining} more")
+    }
+
+    let content_top = core.search_content_top();
+    let content_bottom = core.search_content_bottom();
+    let tracks = core.visible_search_tracks();
+
+    if core.search_help_open {
+        draw_section_head(
+            cv,
+            mono_font,
+            theme,
+            SEARCH_PAD_X + 2,
+            logical_width - SEARCH_PAD_X,
+            (content_top + SEARCH_SECTION_MT) as i32,
+            "Keyboard shortcuts",
+            scale,
+            &px,
+        );
+        let entries = [
+            ("Enter", "Play selected / run"),
+            ("Ctrl+K", "Track actions menu"),
+            ("/", "Slash command palette"),
+            ("Tab", "Accept autocomplete"),
+            ("↑ / ↓", "Move selection"),
+            ("Esc", "Back / close popup"),
+        ];
+        let col_w = (logical_width - 2 * SEARCH_PAD_X - 16) / 2;
+        let rows_top = search_rows_top(content_top);
+        for (i, (key, label)) in entries.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let x = SEARCH_PAD_X + col as i32 * col_w;
+            let y = rows_top + row as i32 * 40;
+            let ksize = 8.5 * scale;
+            let kw = text_width(mono_font, key, ksize).ceil() as i32;
+            let cap_w = (kw + px(12)).max(px(40));
+            cv.fill_rounded(px(x), px(y), cap_w, px(22), px(5), theme.drawer);
+            cv.stroke_rounded(
+                (px(x), px(y), cap_w, px(22)),
+                px(5),
+                bw,
+                theme.border,
+            );
+            cv.draw_text(
+                mono_font,
+                key,
+                (px(x) + (cap_w - kw) / 2, px(y + 15)),
+                ksize,
+                theme.text,
+                kw + 4,
+            );
+            cv.draw_text_ellipsis(
+                ui_font,
+                label,
+                (px(x) + cap_w + px(10), px(y + 16)),
+                11.0 * scale,
+                theme.text_dim,
+                px(col_w) - cap_w - px(20),
+            );
+        }
+    } else if core.search_grid_open {
+        draw_section_head(
+            cv,
+            mono_font,
+            theme,
+            SEARCH_PAD_X + 2,
+            logical_width - SEARCH_PAD_X,
+            (content_top + SEARCH_SECTION_MT) as i32,
+            "Playlists",
+            scale,
+            &px,
+        );
+        if core.search_playlists.is_empty() {
+            cv.draw_text_ellipsis(
+                ui_font,
+                "No saved playlists yet · use /playlist save",
+                (px(SEARCH_PAD_X + 2), px(search_rows_top(content_top) + 20)),
+                11.5 * scale,
+                theme.text_muted,
+                px(logical_width - 2 * SEARCH_PAD_X - 4),
+            );
         } else {
-            format!("{} total", tracks.len())
-        };
-        let lw = text_width(mono_font, &label, 10.0 * scale).ceil() as i32;
+            for (i, item) in core.search_playlists.iter().take(6).enumerate() {
+                let tile = search_grid_tile_rect(content_top, i);
+                let hovered = matches!(core.search_hover, Some(SearchHover::GridTile(t)) if t == i);
+                cv.fill_rounded(
+                    px(tile.x),
+                    px(tile.y),
+                    px(tile.w),
+                    px(tile.h),
+                    px(8),
+                    if hovered { theme.hover } else { theme.drawer },
+                );
+                cv.stroke_rounded(
+                    (px(tile.x), px(tile.y), px(tile.w), px(tile.h)),
+                    px(8),
+                    bw,
+                    if hovered { theme.border_strong } else { theme.border },
+                );
+                cv.fill_rounded(
+                    px(tile.x + 10),
+                    px(tile.y + 10),
+                    px(34),
+                    px(34),
+                    px(7),
+                    theme.accent_bg,
+                );
+                let init = initials(&item.name);
+                cv.draw_text(
+                    mono_font,
+                    &init,
+                    (px(tile.x + 18), px(tile.y + 33)),
+                    12.0 * scale,
+                    theme.accent_lit,
+                    px(26),
+                );
+                cv.draw_text_ellipsis(
+                    ui_font,
+                    &item.name,
+                    (px(tile.x + 10), px(tile.y + 64)),
+                    11.0 * scale,
+                    theme.text,
+                    px(tile.w - 20),
+                );
+                let count_label = format!("{} tracks", item.tracks.len());
+                cv.draw_text(
+                    mono_font,
+                    &count_label,
+                    (px(tile.x + 10), px(tile.y + 82)),
+                    8.5 * scale,
+                    theme.text_muted,
+                    px(tile.w - 20),
+                );
+            }
+        }
+    } else if query.trim().is_empty() {
+        let hero = search_hero_rect(content_top);
+        cv.fill_rounded(
+            px(hero.x),
+            px(hero.y),
+            px(hero.w),
+            px(hero.h),
+            px(10),
+            theme.drawer,
+        );
+        cv.stroke_rounded(
+            (px(hero.x), px(hero.y), px(hero.w), px(hero.h)),
+            px(10),
+            bw,
+            theme.border,
+        );
+        cv.draw_horizon_wave(
+            px(hero.x),
+            px(hero.y + hero.h - 42),
+            px(hero.w),
+            px(42),
+            core.disc_angle,
+            theme,
+            scale,
+        );
+        if let Some(parts) = local_time_parts() {
+            let greeting = greeting_for_hour(parts.hour);
+            cv.draw_text(
+                ui_font,
+                greeting,
+                (px(hero.x + 16), px(hero.y + 26)),
+                11.0 * scale,
+                theme.text_dim,
+                px(hero.w / 2),
+            );
+            let clock = format!("{:02}:{:02}", parts.hour, parts.minute);
+            cv.draw_text(
+                ui_font,
+                &clock,
+                (px(hero.x + 16), px(hero.y + 66)),
+                36.0 * scale,
+                theme.text,
+                px(hero.w / 2),
+            );
+            let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                "Dec",
+            ];
+            let weekday = weekdays.get(parts.weekday).copied().unwrap_or("Sun");
+            let month = months
+                .get((parts.month as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or("Jan");
+            let date = format!(
+                "{weekday}, {month} {} · v{}",
+                parts.day,
+                env!("CARGO_PKG_VERSION")
+            );
+            let dsize = 9.5 * scale;
+            let dw = text_width(mono_font, &date, dsize).ceil() as i32;
+            cv.draw_text(
+                mono_font,
+                &date,
+                (px(hero.right() - 16) - dw, px(hero.bottom() - 14)),
+                dsize,
+                theme.text_muted,
+                dw + 4,
+            );
+        }
+        let geom = now_playing_geometry(NowPlayingStyle::Search, search_np_rect(content_top));
+        draw_now_playing(
+            cv,
+            &geom,
+            theme,
+            ui_font,
+            mono_font,
+            scale,
+            core,
+            playing_cover,
+        );
+    } else {
+        let section = "Songs";
+        draw_section_head(
+            cv,
+            mono_font,
+            theme,
+            SEARCH_PAD_X + 2,
+            logical_width - SEARCH_PAD_X,
+            (content_top + SEARCH_SECTION_MT) as i32,
+            section,
+            scale,
+            &px,
+        );
+        let rows_top = search_rows_top(content_top);
+        if tracks.is_empty() {
+            let msg = if !core.message.is_empty() {
+                core.message.as_str()
+            } else {
+                "No results"
+            };
+            let lower = msg.to_ascii_lowercase();
+            let color = if lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("offline")
+            {
+                theme.error
+            } else {
+                theme.text_muted
+            };
+            cv.draw_text_ellipsis(
+                ui_font,
+                msg,
+                (px(SEARCH_PAD_X + 2), px(rows_top + 22)),
+                12.0 * scale,
+                color,
+                px(logical_width - 2 * SEARCH_PAD_X - 4),
+            );
+        } else {
+            let visible = tracks.len().min(VISIBLE_ROWS);
+            let scroll_px = core.search_scroll.current;
+            let clip_top = px(rows_top);
+            let clip_bottom = clip_top + px(search_rows_height(visible) as i32);
+            let scroll_scaled = (scroll_px.max(0.0) * f64::from(scale)).round() as i32;
+            {
+                let mut list_cv = cv.clipped(clip_top, clip_bottom);
+                for (idx, track) in tracks.iter().enumerate() {
+                    let rect = search_row_rect(content_top, idx);
+                    let row_y = px(rect.y) - scroll_scaled;
+                    let row_h = px(rect.h);
+                    if row_y + row_h <= clip_top {
+                        continue;
+                    }
+                    if row_y >= clip_bottom {
+                        break;
+                    }
+                    let is_sel = idx == core.selected;
+                    let is_hov = core.search_hover_row == Some(idx);
+                    if is_sel {
+                        list_cv.fill_rounded(
+                            px(rect.x),
+                            row_y,
+                            px(rect.w),
+                            row_h,
+                            px(8),
+                            theme.selected,
+                        );
+                        list_cv.stroke_rounded(
+                            (px(rect.x), row_y, px(rect.w), row_h),
+                            px(8),
+                            bw,
+                            theme.border_strong,
+                        );
+                    } else if is_hov {
+                        list_cv.fill_rounded(
+                            px(rect.x),
+                            row_y,
+                            px(rect.w),
+                            row_h,
+                            px(8),
+                            theme.hover,
+                        );
+                    }
+                    let art_x = px(rect.x + 10);
+                    let art_y = row_y + px((rect.h - 28) / 2);
+                    let art_sz = px(28);
+                    list_cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(5), theme.elevated);
+                    if let Some(bytes) = cached_cover(&track.thumbnail) {
+                        list_cv.draw_cover(
+                            (art_x, art_y),
+                            art_sz,
+                            px(5),
+                            if is_sel { 255 } else { 230 },
+                            &bytes,
+                        );
+                    } else {
+                        let init = initials(&track.title);
+                        list_cv.draw_text(
+                            mono_font,
+                            &init,
+                            (art_x + px(3), art_y + px(18)),
+                            9.5 * scale,
+                            theme.text_muted,
+                            art_sz - px(6),
+                        );
+                    }
+                    let text_x = art_x + art_sz + px(11);
+                    let right_w = px(44);
+                    let text_w = (px(rect.right()) - right_w - text_x).max(px(20));
+                    list_cv.draw_text_ellipsis(
+                        ui_font,
+                        &track.title,
+                        (text_x, row_y + px(18)),
+                        12.5 * scale,
+                        theme.text,
+                        text_w,
+                    );
+                    let sub = if track.album.is_empty() {
+                        track.artist.clone()
+                    } else {
+                        format!("{} · {}", track.artist, track.album)
+                    };
+                    list_cv.draw_text_ellipsis(
+                        ui_font,
+                        &sub,
+                        (text_x, row_y + px(33)),
+                        10.0 * scale,
+                        if is_sel { theme.text_dim } else { theme.text_muted },
+                        text_w,
+                    );
+let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
+                    let dsize = 9.5 * scale;
+                    let dw = text_width(mono_font, &dur, dsize).ceil() as i32;
+                    list_cv.draw_text(
+                        mono_font,
+                        &dur,
+                        (px(rect.right()) - px(10) - dw, row_y + px(25)),
+                        dsize,
+                        theme.text_muted,
+                        dw + 4,
+                    );
+                }
+            }
+            draw_scrollbar(
+                cv,
+                ScrollbarTrack {
+                    right_edge_px: px(logical_width),
+                    top_px: clip_top,
+                    track_h_px: clip_bottom - clip_top,
+                    total: tracks.len(),
+                    visible: VISIBLE_ROWS,
+                    row_h: SONG_ROW_HEIGHT,
+                    scroll_px,
+                },
+                theme,
+                scale,
+                theme.text_muted,
+            );
+        }
+    }
+
+    // Footer hints.
+    let foot_base = px(content_bottom + 27);
+    let fsize = 9.5 * scale;
+    let hints: &[(&str, &str)] = &[
+        ("enter", "play"),
+        ("ctrl+k", "actions"),
+        ("/", "commands"),
+        ("esc", "close"),
+    ];
+    let mut hx = px(SEARCH_PAD_X + 2);
+    for (key, label) in hints {
+        let kw = text_width(mono_font, key, fsize).ceil() as i32;
+        cv.fill_rounded(hx, px(content_bottom + 10), kw + px(8), px(18), px(4), theme.drawer);
         cv.draw_text(
             mono_font,
-            &label,
-            ((width as i32 - lw) / 2, px(foot_y + 17)),
-            10.0 * scale,
+            key,
+            (hx + px(4), foot_base - px(1)),
+            fsize,
+            theme.text_dim,
+            kw + 4,
+        );
+        hx += kw + px(8) + px(5);
+        let lw = text_width(ui_font, label, 10.5 * scale).ceil() as i32;
+        cv.draw_text(
+            ui_font,
+            label,
+            (hx, foot_base),
+            10.5 * scale,
             theme.text_muted,
             lw + 4,
+        );
+        hx += lw + px(12);
+    }
+    if !tracks.is_empty() {
+        let count_label = format!("{} results", tracks.len());
+        let cw = text_width(mono_font, &count_label, fsize).ceil() as i32;
+        cv.draw_text(
+            mono_font,
+            &count_label,
+            (px(logical_width - SEARCH_PAD_X - 2) - cw, foot_base),
+            fsize,
+            theme.text_muted,
+            cw + 4,
+        );
+    }
+
+    if core.search_actions_open {
+        let pop = search_actions_rect(content_bottom);
+        cv.fill_rounded(
+            px(pop.x),
+            px(pop.y),
+            px(pop.w),
+            px(pop.h),
+            px(9),
+            theme.drawer,
+        );
+        cv.stroke_rounded(
+            (px(pop.x), px(pop.y), px(pop.w), px(pop.h)),
+            px(9),
+            bw,
+            theme.border_strong,
+        );
+        cv.draw_text(
+            mono_font,
+            "ACTIONS",
+            (px(pop.x + 12), px(pop.y + 18)),
+            8.0 * scale,
+            theme.text_muted,
+            px(pop.w - 24),
+        );
+        let entries = [
+            ("Play now", "Enter"),
+            ("Play next", "Shift+↵"),
+            ("Add to queue", "Q"),
+            ("Add to playlist…", "P"),
+        ];
+        for (i, (label, key)) in entries.iter().enumerate() {
+            let row = search_action_row_rect(content_bottom, i);
+            let active = i == core.search_action_selected
+                || matches!(core.search_hover, Some(SearchHover::Action(a)) if a == i);
+            if active {
+                cv.fill_rounded(
+                    px(row.x),
+                    px(row.y),
+                    px(row.w),
+                    px(row.h),
+                    px(5),
+                    theme.hover,
+                );
+            }
+            cv.draw_text(
+                ui_font,
+                label,
+                (px(row.x + 8), px(row.y + 19)),
+                11.0 * scale,
+                if active { theme.text } else { theme.text_dim },
+                px(row.w - 70),
+            );
+            let ks = 8.5 * scale;
+            let kw = text_width(mono_font, key, ks).ceil() as i32;
+            cv.draw_text(
+                mono_font,
+                key,
+                (px(row.right() - 8) - kw, px(row.y + 18)),
+                ks,
+                theme.text_muted,
+                kw + 4,
+            );
+        }
+    }
+
+    if let Some(pop) = core.picker_pop_rect() {
+        draw_picker_popup(
+            cv,
+            pop,
+            &core.picker_playlists,
+            theme,
+            ui_font,
+            mono_font,
+            scale,
         );
     }
 }
@@ -1284,1214 +1944,259 @@ fn render_commands(
     }
 }
 
-struct MiniRender<'a> {
-    status: Option<&'a daemon::Status>,
-    cover: Option<&'a Vec<u8>>,
-    disc_angle: f32,
-    drag_target: Option<MiniDrag>,
-    drag_value: f64,
-    hover: Option<MiniButton>,
-    hover_row: Option<usize>,
-    hover_plus: bool,
-    message: &'a str,
-    panel: MiniPanel,
-    pipeline_stage: usize,
-    playlists: &'a [playlist::Playlist],
-    account_playlists: &'a [account_library::Playlist],
-    playlist_scroll_px: f64,
-    queue_scroll_px: f64,
-    new_playlist_input: Option<&'a str>,
-}
 
-fn channel_label(count: u8) -> &'static str {
-    match count {
-        1 => "Mono",
-        2 => "Stereo",
-        _ => "Multi-ch",
-    }
-}
 
-fn khz_label(hz: u32) -> String {
-    if hz == 0 {
-        "—".into()
-    } else {
-        format!("{:.1} kHz", f64::from(hz) / 1000.0)
-    }
-}
-
-fn bit_exact_label(status: &daemon::Status, info: &daemon::AudioPipelineInfo) -> String {
-    if info.resampler_quality != "Passthrough" {
-        "No — resampled".into()
-    } else if status.eq_gains != [0; 5] {
-        "No — equalizer".into()
-    } else if (status.volume - 100.0).abs() > 0.5 {
-        "No — volume".into()
-    } else if info.transport == "MPV" {
-        "No — mixed path".into()
-    } else {
-        "Yes — passthrough".into()
-    }
-}
-
-fn pipeline_stage_summary(status: Option<&daemon::Status>, stage: usize) -> (&'static str, String) {
-    let Some(status) = status else {
-        return match stage {
-            0 => ("TRACK INFO", "Idle".into()),
-            1 => ("DECODER", "—".into()),
-            2 => ("RESAMPLER", "—".into()),
-            3 => ("DSP", "EQ Flat".into()),
-            _ => ("OUTPUT", "Default".into()),
-        };
-    };
-    let Some(info) = status.audio_pipeline.as_ref() else {
-        let eq = if status.eq_preset.is_empty() {
-            "Flat"
-        } else {
-            status.eq_preset.as_str()
-        };
-        return match stage {
-            0 => (
-                "TRACK INFO",
-                if status.pipeline.is_empty() {
-                    "Waiting for stream".into()
-                } else {
-                    status.pipeline.clone()
-                },
-            ),
-            1 => ("DECODER", status.audio_backend.clone()),
-            2 => ("RESAMPLER", "Pending".into()),
-            3 => ("DSP", format!("Float32 · EQ {eq}")),
-            _ => ("OUTPUT", "System output".into()),
-        };
-    };
-    match stage {
-        0 => (
-            "TRACK INFO",
-            format!(
-                "{} {} · {}",
-                info.format,
-                info.bit_depth,
-                khz_label(info.sample_rate_in)
-            ),
-        ),
-        1 => (
-            "DECODER",
-            format!("{} · {}", info.decoder_name, info.decoder_format),
-        ),
-        2 => (
-            "RESAMPLER",
-            format!(
-                "{} -> {} · {}",
-                khz_label(info.sample_rate_in),
-                khz_label(info.sample_rate_out),
-                info.resampler_quality
-            ),
-        ),
-        3 => {
-            let eq = if status.eq_preset.is_empty() {
-                "Flat"
-            } else {
-                status.eq_preset.as_str()
-            };
-            let exact = if bit_exact_label(status, info).starts_with("Yes") {
-                "Bit-exact"
-            } else {
-                "Mixed"
-            };
-            ("DSP", format!("{} · EQ {eq} · {exact}", info.dsp_format))
-        }
-        _ => (
-            "OUTPUT",
-            format!("{} · {}", info.transport, info.device_name),
-        ),
-    }
-}
-
-fn pipeline_stage_pairs(
-    status: Option<&daemon::Status>,
-    stage: usize,
-) -> Vec<(&'static str, String)> {
-    let Some(status) = status else {
-        return vec![("State", "Start a track to inspect signal path".into())];
-    };
-    let Some(info) = status.audio_pipeline.as_ref() else {
-        return vec![
-            ("Backend", status.audio_backend.clone()),
-            (
-                "Pipeline",
-                if status.pipeline.is_empty() {
-                    "Idle".into()
-                } else {
-                    status.pipeline.clone()
-                },
-            ),
-        ];
-    };
-    let eq = if status.eq_preset.is_empty() {
-        "Flat"
-    } else {
-        status.eq_preset.as_str()
-    };
-    let bitrate = info
-        .bitrate_kbps
-        .map(|k| format!("{k} kbps"))
-        .unwrap_or_else(|| "—".into());
-    let pcm_rate = info
-        .pcm_kbps
-        .map(|k| format!("{k} kbps"))
-        .unwrap_or_else(|| "—".into());
-    match stage {
-        0 => vec![
-            (
-                "Source",
-                if info.source.is_empty() {
-                    "YouTube Music".into()
-                } else {
-                    info.source.clone()
-                },
-            ),
-            ("Format", info.format.clone()),
-            ("Bit Depth", info.bit_depth.clone()),
-            ("Rate", khz_label(info.sample_rate_in)),
-            ("Bitrate", bitrate),
-            ("PCM Rate", pcm_rate),
-            ("Channels", channel_label(info.channels_in).into()),
-            (
-                "Status",
-                if status.paused {
-                    "Paused".into()
-                } else {
-                    "Playing".into()
-                },
-            ),
-        ],
-        1 => vec![
-            ("Decoder", info.decoder_name.clone()),
-            ("Backend", status.audio_backend.clone()),
-            ("Format", info.decoder_format.clone()),
-            ("Bit Depth", info.bit_depth.clone()),
-            ("Channels", channel_label(info.channels_in).into()),
-            ("Rate", khz_label(info.sample_rate_in)),
-        ],
-        2 => vec![
-            (
-                "I/O Rate",
-                format!(
-                    "{} -> {}",
-                    khz_label(info.sample_rate_in),
-                    khz_label(info.sample_rate_out)
-                ),
-            ),
-            ("Type", info.resampler_type.clone()),
-            ("Quality", info.resampler_quality.clone()),
-            (
-                "Channels",
-                format!("{}ch -> {}ch", info.channels_in, info.channels_out),
-            ),
-        ],
-        3 => vec![
-            ("PCM", info.dsp_format.clone()),
-            ("Rate", khz_label(info.sample_rate_out)),
-            (
-                "Gain",
-                if (status.volume - 100.0).abs() <= 0.5 {
-                    "Off (100%)".into()
-                } else {
-                    format!("{:.0}%", status.volume)
-                },
-            ),
-            ("EQ", eq.into()),
-            ("Buffers", info.buffer_info.clone()),
-            ("API", info.output_api.clone()),
-            ("Bit-exact", bit_exact_label(status, info)),
-            ("Channels", channel_label(info.channels_out).into()),
-        ],
-        _ => vec![
-            ("Device", info.device_name.clone()),
-            ("Transport", info.transport.clone()),
-            ("Output", info.output_format.clone()),
-            ("API", info.output_api.clone()),
-            ("Volume", format!("{:.0}%", status.volume)),
-            (
-                "Direct",
-                if bit_exact_label(status, info).starts_with("Yes") {
-                    "Passthrough".into()
-                } else {
-                    "Mixed Path".into()
-                },
-            ),
-        ],
-    }
-}
-
-fn draw_centered_text(
-    cv: &mut Canvas<'_>,
-    font: &Font,
-    text: &str,
-    pos: (i32, i32),
-    size: f32,
-    color: ui::Color,
-    max_w_px: i32,
-) {
-    let (cx_px, baseline_px) = pos;
-    let w = text_width(font, text, size).ceil() as i32;
-    if w <= max_w_px {
-        cv.draw_text(
-            font,
-            text,
-            (cx_px - w / 2, baseline_px),
-            size,
-            color,
-            max_w_px,
-        );
-    } else {
-        cv.draw_text_ellipsis(
-            font,
-            text,
-            (cx_px - max_w_px / 2, baseline_px),
-            size,
-            color,
-            max_w_px,
-        );
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn render_mini(
     cv: &mut Canvas<'_>,
     frame: FrameMetrics,
     ui_font: &Font,
     mono_font: &Font,
     theme: &Theme,
-    app: MiniRender<'_>,
+    core: &PopupCore,
+    playing_cover: Option<&Vec<u8>>,
+    message: &str,
 ) {
-    let MiniRender {
-        status,
-        cover,
-        disc_angle,
-        drag_target,
-        drag_value,
-        hover,
-        hover_row,
-        hover_plus,
-        message,
-        panel,
-        pipeline_stage,
-        playlists,
-        account_playlists,
-        playlist_scroll_px,
-        queue_scroll_px,
-        new_playlist_input,
-    } = app;
     let scale = frame.scale();
     let px = |value: i32| frame.px(value);
     let bw = px(1).max(1);
-    let logical_width = frame.logical_width;
-    let logical_height = frame.logical_height;
+    let logical_width = frame.logical_width as i32;
 
-    cv.draw_panel_frame(px(MINI_RADIUS), bw, theme, cover.map(|c| c.as_slice()));
+    cv.draw_panel_frame(px(MINI_RADIUS), bw, theme, playing_cover.map(|c| c.as_slice()));
 
-    let track = status.and_then(|s| s.track.as_ref());
-    let init_lbl = initials(track.map(|t| t.title.as_str()).unwrap_or("BitBar"));
-    cv.draw_disc_cover(
-        DiscLayout {
-            cx: px(MINI_DISC_CX),
-            cy: px(MINI_DISC_CY),
-            diameter: px(MINI_DISC_D),
-            groove_d: px(MINI_GROOVE_D),
-            hole_d: px(MINI_HOLE_D),
-            angle_rad: disc_angle,
-        },
-        cover.map(|c| c.as_slice()),
-        &init_lbl,
+    // Header: logo, wordmark, and either a transient message or the tag.
+    let logo = Rect::new(MINI_PAD + 2, 14, 22, 22);
+    cv.draw_bitbar_logo(
+        px(logo.x),
+        px(logo.y),
+        px(logo.w),
+        theme.text,
+        theme.accent_lit,
+        scale,
+    );
+    cv.draw_text(
+        ui_font,
+        "BitBar",
+        (px(logo.right() + 8), px(30)),
+        13.0 * scale,
+        theme.text,
+        px(110),
+    );
+    if message.is_empty() {
+        let tag = "MUSIC-FIRST";
+        let tsize = 8.0 * scale;
+        let tw = text_width(mono_font, tag, tsize).ceil() as i32;
+        cv.draw_text(
+            mono_font,
+            tag,
+            (px(logical_width - MINI_PAD - 2) - tw, px(28)),
+            tsize,
+            theme.text_muted,
+            tw + 4,
+        );
+    } else {
+        let lower = message.to_ascii_lowercase();
+        let err = lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("could not")
+            || lower.contains("no saved");
+        let mw = px(logical_width - MINI_PAD - 2 - 100);
+        cv.draw_text_ellipsis(
+            ui_font,
+            message,
+            (px(logical_width - MINI_PAD - 2) - mw, px(28)),
+            9.5 * scale,
+            if err { theme.error } else { theme.text_dim },
+            mw,
+        );
+    }
+
+    let geom = now_playing_geometry(NowPlayingStyle::Mini, mini_np_rect());
+    draw_now_playing(
+        cv,
+        &geom,
+        theme,
+        ui_font,
         mono_font,
         scale,
+        core,
+        playing_cover,
+    );
+
+    let status = core.status.as_ref();
+    let slots = mini_rows_slots(status);
+    draw_section_head(
+        cv,
+        mono_font,
         theme,
+        MINI_PAD + 2,
+        logical_width - MINI_PAD,
+        MINI_NP_BOTTOM + MINI_SECTION_MT,
+        "Up next",
+        scale,
+        &px,
     );
-
-    let title = track.map(|t| t.title.as_str()).unwrap_or("Nothing playing");
-    let artist = track
-        .map(|t| t.artist.as_str())
-        .unwrap_or("Open popup to search");
-    let album = track
-        .map(|t| {
-            if t.album.is_empty() {
-                "Single"
-            } else {
-                t.album.as_str()
-            }
-        })
-        .unwrap_or("");
-    let error = if !message.is_empty() && panel != MiniPanel::Playlists {
-        Some(message)
-    } else {
-        status
-            .filter(|s| !s.playing && !s.audio_backend_reason.is_empty())
-            .map(|s| s.audio_backend_reason.as_str())
-    };
-    let pipeline_line = status
-        .map(|s| s.pipeline.as_str())
-        .filter(|p| !p.is_empty());
-    let detail_line = error.or(pipeline_line).unwrap_or(album);
-    let detail_color = if error.is_some() {
-        theme.error
-    } else if pipeline_line
-        .is_some_and(|p| p.contains('…') || p.contains("flac") || p.contains("HiRes"))
-    {
-        theme.accent
-    } else {
-        theme.text_muted
-    };
-
-    let cx = px(MINI_DISC_CX);
-    draw_centered_text(
-        cv,
-        ui_font,
-        title,
-        (cx, px(152)),
-        15.0 * scale,
-        theme.text,
-        px(320),
-    );
-    draw_centered_text(
-        cv,
-        ui_font,
-        artist,
-        (cx, px(168)),
-        11.0 * scale,
-        theme.text_dim,
-        px(320),
-    );
-    draw_centered_text(
-        cv,
-        ui_font,
-        detail_line,
-        (cx, px(182)),
-        10.0 * scale,
-        detail_color,
-        px(320),
-    );
-
-    let duration = status.map(|s| s.duration.max(0.0)).unwrap_or(0.0);
-    let actual_pos = status.map(|s| s.position.max(0.0)).unwrap_or(0.0);
-    let pos = if drag_target == Some(MiniDrag::Scrub) {
-        drag_value
-    } else {
-        actual_pos
-    };
-    let time_size = 10.0 * scale;
-    let pos_text = format_clock(pos);
-    let dur_text = format_clock(duration);
-    let pos_w = text_width(mono_font, &pos_text, time_size).ceil() as i32;
-    let dur_w = text_width(mono_font, &dur_text, time_size).ceil() as i32;
-    cv.draw_text(
-        mono_font,
-        &pos_text,
-        (px(MINI_PROGRESS_GUTTER), px(MINI_SCRUB_Y + 9)),
-        time_size,
-        theme.text_dim,
-        pos_w + 4,
-    );
-    cv.draw_text(
-        mono_font,
-        &dur_text,
-        (
-            px(logical_width as i32 - MINI_PROGRESS_GUTTER) - dur_w,
-            px(MINI_SCRUB_Y + 9),
-        ),
-        time_size,
-        theme.text_dim,
-        dur_w + 4,
-    );
-    let scrub_x = px(MINI_PROGRESS_GUTTER) + pos_w + px(10);
-    let scrub_end = px(logical_width as i32 - MINI_PROGRESS_GUTTER) - dur_w - px(10);
-    let scrub_w = (scrub_end - scrub_x).max(px(20));
-    let scrub_y = px(MINI_SCRUB_Y + 5);
-    cv.fill_rect(scrub_x, scrub_y, scrub_w, px(2).max(1), theme.border_strong);
-    let scrub_ratio = if duration > 0.0 {
-        (pos / duration).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let scrub_fill = (scrub_w as f64 * scrub_ratio).round() as i32;
-    if scrub_fill > 0 {
-        cv.fill_rect(scrub_x, scrub_y, scrub_fill, px(2).max(1), theme.accent);
-    }
-    if duration > 0.0 {
-        cv.fill_rounded(
-            scrub_x + scrub_fill - px(4),
-            scrub_y - px(3),
-            px(8),
-            px(8),
-            px(4),
-            theme.accent,
-        );
-    }
-
-    let play_icon = if mini_play_label(status) == "PLAY" {
-        Icon::Play
-    } else {
-        Icon::Pause
-    };
-    let center_y = MINI_TRANSPORT_Y + MINI_TRANSPORT_SIZE / 2;
-    for button in MiniButton::ALL {
-        let (icon, icon_sz, base_col) = match button {
-            MiniButton::Prev => (Icon::Previous, 18, theme.text_dim),
-            MiniButton::Toggle => (play_icon, 15, theme.text),
-            MiniButton::Next => (Icon::Next, 18, theme.text_dim),
-            MiniButton::Shuffle => (
-                Icon::Shuffle,
-                15,
-                if status.is_some_and(|s| s.shuffle) {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                },
-            ),
-            MiniButton::Repeat => (
-                Icon::Repeat,
-                15,
-                if status.is_some_and(|s| s.repeat) {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                },
-            ),
-        };
-        let cx_btn = button.center(logical_width as i32);
-        let hovered = hover == Some(button);
-        if button == MiniButton::Toggle {
-            let r = MINI_TRANSPORT_SIZE / 2;
-            if theme.is_glass {
-                cv.fill_rounded(
-                    px(cx_btn - r),
-                    px(MINI_TRANSPORT_Y),
-                    px(MINI_TRANSPORT_SIZE),
-                    px(MINI_TRANSPORT_SIZE),
-                    px(r),
-                    theme.elevated,
-                );
-            }
-            cv.stroke_rounded(
-                (
-                    px(cx_btn - r),
-                    px(MINI_TRANSPORT_Y),
-                    px(MINI_TRANSPORT_SIZE),
-                    px(MINI_TRANSPORT_SIZE),
-                ),
-                px(r),
-                bw,
-                if hovered {
-                    theme.accent
-                } else {
-                    theme.border_strong
-                },
-            );
-        }
-        let col = if hovered { theme.accent } else { base_col };
-        let draw_sz = px(icon_sz);
-        cv.draw_icon(
-            px(cx_btn) - draw_sz / 2,
-            px(center_y) - draw_sz / 2,
-            draw_sz,
-            icon,
-            col,
-        );
-    }
-
-    let volume = if drag_target == Some(MiniDrag::Volume) {
-        drag_value
-    } else {
-        status.map(|s| s.volume).unwrap_or(100.0)
-    };
-    cv.draw_icon(
-        px(14),
-        px(MINI_VOLUME_Y - 1),
-        px(15),
-        Icon::Volume,
-        theme.text_dim,
-    );
-    let vol_x = px(MINI_VOLUME_LEFT);
-    let vol_w = px(logical_width as i32 - MINI_VOLUME_LEFT - MINI_VOLUME_RIGHT);
-    let vol_y = px(MINI_VOLUME_Y + 5);
-    cv.fill_rect(vol_x, vol_y, vol_w, px(2).max(1), theme.border_strong);
-    let vol_ratio = volume.clamp(0.0, 130.0) / 130.0;
-    let vol_fill = (vol_w as f64 * vol_ratio).round() as i32;
-    if vol_fill > 0 {
-        cv.fill_rect(vol_x, vol_y, vol_fill, px(2).max(1), theme.accent);
-    }
-    cv.fill_rect(
-        (vol_x + vol_fill - px(1)).clamp(vol_x, vol_x + vol_w - px(2)),
-        px(MINI_VOLUME_Y + 1),
-        px(2).max(1),
-        px(10),
-        theme.text,
-    );
-    let vol_txt = format!("{volume:.0}%");
-    let vol_tw = text_width(mono_font, &vol_txt, 10.0 * scale).ceil() as i32;
-    cv.draw_text(
-        mono_font,
-        &vol_txt,
-        (
-            px(logical_width as i32 - 14) - vol_tw,
-            px(MINI_VOLUME_Y + 9),
-        ),
-        10.0 * scale,
-        theme.text_dim,
-        vol_tw + 4,
-    );
-
-    let q_count = status.map(|s| s.up_next.len()).unwrap_or(0);
-    let autoplay_on = status.is_some_and(|s| s.autoplay);
-    for tab in MiniTab::ALL {
-        let (tx, ty, tw, th) = tab.rect();
-        if tab == MiniTab::Autoplay {
-            cv.stroke_rounded((px(tx), px(ty), px(tw), px(th)), px(4), bw, theme.border);
-            cv.draw_text(
-                mono_font,
-                "Auto",
-                (px(tx + 6), px(ty + 14)),
-                7.5 * scale,
-                theme.text_dim,
-                px(24),
-            );
-            let sw_x = px(tx + tw - 26);
-            let sw_y = px(ty + 5);
-            let sw_w = px(22);
-            let sw_h = px(12);
-            cv.fill_rounded(
-                sw_x,
-                sw_y,
-                sw_w,
-                sw_h,
-                px(6),
-                if autoplay_on {
-                    theme.accent
-                } else {
-                    theme.selected
-                },
-            );
-            cv.stroke_rounded(
-                (sw_x, sw_y, sw_w, sw_h),
-                px(6),
-                bw,
-                if autoplay_on {
-                    theme.accent
-                } else {
-                    theme.border_strong
-                },
-            );
-            let knob_x = if autoplay_on {
-                sw_x + sw_w - px(11)
-            } else {
-                sw_x + px(1)
-            };
-            cv.fill_rounded(
-                knob_x,
-                sw_y + px(1),
-                px(10),
-                px(10),
-                px(5),
-                if autoplay_on {
-                    theme.accent_on
-                } else {
-                    theme.text_dim
-                },
-            );
+    for row in 0..slots {
+        let rect = mini_row_rect(row);
+        let track = if row == 0 {
+            status.and_then(|s| s.track.as_ref())
         } else {
-            let (label, active) = match tab {
-                MiniTab::Queue => (format!("Queue ({q_count})"), panel == MiniPanel::Queue),
-                MiniTab::Playlists => ("Playlists".into(), panel == MiniPanel::Playlists),
-                MiniTab::Pipeline => ("Pipeline".into(), panel == MiniPanel::Pipeline),
-                MiniTab::Autoplay => unreachable!(),
-            };
-            if active {
-                cv.fill_rounded(px(tx), px(ty), px(tw), px(th), px(4), theme.selected);
-            }
+            status.and_then(|s| s.up_next.get(row - 1))
+        };
+        let selected = row == 0;
+        let hovered = core.mini_hover_row == Some(row);
+        if selected {
+            cv.fill_rounded(
+                px(rect.x),
+                px(rect.y),
+                px(rect.w),
+                px(rect.h),
+                px(8),
+                theme.selected,
+            );
             cv.stroke_rounded(
-                (px(tx), px(ty), px(tw), px(th)),
-                px(4),
+                (px(rect.x), px(rect.y), px(rect.w), px(rect.h)),
+                px(8),
                 bw,
-                if active { theme.accent } else { theme.border },
-            );
-            let col = if active { theme.accent } else { theme.text_dim };
-            let lw = text_width(mono_font, &label, 7.5 * scale).ceil() as i32;
-            cv.draw_text(
-                mono_font,
-                &label,
-                (px(tx) + ((px(tw) - lw).max(0) / 2), px(ty + 14)),
-                7.5 * scale,
-                col,
-                px(tw - 6),
-            );
-        }
-    }
-
-    match panel {
-        MiniPanel::Collapsed => {}
-        MiniPanel::Queue => {
-            cv.fill_rect(
-                bw,
-                px(MINI_DRAWER_Y as i32),
-                px(logical_width as i32) - bw * 2,
-                bw,
-                theme.border,
-            );
-            let heading = if status.is_some_and(|s| s.autoplay && !s.repeat) {
-                "Up next · autoplay"
-            } else {
-                "Up next"
-            };
-            cv.draw_text(
-                ui_font,
-                heading,
-                (px(12), px(MINI_DRAWER_HEAD_Y + 9)),
-                9.5 * scale,
-                theme.text_dim,
-                px(190),
-            );
-            if let Some(status) = status {
-                let q_lbl = format!("{} queued", status.up_next.len());
-                let qw = text_width(mono_font, &q_lbl, 9.0 * scale).ceil() as i32;
-                cv.draw_text(
-                    mono_font,
-                    &q_lbl,
-                    (
-                        px(logical_width as i32 - 12) - qw,
-                        px(MINI_DRAWER_HEAD_Y + 9),
-                    ),
-                    9.0 * scale,
-                    theme.text_muted,
-                    qw + 4,
-                );
-                if status.up_next.is_empty() {
-                    cv.draw_text(
-                        ui_font,
-                        "Queue is empty",
-                        (px(12), px(MINI_QUEUE_START as i32 + 16)),
-                        10.0 * scale,
-                        theme.text_muted,
-                        px(logical_width as i32 - 24),
-                    );
-                } else {
-                    let visible_q = status.up_next.len().min(MINI_MAX_QUEUE_ROWS);
-                    let clip_top = px(MINI_QUEUE_START as i32);
-                    let row_h_px = px(MINI_QUEUE_ROW_HEIGHT as i32);
-                    let clip_bottom = clip_top + visible_q as i32 * row_h_px;
-                    let scroll_scaled =
-                        (queue_scroll_px.max(0.0) * f64::from(scale)).round() as i32;
-                    {
-                        let mut q_cv = cv.clipped(clip_top, clip_bottom);
-                        for (row_idx, next) in status.up_next.iter().enumerate() {
-                            let y_px = clip_top + row_idx as i32 * row_h_px - scroll_scaled;
-                            if y_px + row_h_px <= clip_top {
-                                continue;
-                            }
-                            if y_px >= clip_bottom {
-                                break;
-                            }
-                            let thumb_x = px(12);
-                            let thumb_y = y_px + px(3);
-                            let thumb_s = px(20);
-                            q_cv.fill_rounded(
-                                thumb_x,
-                                thumb_y,
-                                thumb_s,
-                                thumb_s,
-                                px(4),
-                                theme.elevated,
-                            );
-                            if let Some(bytes) = cached_cover(&next.thumbnail) {
-                                q_cv.draw_cover((thumb_x, thumb_y), thumb_s, px(4), 255, &bytes);
-                            }
-                            q_cv.stroke_rounded(
-                                (thumb_x, thumb_y, thumb_s, thumb_s),
-                                px(4),
-                                bw,
-                                theme.border,
-                            );
-
-                            let dur = next.display_duration();
-                            let dw = text_width(mono_font, &dur, 9.0 * scale).ceil() as i32;
-                            let dx = px(logical_width as i32 - 12) - dw;
-                            q_cv.draw_text(
-                                mono_font,
-                                &dur,
-                                (dx, y_px + px(16)),
-                                9.0 * scale,
-                                theme.text_muted,
-                                dw + 4,
-                            );
-
-                            let tx = px(40);
-                            let max_tx = dx - px(10);
-                            let tw = text_width(ui_font, &next.title, 10.0 * scale).ceil() as i32;
-                            let title_budget = px(172).min((max_tx - tx).max(0));
-                            q_cv.draw_text_ellipsis(
-                                ui_font,
-                                &next.title,
-                                (tx, y_px + px(16)),
-                                10.0 * scale,
-                                theme.text,
-                                title_budget,
-                            );
-                            let mut cx_meta = tx + tw.min(title_budget);
-                            if !next.artist.is_empty() && cx_meta + px(20) < max_tx {
-                                q_cv.draw_text(
-                                    ui_font,
-                                    "·",
-                                    (cx_meta + px(5), y_px + px(16)),
-                                    10.0 * scale,
-                                    theme.text_muted,
-                                    px(10),
-                                );
-                                cx_meta += px(12);
-                                q_cv.draw_text_ellipsis(
-                                    ui_font,
-                                    &next.artist,
-                                    (cx_meta, y_px + px(16)),
-                                    10.0 * scale,
-                                    theme.text_dim,
-                                    (max_tx - cx_meta).max(0),
-                                );
-                            }
-                        }
-                    }
-                    draw_scrollbar(
-                        cv,
-                        ScrollbarTrack {
-                            right_edge_px: px(logical_width as i32),
-                            top_px: clip_top,
-                            track_h_px: clip_bottom - clip_top,
-                            total: status.up_next.len(),
-                            visible: MINI_MAX_QUEUE_ROWS,
-                            row_h: MINI_QUEUE_ROW_HEIGHT,
-                            scroll_px: queue_scroll_px,
-                        },
-                        theme,
-                        scale,
-                        theme.text_dim,
-                    );
-                }
-            } else {
-                cv.draw_text(
-                    ui_font,
-                    "Queue is empty",
-                    (px(12), px(MINI_QUEUE_START as i32 + 16)),
-                    10.0 * scale,
-                    theme.text_muted,
-                    px(logical_width as i32 - 24),
-                );
-            }
-        }
-        MiniPanel::Playlists => {
-            cv.fill_rect(
-                bw,
-                px(MINI_DRAWER_Y as i32),
-                px(logical_width as i32) - bw * 2,
-                bw,
-                theme.border,
-            );
-            let total_rows = playlists.len() + account_playlists.len();
-            if !message.is_empty() {
-                let col = if message.to_ascii_lowercase().contains("error")
-                    || message.contains("first")
-                    || message.contains("cannot")
-                {
-                    theme.error
-                } else {
-                    theme.accent
-                };
-                cv.draw_text_ellipsis(
-                    ui_font,
-                    message,
-                    (px(12), px(MINI_DRAWER_HEAD_Y + 9)),
-                    9.5 * scale,
-                    col,
-                    px(262),
-                );
-            } else if let Some(t) = track {
-                let prefix = "Add ";
-                let pw = text_width(ui_font, prefix, 9.5 * scale).ceil() as i32;
-                cv.draw_text(
-                    ui_font,
-                    prefix,
-                    (px(12), px(MINI_DRAWER_HEAD_Y + 9)),
-                    9.5 * scale,
-                    theme.text_dim,
-                    pw + 2,
-                );
-                let suffix = " to a playlist";
-                let sw = text_width(ui_font, suffix, 9.5 * scale).ceil() as i32;
-                let max_tw = (px(262) - pw - sw).max(px(40));
-                let tw = text_width(ui_font, &t.title, 9.5 * scale).ceil() as i32;
-                cv.draw_text_ellipsis(
-                    ui_font,
-                    &t.title,
-                    (px(12) + pw, px(MINI_DRAWER_HEAD_Y + 9)),
-                    9.5 * scale,
-                    theme.text,
-                    max_tw,
-                );
-                cv.draw_text(
-                    ui_font,
-                    suffix,
-                    (px(12) + pw + tw.min(max_tw), px(MINI_DRAWER_HEAD_Y + 9)),
-                    9.5 * scale,
-                    theme.text_dim,
-                    sw + 4,
-                );
-            } else {
-                cv.draw_text(
-                    ui_font,
-                    "Playlists · Click to play",
-                    (px(12), px(MINI_DRAWER_HEAD_Y + 9)),
-                    9.5 * scale,
-                    theme.text_dim,
-                    px(220),
-                );
-            }
-            let total_lbl = format!("{total_rows} total");
-            let tw_total = text_width(mono_font, &total_lbl, 9.0 * scale).ceil() as i32;
-            cv.draw_text(
-                mono_font,
-                &total_lbl,
-                (
-                    px(logical_width as i32 - 12) - tw_total,
-                    px(MINI_DRAWER_HEAD_Y + 9),
-                ),
-                9.0 * scale,
-                theme.text_muted,
-                tw_total + 4,
-            );
-
-            let visible_lists = total_rows.clamp(1, MINI_MAX_PLAYLIST_ROWS);
-            if total_rows == 0 {
-                cv.draw_text(
-                    ui_font,
-                    "No saved playlists yet",
-                    (px(12), px(MINI_QUEUE_START as i32 + 16)),
-                    10.0 * scale,
-                    theme.text_muted,
-                    px(logical_width as i32 - 24),
-                );
-            } else {
-                let mut combined: Vec<(bool, String, String)> = Vec::with_capacity(total_rows);
-                for p in playlists {
-                    combined.push((true, p.name.clone(), format!("{} tracks", p.tracks.len())));
-                }
-                for a in account_playlists {
-                    combined.push((false, a.title.clone(), "YTM".into()));
-                }
-                let clip_top = px(MINI_QUEUE_START as i32);
-                let row_h_px = px(MINI_QUEUE_ROW_HEIGHT as i32);
-                let clip_bottom = clip_top + visible_lists as i32 * row_h_px;
-                let scroll_scaled = (playlist_scroll_px.max(0.0) * f64::from(scale)).round() as i32;
-                {
-                    let mut p_cv = cv.clipped(clip_top, clip_bottom);
-                    for (row_idx, (is_local, name, badge)) in combined.iter().enumerate() {
-                        let y_px = clip_top + row_idx as i32 * row_h_px - scroll_scaled;
-                        if y_px + row_h_px <= clip_top {
-                            continue;
-                        }
-                        if y_px >= clip_bottom {
-                            break;
-                        }
-                        let hovered = hover_row == Some(row_idx);
-                        if hovered {
-                            p_cv.fill_rect(
-                                bw,
-                                y_px,
-                                px(logical_width as i32) - bw * 2,
-                                row_h_px,
-                                theme.hover,
-                            );
-                        }
-                        let play_col = if *is_local {
-                            theme.accent
-                        } else {
-                            theme.text_muted
-                        };
-                        p_cv.draw_icon(px(12), y_px + px(7), px(12), Icon::Play, play_col);
-                        p_cv.draw_text_ellipsis(
-                            ui_font,
-                            name,
-                            (px(32), y_px + px(16)),
-                            10.0 * scale,
-                            theme.text,
-                            px(196),
-                        );
-                        let bw_txt = text_width(mono_font, badge, 9.0 * scale).ceil() as i32;
-                        p_cv.draw_text(
-                            mono_font,
-                            badge,
-                            (px(324) - bw_txt, y_px + px(16)),
-                            9.0 * scale,
-                            theme.text_muted,
-                            bw_txt + 4,
-                        );
-                        let plus_col = if hovered && hover_plus {
-                            theme.accent
-                        } else if hovered {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        };
-                        p_cv.draw_icon(px(336), y_px + px(7), px(12), Icon::Plus, plus_col);
-                    }
-                }
-                draw_scrollbar(
-                    cv,
-                    ScrollbarTrack {
-                        right_edge_px: px(logical_width as i32),
-                        top_px: clip_top,
-                        track_h_px: clip_bottom - clip_top,
-                        total: total_rows,
-                        visible: MINI_MAX_PLAYLIST_ROWS,
-                        row_h: MINI_QUEUE_ROW_HEIGHT,
-                        scroll_px: playlist_scroll_px,
-                    },
-                    theme,
-                    scale,
-                    theme.text_dim,
-                );
-            }
-
-            let new_y =
-                MINI_QUEUE_START as i32 + visible_lists as i32 * MINI_QUEUE_ROW_HEIGHT as i32;
-            if let Some(typed) = new_playlist_input {
-                cv.fill_rect(
-                    bw,
-                    px(new_y),
-                    px(logical_width as i32) - bw * 2,
-                    px(MINI_QUEUE_ROW_HEIGHT as i32),
-                    theme.selected,
-                );
-                cv.draw_icon(px(12), px(new_y + 7), px(12), Icon::Plus, theme.accent);
-                let display = if typed.is_empty() {
-                    "Name playlist · Enter to save"
-                } else {
-                    typed
-                };
-                let col = if typed.is_empty() {
-                    theme.text_muted
-                } else {
-                    theme.text
-                };
-                cv.draw_text_ellipsis(
-                    ui_font,
-                    display,
-                    (px(32), px(new_y + 16)),
-                    10.0 * scale,
-                    col,
-                    px(logical_width as i32 - 48),
-                );
-                if !typed.is_empty() {
-                    let tw = text_width(ui_font, typed, 10.0 * scale).ceil() as i32;
-                    cv.fill_rect(
-                        px(32) + tw.min(px(290)) + px(1),
-                        px(new_y + 7),
-                        px(1).max(1),
-                        px(12),
-                        theme.accent,
-                    );
-                }
-            } else {
-                if hover_row == Some(total_rows) {
-                    cv.fill_rect(
-                        bw,
-                        px(new_y),
-                        px(logical_width as i32) - bw * 2,
-                        px(MINI_QUEUE_ROW_HEIGHT as i32),
-                        theme.hover,
-                    );
-                }
-                cv.draw_icon(px(12), px(new_y + 7), px(12), Icon::Plus, theme.text_muted);
-                cv.draw_text(
-                    ui_font,
-                    "New playlist",
-                    (px(32), px(new_y + 16)),
-                    10.0 * scale,
-                    theme.text_dim,
-                    px(180),
-                );
-            }
-        }
-        MiniPanel::Pipeline => {
-            cv.fill_rect(
-                bw,
-                px(MINI_DRAWER_Y as i32),
-                px(logical_width as i32) - bw * 2,
-                bw,
-                theme.border,
-            );
-            cv.draw_text(
-                ui_font,
-                "Audio Pipeline",
-                (px(12), px(MINI_DRAWER_HEAD_Y + 9)),
-                9.5 * scale,
-                theme.text,
-                px(140),
-            );
-            let hint = "1-5 / Click stage";
-            let hw = text_width(mono_font, hint, 9.0 * scale).ceil() as i32;
-            cv.draw_text(
-                mono_font,
-                hint,
-                (
-                    px(logical_width as i32 - 12) - hw,
-                    px(MINI_DRAWER_HEAD_Y + 9),
-                ),
-                9.0 * scale,
-                theme.text_muted,
-                hw + 4,
-            );
-
-            let rects = mini_pipeline_stage_rects(pipeline_stage);
-            let rail_x = px(20);
-            let first_cy = px(rects[0].1 + 11);
-            let last_cy = px(rects[4].1 + 11);
-            cv.fill_rect(
-                rail_x,
-                first_cy,
-                px(1).max(1),
-                last_cy - first_cy,
                 theme.border_strong,
             );
-            let active_cy = px(rects[pipeline_stage.min(4)].1 + 11);
-            if active_cy > first_cy {
-                cv.fill_rect(
-                    rail_x,
-                    first_cy,
-                    px(1).max(1),
-                    active_cy - first_cy,
-                    theme.accent,
+        } else if hovered {
+            cv.fill_rounded(
+                px(rect.x),
+                px(rect.y),
+                px(rect.w),
+                px(rect.h),
+                px(8),
+                theme.hover,
+            );
+        }
+        let Some(track) = track else {
+            if row == 0 {
+                cv.draw_text_ellipsis(
+                    ui_font,
+                    "Nothing playing",
+                    (px(rect.x + 12), px(rect.y + 19)),
+                    12.0 * scale,
+                    theme.text_dim,
+                    px(rect.w - 24),
+                );
+                cv.draw_text(
+                    ui_font,
+                    "Open search to play music",
+                    (px(rect.x + 12), px(rect.y + 34)),
+                    10.0 * scale,
+                    theme.text_muted,
+                    px(rect.w - 24),
                 );
             }
+            continue;
+        };
+        let art_x = px(rect.x + 8);
+        let art_y = px(rect.y + 9);
+        let art_sz = px(24);
+        cv.fill_rounded(art_x, art_y, art_sz, art_sz, px(5), theme.elevated);
+        if let Some(bytes) = cached_cover(&track.thumbnail) {
+            cv.draw_cover((art_x, art_y), art_sz, px(5), 240, &bytes);
+        } else {
+            let init = initials(&track.title);
+            cv.draw_text(
+                mono_font,
+                &init,
+                (art_x + px(3), art_y + px(16)),
+                8.5 * scale,
+                theme.text_muted,
+                art_sz - px(6),
+            );
+        }
+        let text_x = art_x + art_sz + px(9);
+        let dur = format_clock(track.duration.map_or(0.0, |d| d as f64));
+        let dsize = 9.0 * scale;
+        let dw = text_width(mono_font, &dur, dsize).ceil() as i32;
+        let text_w = (px(rect.right()) - px(8) - dw - px(8) - text_x).max(px(20));
+        cv.draw_text_ellipsis(
+            ui_font,
+            &track.title,
+            (text_x, px(rect.y + 19)),
+            if selected { 12.5 } else { 12.0 } * scale,
+            theme.text,
+            text_w,
+        );
+        cv.draw_text_ellipsis(
+            ui_font,
+            &track.artist,
+            (text_x, px(rect.y + 34)),
+            10.0 * scale,
+            theme.text_dim,
+            text_w,
+        );
+        cv.draw_text(
+            mono_font,
+            &dur,
+            (px(rect.right()) - px(8) - dw, px(rect.y + 25)),
+            dsize,
+            theme.text_muted,
+            dw + 4,
+        );
+    }
 
-            for (stage, sy, sh) in rects {
-                let expanded = stage == pipeline_stage;
-                let (title_lbl, summary) = pipeline_stage_summary(status, stage);
-                let node_cy = sy + 11;
-                cv.fill_rounded(
-                    px(16),
-                    px(node_cy - 5),
-                    px(10),
-                    px(10),
-                    px(5),
-                    if expanded {
-                        theme.accent
-                    } else {
-                        theme.elevated
-                    },
-                );
-                cv.stroke_rounded(
-                    (px(16), px(node_cy - 5), px(10), px(10)),
-                    px(5),
-                    bw,
-                    if expanded {
-                        theme.accent
-                    } else {
-                        theme.border_strong
-                    },
-                );
-
-                if expanded {
-                    cv.fill_rounded(
-                        px(34),
-                        px(sy + 1),
-                        px(logical_width as i32 - 44),
-                        px(sh - 2),
-                        px(5),
-                        theme.elevated,
-                    );
-                    cv.stroke_rounded(
-                        (
-                            px(34),
-                            px(sy + 1),
-                            px(logical_width as i32 - 44),
-                            px(sh - 2),
-                        ),
-                        px(5),
-                        bw,
-                        theme.border_strong,
-                    );
-                    cv.draw_text(
-                        mono_font,
-                        title_lbl,
-                        (px(42), px(sy + 14)),
-                        7.5 * scale,
-                        theme.accent,
-                        px(76),
-                    );
-                    cv.draw_text_ellipsis(
-                        mono_font,
-                        &summary,
-                        (px(120), px(sy + 14)),
-                        7.5 * scale,
-                        theme.text_dim,
-                        px(logical_width as i32 - 134),
-                    );
-                    let pairs = pipeline_stage_pairs(status, stage);
-                    for (idx, (k, v)) in pairs.iter().take(8).enumerate() {
-                        let row = idx / 2;
-                        let col = idx % 2;
-                        let col_x = if col == 0 { 42 } else { 198 };
-                        let col_w = if col == 0 { 150 } else { 148 };
-                        let ry = sy + 30 + row as i32 * 15;
-                        let line = format!("{k}: {v}");
-                        cv.draw_text_ellipsis(
-                            ui_font,
-                            &line,
-                            (px(col_x), ry_px(ry, scale)),
-                            8.2 * scale,
-                            theme.text,
-                            px(col_w),
-                        );
-                    }
-                } else {
-                    cv.draw_text(
-                        mono_font,
-                        title_lbl,
-                        (px(36), px(sy + 14)),
-                        7.5 * scale,
-                        theme.text_dim,
-                        px(80),
-                    );
-                    cv.draw_text_ellipsis(
-                        mono_font,
-                        &summary,
-                        (px(120), px(sy + 14)),
-                        7.5 * scale,
-                        theme.text_muted,
-                        px(logical_width as i32 - 132),
-                    );
-                }
-            }
+    let head_top = mini_pinned_head_top(slots);
+    draw_section_head(
+        cv,
+        mono_font,
+        theme,
+        MINI_PAD + 2,
+        logical_width - MINI_PAD,
+        head_top,
+        "Pinned playlists",
+        scale,
+        &px,
+    );
+    let pills = core.mini_pills_geometry();
+    if pills.is_empty() {
+        cv.draw_text(
+            ui_font,
+            "No saved playlists yet · use /playlist save",
+            (px(MINI_PAD + 4), px(mini_pills_top(slots) + 16)),
+            9.5 * scale,
+            theme.text_muted,
+            px(logical_width - 2 * MINI_PAD - 8),
+        );
+    } else {
+        for (rect, name) in pills {
+            cv.fill_rounded(
+                px(rect.x),
+                px(rect.y),
+                px(rect.w),
+                px(rect.h),
+                px(8),
+                theme.drawer,
+            );
+            cv.stroke_rounded(
+                (px(rect.x), px(rect.y), px(rect.w), px(rect.h)),
+                px(8),
+                bw,
+                theme.border,
+            );
+            cv.draw_text_ellipsis(
+                ui_font,
+                &name,
+                (px(rect.x + 9), px(rect.y + 16)),
+                10.0 * scale,
+                theme.text_dim,
+                px(rect.w - 18),
+            );
         }
     }
 
-    let viz_y = px(logical_height as i32 - 3);
-    let viz_h = px(2).max(1);
-    let playing_now = status.is_some_and(|s| s.playing && !s.paused);
-    let step_x = px(4).max(2);
-    let mut vx = px(8);
-    let end_vx = px(logical_width as i32 - 8);
-    let mut idx = 0usize;
-    while vx + step_x <= end_vx {
-        let wave = if playing_now {
-            let phase = disc_angle * 10.0 + idx as f32 * 0.42;
-            0.22 + 0.35 * (phase.sin() * 0.5 + 0.5)
-        } else {
-            0.18
-        };
-        let alpha = (wave * 255.0).round() as u8;
-        let seg_col = bgra_a(theme.accent[2], theme.accent[1], theme.accent[0], alpha);
-        cv.fill_rect(vx, viz_y, (step_x - 1).max(1), viz_h, seg_col);
-        vx += step_x;
-        idx += 1;
+    if let Some(pop) = core.picker_pop_rect() {
+        draw_picker_popup(
+            cv,
+            pop,
+            &core.picker_playlists,
+            theme,
+            ui_font,
+            mono_font,
+            scale,
+        );
     }
-}
-
-fn ry_px(value: i32, scale: f32) -> i32 {
-    (value as f32 * scale).round() as i32
 }

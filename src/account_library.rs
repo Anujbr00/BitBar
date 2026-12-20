@@ -42,6 +42,7 @@ const LIBRARY: &str = "FEmusic_liked_playlists";
 const MAX_PAGES: usize = 10;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Playlist {
     pub id: String,
     pub title: String,

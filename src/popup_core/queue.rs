@@ -6,164 +6,11 @@ pub enum MiniDrag {
     Volume,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MiniPanel {
-    Collapsed,
-    Queue,
-    Playlists,
-    Pipeline,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MiniTab {
-    Queue,
-    Playlists,
-    Pipeline,
-    Autoplay,
-}
-
-impl MiniTab {
-    pub const ALL: [Self; 4] = [Self::Queue, Self::Playlists, Self::Pipeline, Self::Autoplay];
-
-    pub fn rect(self) -> (i32, i32, i32, i32) {
-        let y = MINI_TABS_Y;
-        match self {
-            Self::Queue => (10, y, 88, MINI_TAB_H),
-            Self::Playlists => (104, y, 88, MINI_TAB_H),
-            Self::Pipeline => (198, y, 88, MINI_TAB_H),
-            Self::Autoplay => (292, y, 58, MINI_TAB_H),
-        }
-    }
-}
-
-pub fn mini_tab_at(x: f64, y: f64) -> Option<MiniTab> {
-    MiniTab::ALL.into_iter().find(|tab| {
-        let (rx, ry, rw, rh) = tab.rect();
-        (f64::from(rx)..=f64::from(rx + rw)).contains(&x)
-            && (f64::from(ry)..=f64::from(ry + rh)).contains(&y)
-    })
-}
-
-pub fn mini_pipeline_stage_rects(expanded: usize) -> [(usize, i32, i32); 5] {
-    let mut out = [(0, 0, 0); 5];
-    let mut y = MINI_QUEUE_START as i32;
-    for (stage, slot) in out.iter_mut().enumerate() {
-        let h = if stage == expanded {
-            MINI_PIPELINE_EXPANDED_H
-        } else {
-            MINI_PIPELINE_COLLAPSED_H
-        };
-        *slot = (stage, y, h);
-        y += h;
-    }
-    out
-}
-
-pub fn mini_pipeline_stage_at(x: f64, y: f64, expanded: usize) -> Option<usize> {
-    if !(10.0..=f64::from(MINI_WIDTH - 10)).contains(&x) {
-        return None;
-    }
-    mini_pipeline_stage_rects(expanded)
-        .into_iter()
-        .find_map(|(stage, sy, sh)| {
-            (f64::from(sy)..=f64::from(sy + sh))
-                .contains(&y)
-                .then_some(stage)
-        })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MiniButton {
-    Shuffle,
-    Prev,
-    Toggle,
-    Next,
-    Repeat,
-}
-
-impl MiniButton {
-    pub const ALL: [Self; 5] = [
-        Self::Shuffle,
-        Self::Prev,
-        Self::Toggle,
-        Self::Next,
-        Self::Repeat,
-    ];
-
-    pub fn center(self, width: i32) -> i32 {
-        let offset = width / 2 - 180;
-        match self {
-            Self::Shuffle => 68 + offset,
-            Self::Prev => 137 + offset,
-            Self::Toggle => width / 2,
-            Self::Next => 223 + offset,
-            Self::Repeat => 293 + offset,
-        }
-    }
-
-    pub fn hit_half_width(self) -> f64 {
-        match self {
-            Self::Prev | Self::Toggle | Self::Next => f64::from(MINI_TRANSPORT_SIZE / 2),
-            Self::Shuffle | Self::Repeat => 14.0,
-        }
-    }
-
-    pub fn command(self) -> &'static str {
-        match self {
-            Self::Prev => "prev",
-            Self::Toggle => "toggle",
-            Self::Next => "next",
-            Self::Shuffle => "shuffle",
-            Self::Repeat => "repeat",
-        }
-    }
-}
-
-pub fn mini_button_at(width: i32, x: f64, y: f64) -> Option<MiniButton> {
-    if !(f64::from(MINI_TRANSPORT_Y)..f64::from(MINI_TRANSPORT_Y + MINI_TRANSPORT_SIZE))
-        .contains(&y)
-    {
-        return None;
-    }
-    MiniButton::ALL.into_iter().find(|button| {
-        let half = button.hit_half_width();
-        let dx = x - f64::from(button.center(width));
-        if *button == MiniButton::Toggle {
-            let dy = y - f64::from(MINI_TRANSPORT_Y + MINI_TRANSPORT_SIZE / 2);
-            dx * dx + dy * dy <= half * half
-        } else {
-            dx.abs() <= half
-        }
-    })
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MiniLaunchOptions {
     pub anchor_x: Option<i32>,
     pub anchor_y: Option<i32>,
     pub screen_width: Option<i32>,
-}
-
-pub fn mini_window_height(
-    panel: MiniPanel,
-    status: Option<&daemon::Status>,
-    playlist_rows: usize,
-) -> u32 {
-    match panel {
-        MiniPanel::Collapsed => MINI_COLLAPSED_HEIGHT,
-        MiniPanel::Queue => {
-            let rows = status
-                .map(|s| s.up_next.len().min(MINI_MAX_QUEUE_ROWS))
-                .unwrap_or(0)
-                .max(1) as u32;
-            MINI_QUEUE_START + rows * MINI_QUEUE_ROW_HEIGHT + 11
-        }
-        MiniPanel::Playlists => {
-            let visible_lists = playlist_rows.clamp(1, MINI_MAX_PLAYLIST_ROWS);
-            MINI_QUEUE_START + (visible_lists as u32 + 1) * MINI_QUEUE_ROW_HEIGHT + 11
-        }
-        MiniPanel::Pipeline => MINI_DRAWER_Y + MINI_PIPELINE_TOTAL_H,
-    }
 }
 
 pub fn spawn_mini() -> Result<(), String> {
@@ -271,62 +118,167 @@ impl PopupCore {
         }
     }
 
-    pub fn mini_playlist_rows_len(&self) -> usize {
-        self.mini_playlists.len() + self.mini_account_playlists.len()
+    pub fn mini_pinned_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .mini_playlists
+            .iter()
+            .map(|item| item.name.clone())
+            .collect();
+        for account in &self.mini_account_playlists {
+            if names.len() >= 4 {
+                break;
+            }
+            if !names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&account.title))
+            {
+                names.push(account.title.clone());
+            }
+        }
+        names.truncate(4);
+        names
     }
 
-    pub(super) fn load_mini_playlists(&mut self) {
-        self.mini_playlists = playlist::list();
-        self.mini_playlists_loaded = true;
-        if crate::auth::status().logged_in
-            && self.mini_account_playlists.is_empty()
-            && self.palette_job.is_none()
+    pub fn mini_pills_geometry(&self) -> Vec<(layout::Rect, String)> {
+        let slots = mini_rows_slots(self.status.as_ref());
+        let names = self.mini_pinned_names();
+        let rects = mini_pill_rects(&self.font, &names, slots);
+        rects
+            .into_iter()
+            .zip(names)
+            .collect()
+    }
+
+    pub fn picker_row_count(&self) -> usize {
+        self.picker_playlists
+            .len()
+            .clamp(1, SEARCH_PICKER_MAX_ROWS)
+    }
+
+    pub fn picker_pop_rect(&self) -> Option<layout::Rect> {
+        if !self.picker_open {
+            return None;
+        }
+        let add = if self.mode == PopupMode::Mini {
+            let geom = now_playing_geometry(NowPlayingStyle::Mini, mini_np_rect());
+            geom.add
+        } else {
+            let content_top = self.search_content_top();
+            let geom = now_playing_geometry(NowPlayingStyle::Search, search_np_rect(content_top));
+            geom.add
+        };
+        let rows = self.picker_row_count();
+        Some(if self.mode == PopupMode::Mini {
+            floating_picker_pop_rect(
+                add,
+                rows,
+                MINI_PAD,
+                MINI_WIDTH as i32 - MINI_PAD,
+                MINI_NP_TOP,
+            )
+        } else {
+            search_picker_pop_rect(add, rows)
+        })
+    }
+
+    pub fn volume_pop_open(&self) -> bool {
+        self.drag_target == Some(MiniDrag::Volume)
+            || (self.volume_pop_hover && self.status.is_some())
+    }
+
+    pub fn open_picker(&mut self, track: Option<Track>) {
+        let Some(track) = track.or_else(|| {
+            self.status
+                .as_ref()
+                .and_then(|status| status.track.as_ref())
+                .cloned()
+        }) else {
+            self.set_transient_message("Play a song first".into());
+            return;
+        };
+        let playlists = playlist::list();
+        if playlists.is_empty() {
+            self.set_transient_message("No saved playlists yet · use /playlist".into());
+            return;
+        }
+        self.picker_playlists = playlists;
+        self.picker_track = Some(track);
+        self.picker_open = true;
+        self.search_actions_open = false;
+        self.volume_pop_hover = false;
+        self.drag_target = None;
+    }
+
+    pub fn close_picker(&mut self) {
+        self.picker_open = false;
+        self.picker_track = None;
+        self.volume_pop_hover = false;
+    }
+
+    pub fn set_transient_message(&mut self, message: String) {
+        if self.mode == PopupMode::Mini {
+            self.mini_added_flash = Some((message, Instant::now()));
+        } else {
+            self.message = message;
+        }
+    }
+
+    pub fn add_picker_row(&mut self, row: usize) {
+        let Some(track) = self.picker_track.clone() else {
+            self.close_picker();
+            return;
+        };
+        let Some(item) = self.picker_playlists.get(row).cloned() else {
+            self.close_picker();
+            return;
+        };
+        match playlist::add_track(&item.name, &track) {
+            Ok((pl, added)) => {
+                let note = if added {
+                    format!("Added to {}", pl.name)
+                } else {
+                    format!("Already in {}", pl.name)
+                };
+                self.set_transient_message(note);
+                let list = playlist::list();
+                self.mini_playlists = list.clone();
+                self.search_playlists = list;
+                self.saved_playlist_names =
+                    playlist::list().into_iter().map(|p| p.name).collect();
+            }
+            Err(error) => self.set_transient_message(error),
+        }
+        self.close_picker();
+    }
+
+    pub fn open_playlist_index(&mut self, index: usize) {
+        if let Some(item) = self.mini_playlists.get(index).cloned() {
+            self.send_search_or_mini_command("playlist-open", &item.name, None);
+            return;
+        }
+        let local_len = self.mini_playlists.len();
+        if let Some(account) = self.mini_account_playlists.get(index.saturating_sub(local_len)).cloned()
         {
-            self.start_palette_job(|| {
-                account_library::playlists()
-                    .map(|listing| PaletteCompletion::MiniAccountPlaylists(listing.items))
+            let id = account.id.clone();
+            let title = account.title.clone();
+            self.message = format!("Loading {title}…");
+            self.start_palette_job(move || {
+                let listing = account_library::tracks(&id)?;
+                Ok(PaletteCompletion::MiniPlayTracks(listing.items))
             });
         }
     }
 
-    pub(super) fn toggle_mini_panel(&mut self, target: MiniPanel) {
-        if self.mini_new_playlist.is_some() && target != MiniPanel::Playlists {
-            self.mini_new_playlist = None;
-        }
-        self.mini_panel = if self.mini_panel == target {
-            MiniPanel::Collapsed
+    fn send_search_or_mini_command(&mut self, cmd: &str, query: &str, value: Option<f64>) {
+        if self.mode == PopupMode::Mini {
+            self.mini_request(cmd, query, value, Vec::new(), 0);
         } else {
-            target
-        };
-        if self.mini_panel == MiniPanel::Playlists && !self.mini_playlists_loaded {
-            self.load_mini_playlists();
-        }
-    }
-
-    pub(super) fn submit_mini_new_playlist(&mut self) {
-        let Some(name) = self.mini_new_playlist.take() else {
-            return;
-        };
-        let name = name.trim().to_owned();
-        if name.is_empty() {
-            return;
-        }
-        let Some(track) = self.status.as_ref().and_then(|s| s.track.clone()) else {
-            self.mini_added_flash = Some((
-                "Play a song first to create a playlist".into(),
-                Instant::now(),
-            ));
-            return;
-        };
-        match playlist::add_track(&name, &track) {
-            Ok((pl, _)) => {
-                self.mini_playlists = playlist::list();
-                self.mini_playlists_loaded = true;
-                self.mini_added_flash = Some((format!("Saved to {}", pl.name), Instant::now()));
-                self.message.clear();
-            }
-            Err(err) => {
-                self.mini_added_flash = Some((err, Instant::now()));
+            match self.send_palette(cmd, query, value, 0) {
+                Ok(()) => {
+                    self.outcome = Some("Playing saved playlist".into());
+                    self.exit = true;
+                }
+                Err(error) => self.message = error,
             }
         }
     }
@@ -369,130 +321,111 @@ impl PopupCore {
         self.mini_request(command, "", value, Vec::new(), index);
     }
 
-    pub(super) fn add_current_track_to_playlist_row(&mut self, total_idx: usize) {
-        let Some(track) = self.status.as_ref().and_then(|s| s.track.clone()) else {
-            self.mini_added_flash = Some(("Play a song first".into(), Instant::now()));
-            return;
-        };
-        let local_len = self.mini_playlists.len();
-        if total_idx < local_len {
-            let name = self.mini_playlists[total_idx].name.clone();
-            match playlist::add_track(&name, &track) {
-                Ok((_, added)) => {
-                    self.mini_playlists = playlist::list();
-                    let note = if added {
-                        format!("Added to {name}")
-                    } else {
-                        format!("Already in {name}")
-                    };
-                    self.mini_added_flash = Some((note, Instant::now()));
-                }
-                Err(err) => self.mini_added_flash = Some((err, Instant::now())),
-            }
-        } else if let Some(acct) = self.mini_account_playlists.get(total_idx - local_len) {
-            let id = acct.id.clone();
-            let title = acct.title.clone();
-            let vid = track.video_id.clone();
-            self.mini_added_flash = Some((format!("Adding to {title}…"), Instant::now()));
-            self.start_palette_job(move || {
-                account_library::add_to_playlist(&id, &vid)?;
-                Ok(PaletteCompletion::AddedAccountPlaylist(title))
-            });
+    pub(super) fn np_geometry(&self) -> NowPlayingGeometry {
+        if self.mode == PopupMode::Mini {
+            now_playing_geometry(NowPlayingStyle::Mini, mini_np_rect())
+        } else {
+            let content_top = self.search_content_top();
+            now_playing_geometry(NowPlayingStyle::Search, search_np_rect(content_top))
         }
+    }
+
+    /// Current volume shown in the 0..100 popover slider and label.
+    pub fn volume_slider_value(&self) -> f64 {
+        if self.drag_target == Some(MiniDrag::Volume) {
+            self.drag_value.clamp(0.0, 100.0)
+        } else {
+            self.status
+                .as_ref()
+                .map(|s| s.volume.clamp(0.0, 100.0))
+                .unwrap_or(100.0)
+        }
+    }
+
+    pub fn seek_ratio(&self) -> f32 {
+        let duration = self.status.as_ref().map(|s| s.duration).unwrap_or(0.0);
+        if duration <= 0.0 {
+            return 0.0;
+        }
+        let pos = if self.drag_target == Some(MiniDrag::Scrub) {
+            self.drag_value
+        } else {
+            self.status.as_ref().map(|s| s.position).unwrap_or(0.0)
+        };
+        ((pos / duration).clamp(0.0, 1.0)) as f32
     }
 
     pub(super) fn click_mini(&mut self, x: f64, y: f64) {
-        let base_w = MINI_WIDTH as i32;
-        if let Some(button) = mini_button_at(base_w, x, y) {
-            self.mini_command(button.command(), None);
-        } else if (f64::from(MINI_SCRUB_Y - 4)..=f64::from(MINI_SCRUB_Y + 16)).contains(&y)
-            && x >= f64::from(MINI_PROGRESS_GUTTER)
-            && x <= f64::from(MINI_WIDTH) - f64::from(MINI_PROGRESS_GUTTER)
-        {
-            self.drag_target = Some(MiniDrag::Scrub);
-            self.update_mini_drag(x, false);
-        } else if (f64::from(MINI_VOLUME_Y - 4)..=f64::from(MINI_VOLUME_Y + 16)).contains(&y)
-            && x >= f64::from(MINI_VOLUME_LEFT)
-            && x <= f64::from(MINI_WIDTH) - f64::from(MINI_VOLUME_RIGHT)
-        {
-            self.drag_target = Some(MiniDrag::Volume);
-            self.update_mini_drag(x, false);
-        } else if let Some(tab) = mini_tab_at(x, y) {
-            match tab {
-                MiniTab::Queue => self.toggle_mini_panel(MiniPanel::Queue),
-                MiniTab::Playlists => self.toggle_mini_panel(MiniPanel::Playlists),
-                MiniTab::Pipeline => self.toggle_mini_panel(MiniPanel::Pipeline),
-                MiniTab::Autoplay => {
-                    self.mini_request("autoplay-set", "toggle", None, Vec::new(), 0)
-                }
-            }
-        } else if self.mini_panel == MiniPanel::Queue && y >= MINI_QUEUE_START as f64 {
-            let q_len = self.status.as_ref().map(|s| s.up_next.len()).unwrap_or(0);
-            let visible_q = q_len.clamp(1, MINI_MAX_QUEUE_ROWS);
-            let q_bottom = f64::from(MINI_QUEUE_START + visible_q as u32 * MINI_QUEUE_ROW_HEIGHT);
-            if y >= q_bottom {
-                return;
-            }
-            let row = ((y - f64::from(MINI_QUEUE_START) + self.mini_queue_scroll.current.max(0.0))
-                / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
-            if let Some(status) = self.status.as_ref() {
-                if row < status.up_next.len() {
-                    if let Some(index) = daemon::upcoming_index(
-                        status.queue_index,
-                        status.queue_length,
-                        status.repeat,
-                        row,
-                    ) {
-                        self.mini_command_at("queue-select", None, index);
+        let geom = self.np_geometry();
+        if self.picker_open {
+            if let Some(pop) = self.picker_pop_rect() {
+                if pop.contains(x, y) {
+                    for row in 0..self.picker_row_count() {
+                        if search_picker_row_rect(pop, row).contains(x, y) {
+                            self.add_picker_row(row);
+                            return;
+                        }
                     }
+                    return;
+                }
+                self.close_picker();
+            }
+        }
+        if self.volume_pop_open() {
+            let pop = geom.volume_pop;
+            if pop.contains(x, y) {
+                if geom.volume_slider.contains(x, y) {
+                    self.drag_target = Some(MiniDrag::Volume);
+                    self.update_drag(x, false);
+                }
+                return;
+            }
+            self.volume_pop_hover = false;
+        }
+        if let Some(button) = geom.transport_at(x, y) {
+            match button {
+                TransportButton::Prev => self.mini_command("prev", None),
+                TransportButton::Toggle => self.mini_command("toggle", None),
+                TransportButton::Next => self.mini_command("next", None),
+                TransportButton::Add => self.open_picker(None),
+                TransportButton::Volume => self.volume_pop_hover = true,
+            }
+            return;
+        }
+        if geom.seek.contains(x, y) {
+            self.drag_target = Some(MiniDrag::Scrub);
+            self.update_drag(x, false);
+            return;
+        }
+        let slots = mini_rows_slots(self.status.as_ref());
+        if let Some(row) = mini_row_at(slots, x, y) {
+            if row == 0 {
+                self.mini_command("toggle", None);
+            } else if let Some(status) = self.status.as_ref() {
+                if let Some(index) = daemon::upcoming_index(
+                    status.queue_index,
+                    status.queue_length,
+                    status.repeat,
+                    row - 1,
+                ) {
+                    self.mini_command_at("queue-select", None, index);
                 }
             }
-        } else if self.mini_panel == MiniPanel::Playlists && y >= MINI_QUEUE_START as f64 {
-            let total_lists = self.mini_playlist_rows_len();
-            let visible_lists = total_lists.clamp(1, MINI_MAX_PLAYLIST_ROWS);
-            let list_bottom =
-                f64::from(MINI_QUEUE_START + visible_lists as u32 * MINI_QUEUE_ROW_HEIGHT);
-            if y >= list_bottom && y < list_bottom + f64::from(MINI_QUEUE_ROW_HEIGHT) {
-                self.mini_new_playlist = Some(String::new());
+            return;
+        }
+        for (index, (rect, _name)) in self.mini_pills_geometry().into_iter().enumerate() {
+            if rect.contains(x, y) {
+                self.open_playlist_index(index);
                 return;
-            }
-            if total_lists == 0 || y >= list_bottom {
-                return;
-            }
-            let row = ((y - f64::from(MINI_QUEUE_START)
-                + self.mini_playlist_scroll.current.max(0.0))
-                / f64::from(MINI_QUEUE_ROW_HEIGHT)) as usize;
-            if row >= total_lists {
-                return;
-            }
-            if x >= MINI_PLAYLIST_ADD_X {
-                self.add_current_track_to_playlist_row(row);
-                return;
-            }
-            let local_len = self.mini_playlists.len();
-            if row < local_len {
-                let name = self.mini_playlists[row].name.clone();
-                self.mini_panel = MiniPanel::Queue;
-                self.mini_request("playlist-open", &name, None, Vec::new(), 0);
-            } else if let Some(acct) = self.mini_account_playlists.get(row - local_len) {
-                let id = acct.id.clone();
-                self.message = format!("Loading {}…", acct.title);
-                self.start_palette_job(move || {
-                    let listing = account_library::tracks(&id)?;
-                    Ok(PaletteCompletion::MiniPlayTracks(listing.items))
-                });
-            }
-        } else if self.mini_panel == MiniPanel::Pipeline {
-            if let Some(stage) = mini_pipeline_stage_at(x, y, self.mini_pipeline_stage) {
-                self.mini_pipeline_stage = stage;
             }
         }
     }
 
-    pub fn update_mini_drag(&mut self, x: f64, commit: bool) -> bool {
+    pub fn update_drag(&mut self, x: f64, commit: bool) -> bool {
         let Some(target) = self.drag_target else {
             return false;
         };
+        let geom = self.np_geometry();
         let (command, value) = match target {
             MiniDrag::Scrub => {
                 let duration = self
@@ -501,17 +434,22 @@ impl PopupCore {
                     .map(|status| status.duration)
                     .unwrap_or(0.0);
                 if duration <= 0.0 {
-                    return false;
+                    if commit {
+                        self.drag_target = None;
+                    }
+                    return commit;
                 }
-                let gutter = f64::from(MINI_PROGRESS_GUTTER);
-                let ratio = ((x - gutter) / (f64::from(MINI_WIDTH) - 2.0 * gutter)).clamp(0.0, 1.0);
+                let left = f64::from(geom.seek.x);
+                let width = f64::from(geom.seek.w.max(1));
+                let ratio = ((x - left) / width).clamp(0.0, 1.0);
                 ("mpris-set-position", ratio * duration)
             }
             MiniDrag::Volume => {
-                let ratio = ((x - f64::from(MINI_VOLUME_LEFT))
-                    / (f64::from(MINI_WIDTH) - f64::from(MINI_VOLUME_LEFT + MINI_VOLUME_RIGHT)))
-                .clamp(0.0, 1.0);
-                ("mpris-volume", ratio * 130.0)
+                let slider = geom.volume_slider;
+                let left = f64::from(slider.x) + 6.0;
+                let width = (f64::from(slider.w) - 12.0).max(1.0);
+                let ratio = ((x - left) / width).clamp(0.0, 1.0);
+                ("mpris-volume", ratio * 100.0)
             }
         };
         self.drag_value = value;
