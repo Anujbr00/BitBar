@@ -661,7 +661,7 @@ impl PopupCore {
             .is_some_and(|s| s.playing && !s.paused);
         if is_actively_playing {
             let dt = self.disc_last_tick.elapsed().as_secs_f32();
-            if dt >= 0.02 {
+            if dt >= 1.0 / 60.0 {
                 self.disc_angle =
                     (self.disc_angle + dt * (std::f32::consts::TAU / 4.0)) % std::f32::consts::TAU;
                 self.disc_last_tick = Instant::now();
