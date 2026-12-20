@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/ui-redesign.png" alt="BitBar UI redesign: the search popup with hero clock, now-playing card and results, alongside the music-first mini player" width="100%">
+  <img src="assets/ui-redesign.png" alt="BitBar logo and Music without the app headline, with the redesigned search popup and the music-first mini player" width="100%">
 </p>
 
 ## Music without the app
