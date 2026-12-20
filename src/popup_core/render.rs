@@ -1,6 +1,6 @@
-use super::*;
-use crate::ui::{local_time_parts, greeting_for_hour};
 use super::layout::MINI_RADIUS;
+use super::*;
+use crate::ui::{greeting_for_hour, local_time_parts};
 
 fn format_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -17,8 +17,7 @@ impl PopupCore {
         self.last_anim_tick = Instant::now();
         let dt32 = dt as f32;
         // Prototype animations: horizon wave `ts / 900`, colon breathe 2.4s cycle.
-        self.horizon_phase = (self.horizon_phase + dt32 * (1000.0 / 900.0))
-            % std::f32::consts::TAU;
+        self.horizon_phase = (self.horizon_phase + dt32 * (1000.0 / 900.0)) % std::f32::consts::TAU;
         self.breath_phase = (self.breath_phase + dt32 / 2.4) % 1.0;
         let a = self.search_scroll.step(dt);
         let b = self.command_scroll.step(dt);
@@ -242,6 +241,7 @@ fn draw_scrollbar(
 /// Draw a row title with the first case-insensitive needle match in the
 /// highlight color (prototype `.row-title mark`). Falls back to plain ellipsis
 /// when the title does not fit the budget.
+#[allow(clippy::too_many_arguments)]
 fn draw_title_highlight(
     cv: &mut Canvas<'_>,
     ui_font: &Font,
@@ -294,20 +294,22 @@ fn find_case_insensitive(text: &str, needle: &str) -> Option<(usize, usize)> {
     'outer: for start in 0..=(hay.len() - pat.len()) {
         for (j, pc) in pat.iter().enumerate() {
             let hc = hay[start + j];
-            if hc != *pc
-                && !hc.eq_ignore_ascii_case(pc)
-                && hc.to_lowercase().ne(pc.to_lowercase())
+            if hc != *pc && !hc.eq_ignore_ascii_case(pc) && hc.to_lowercase().ne(pc.to_lowercase())
             {
                 continue 'outer;
             }
         }
         let byte_start = hay[..start].iter().map(|c| c.len_utf8()).sum();
-        let byte_len = hay[start..start + pat.len()].iter().map(|c| c.len_utf8()).sum();
+        let byte_len = hay[start..start + pat.len()]
+            .iter()
+            .map(|c| c.len_utf8())
+            .sum();
         return Some((byte_start, byte_len));
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_section_head(
     cv: &mut Canvas<'_>,
     mono_font: &Font,
@@ -471,9 +473,7 @@ fn draw_now_playing(
         qtw + 4,
     );
 
-    let title = track
-        .map(|t| t.title.as_str())
-        .unwrap_or("Nothing playing");
+    let title = track.map(|t| t.title.as_str()).unwrap_or("Nothing playing");
     cv.draw_text_ellipsis(
         ui_font,
         title,
@@ -564,23 +564,9 @@ fn draw_now_playing(
         let active = button == TransportButton::Volume && volume_open;
         let is_play = button == TransportButton::Toggle;
         if is_play {
-            cv.fill_rounded(
-                px(r.x),
-                px(r.y),
-                px(r.w),
-                px(r.h),
-                px(8),
-                theme.text,
-            );
+            cv.fill_rounded(px(r.x), px(r.y), px(r.w), px(r.h), px(8), theme.text);
         } else if hovered || active {
-            cv.fill_rounded(
-                px(r.x),
-                px(r.y),
-                px(r.w),
-                px(r.h),
-                px(7),
-                theme.hover,
-            );
+            cv.fill_rounded(px(r.x), px(r.y), px(r.w), px(r.h), px(7), theme.hover);
         }
         let icon = match button {
             TransportButton::Prev => Icon::Previous,
@@ -597,7 +583,11 @@ fn draw_now_playing(
             theme.text_dim
         };
         let draw_sz = if is_play {
-            px(if geom.style == NowPlayingStyle::Search { 13 } else { 10 })
+            px(if geom.style == NowPlayingStyle::Search {
+                13
+            } else {
+                10
+            })
         } else {
             px(icon_base)
         };
@@ -611,7 +601,14 @@ fn draw_now_playing(
     }
 
     if volume_open {
-        draw_volume_pop(cv, geom, theme, mono_font, scale, core.volume_slider_value());
+        draw_volume_pop(
+            cv,
+            geom,
+            theme,
+            mono_font,
+            scale,
+            core.volume_slider_value(),
+        );
     }
 }
 
@@ -650,7 +647,14 @@ fn draw_volume_pop(
     let slider = geom.volume_slider;
     let mid = px(slider.y + slider.h / 2);
     let th = px(4).max(2);
-    cv.fill_rounded(px(slider.x), mid - th / 2, px(slider.w), th, px(2), theme.border_strong);
+    cv.fill_rounded(
+        px(slider.x),
+        mid - th / 2,
+        px(slider.w),
+        th,
+        px(2),
+        theme.border_strong,
+    );
     let ratio = (value.clamp(0.0, 100.0) / 100.0) as f32;
     let fillw = (px(slider.w) as f32 * ratio).round() as i32;
     if fillw > 0 {
@@ -866,7 +870,13 @@ fn render_search(
         (px(input_right) - px(input_left) - counter_w - chip_w - chip_gap).max(px(40));
     let caret_w = (1.5 * scale).ceil().max(1.0) as i32;
     if query.is_empty() {
-        cv.fill_rect(px(input_left), px(SEARCH_HEADER_TOP + 16), caret_w, px(16), theme.accent_lit);
+        cv.fill_rect(
+            px(input_left),
+            px(SEARCH_HEADER_TOP + 16),
+            caret_w,
+            px(16),
+            theme.accent_lit,
+        );
         cv.draw_text(
             ui_font,
             "Search music, type / for commands",
@@ -887,7 +897,13 @@ fn render_search(
         );
         if q_w < field_max_w - px(6) {
             let caret_x = px(input_left) + q_w + px(2);
-            cv.fill_rect(caret_x, px(SEARCH_HEADER_TOP + 16), caret_w, px(16), theme.accent_lit);
+            cv.fill_rect(
+                caret_x,
+                px(SEARCH_HEADER_TOP + 16),
+                caret_w,
+                px(16),
+                theme.accent_lit,
+            );
             if let Some(suffix) = core.ghost_suffix() {
                 let ghost_x = caret_x + caret_w + px(1);
                 let ghost_budget = px(input_left) + field_max_w - ghost_x;
@@ -918,7 +934,12 @@ fn render_search(
             let chip_y = px(SEARCH_HEADER_TOP + (SEARCH_HEADER_H - 20) / 2);
             let chip_x = px(input_right) - counter_w - chip_w - chip_gap;
             cv.fill_rounded(chip_x, chip_y, chip_w, chip_h, px(6), theme.accent_bg);
-            cv.stroke_rounded((chip_x, chip_y, chip_w, chip_h), px(6), bw, theme.border_strong);
+            cv.stroke_rounded(
+                (chip_x, chip_y, chip_w, chip_h),
+                px(6),
+                bw,
+                theme.border_strong,
+            );
             cv.draw_text(
                 mono_font,
                 mode_text,
@@ -1095,12 +1116,7 @@ fn render_search(
             let kw = text_width(mono_font, key, ksize).ceil() as i32;
             let cap_w = (kw + px(12)).max(px(40));
             cv.fill_rounded(px(x), px(y), cap_w, px(22), px(5), theme.drawer);
-            cv.stroke_rounded(
-                (px(x), px(y), cap_w, px(22)),
-                px(5),
-                bw,
-                theme.border,
-            );
+            cv.stroke_rounded((px(x), px(y), cap_w, px(22)), px(5), bw, theme.border);
             cv.draw_text(
                 mono_font,
                 key,
@@ -1155,7 +1171,11 @@ fn render_search(
                     (px(tile.x), px(tile.y), px(tile.w), px(tile.h)),
                     px(10),
                     bw,
-                    if hovered { theme.border_strong } else { theme.border },
+                    if hovered {
+                        theme.border_strong
+                    } else {
+                        theme.border
+                    },
                 );
                 // Full-width swatch (prototype `.pl-swatch`) with an accent wash + initials.
                 let sw = px(tile.w - 20);
@@ -1165,9 +1185,10 @@ fn render_search(
                 cv.fill_rounded(sx, sy, sw, sh, px(6), theme.elevated);
                 let accent = theme.accent;
                 cv.fill_rounded_fn(sx, sy, sw, sh, px(6), |pxx, pyy| {
-                    let t = 1.0 - ((pxx - sx) as f32 / sw.max(1) as f32
-                        + (pyy - sy) as f32 / sh.max(1) as f32)
-                        / 2.0;
+                    let t = 1.0
+                        - ((pxx - sx) as f32 / sw.max(1) as f32
+                            + (pyy - sy) as f32 / sh.max(1) as f32)
+                            / 2.0;
                     let a = (0.30 * t * 255.0).round().clamp(0.0, 255.0) as u8;
                     (a > 0).then(|| crate::ui::with_color_alpha(accent, a))
                 });
@@ -1211,7 +1232,14 @@ fn render_search(
             px(12),
             theme.drawer,
         );
-        cv.draw_hero_glow(px(hero.x), px(hero.y), px(hero.w), px(hero.h), px(12), theme);
+        cv.draw_hero_glow(
+            px(hero.x),
+            px(hero.y),
+            px(hero.w),
+            px(hero.h),
+            px(12),
+            theme,
+        );
         cv.stroke_rounded(
             (px(hero.x), px(hero.y), px(hero.w), px(hero.h)),
             px(12),
@@ -1302,8 +1330,7 @@ fn render_search(
             // Date + version line (prototype `.date-line`).
             let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
             let months = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
-                "Dec",
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
             ];
             let weekday = weekdays.get(parts.weekday).copied().unwrap_or("Sun");
             let month = months
@@ -1358,14 +1385,13 @@ fn render_search(
                 "No results"
             };
             let lower = msg.to_ascii_lowercase();
-            let color = if lower.contains("error")
-                || lower.contains("failed")
-                || lower.contains("offline")
-            {
-                theme.error
-            } else {
-                theme.text_muted
-            };
+            let color =
+                if lower.contains("error") || lower.contains("failed") || lower.contains("offline")
+                {
+                    theme.error
+                } else {
+                    theme.text_muted
+                };
             cv.draw_text_ellipsis(
                 ui_font,
                 msg,
@@ -1512,7 +1538,11 @@ fn render_search(
                         &sub,
                         (text_x, row_y + px(33)),
                         11.0 * scale,
-                        if is_sel { theme.text_dim } else { theme.text_muted },
+                        if is_sel {
+                            theme.text_dim
+                        } else {
+                            theme.text_muted
+                        },
                         text_w,
                     );
                 }
@@ -2300,8 +2330,6 @@ fn render_commands(
     }
 }
 
-
-
 #[allow(clippy::too_many_arguments)]
 fn render_mini(
     cv: &mut Canvas<'_>,
@@ -2318,7 +2346,12 @@ fn render_mini(
     let bw = px(1).max(1);
     let logical_width = frame.logical_width as i32;
 
-    cv.draw_panel_frame(px(MINI_RADIUS), bw, theme, playing_cover.map(|c| c.as_slice()));
+    cv.draw_panel_frame(
+        px(MINI_RADIUS),
+        bw,
+        theme,
+        playing_cover.map(|c| c.as_slice()),
+    );
 
     // Header: logo, wordmark, and either a transient message or the tag.
     let logo = Rect::new(MINI_PAD + 2, 14, 22, 22);

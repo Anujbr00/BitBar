@@ -47,17 +47,6 @@ pub enum TransportButton {
     Volume,
 }
 
-impl TransportButton {
-    pub fn command(self) -> Option<&'static str> {
-        match self {
-            Self::Prev => Some("prev"),
-            Self::Toggle => Some("toggle"),
-            Self::Next => Some("next"),
-            Self::Add | Self::Volume => None,
-        }
-    }
-}
-
 pub type MiniButton = TransportButton;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +64,6 @@ pub const SEARCH_PAD_X: i32 = 16;
 pub const SEARCH_HEADER_TOP: i32 = 12;
 pub const SEARCH_HEADER_H: i32 = 46;
 pub const SEARCH_DIVIDER_Y: i32 = SEARCH_HEADER_TOP + SEARCH_HEADER_H + 4;
-pub const SEARCH_STRIP_TOP: u32 = (SEARCH_DIVIDER_Y + 1) as u32;
 pub const SEARCH_CONTENT_TOP: u32 = (SEARCH_DIVIDER_Y + 1 + 10) as u32;
 pub const SEARCH_HERO_H: i32 = 106;
 pub const SEARCH_HERO_GAP: i32 = 10;
@@ -149,8 +137,7 @@ pub fn search_row_at(
     scroll_px: f64,
     total: usize,
 ) -> Option<usize> {
-    if total == 0
-        || !(f64::from(SEARCH_PAD_X)..f64::from(WIDTH as i32 - SEARCH_PAD_X)).contains(&x)
+    if total == 0 || !(f64::from(SEARCH_PAD_X)..f64::from(WIDTH as i32 - SEARCH_PAD_X)).contains(&x)
     {
         return None;
     }
@@ -425,13 +412,6 @@ pub const MINI_MAX_QUEUE_ROWS: usize = 3;
 pub const MINI_PILL_H: i32 = 24;
 pub const MINI_PILL_GAP: i32 = 6;
 
-pub const MINI_PANEL_TOP: i32 = MINI_NP_BOTTOM + 8;
-pub const MINI_PANEL_HEAD_H: i32 = 20;
-pub const MINI_PANEL_ROWS_TOP: i32 = MINI_PANEL_TOP + MINI_PANEL_HEAD_H + 8;
-pub const MINI_PANEL_ROW_H: i32 = 26;
-pub const MINI_MAX_PLAYLIST_ROWS: usize = 4;
-pub const MINI_PLAYLIST_ADD_X: f64 = 322.0;
-
 pub fn mini_np_rect() -> Rect {
     Rect::new(MINI_NP_X, MINI_NP_TOP, MINI_NP_W, MINI_NP_H)
 }
@@ -451,8 +431,7 @@ pub fn mini_rows_slots(status: Option<&daemon::Status>) -> usize {
 }
 
 pub fn mini_row_at(slots: usize, x: f64, y: f64) -> Option<usize> {
-    (0..slots.min(MINI_MAX_QUEUE_ROWS))
-        .find(|&row| mini_row_rect(row).contains(x, y))
+    (0..slots.min(MINI_MAX_QUEUE_ROWS)).find(|&row| mini_row_rect(row).contains(x, y))
 }
 
 pub fn mini_rows_bottom(slots: usize) -> i32 {

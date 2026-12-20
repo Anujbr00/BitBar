@@ -624,9 +624,7 @@ fn download_worker_loop(client: &Client, config: HttpStreamConfig, shared: &Arc<
                 if !reached_prefetch_cap && !reached_eof {
                     let is_first = !guard.headers_ready;
                     let use_rng = guard.supports_range != Some(false);
-                    let len = if cursor == 0 && !guard.headers_ready {
-                        initial_chunk
-                    } else if cursor < CHUNK_RAMP_BYTES {
+                    let len = if cursor < CHUNK_RAMP_BYTES {
                         initial_chunk
                     } else {
                         chunk_size

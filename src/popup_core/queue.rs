@@ -91,14 +91,6 @@ pub fn home_tracks(status: Option<&daemon::Status>) -> Vec<Track> {
     list
 }
 
-pub fn mini_play_label(status: Option<&daemon::Status>) -> &'static str {
-    if status.is_some_and(|status| status.playing && !status.paused) {
-        "PAUSE"
-    } else {
-        "PLAY"
-    }
-}
-
 impl PopupCore {
     pub fn refresh_status(&mut self) {
         self.last_status_poll = Instant::now();
@@ -143,16 +135,11 @@ impl PopupCore {
         let slots = mini_rows_slots(self.status.as_ref());
         let names = self.mini_pinned_names();
         let rects = mini_pill_rects(&self.font, &names, slots);
-        rects
-            .into_iter()
-            .zip(names)
-            .collect()
+        rects.into_iter().zip(names).collect()
     }
 
     pub fn picker_row_count(&self) -> usize {
-        self.picker_playlists
-            .len()
-            .clamp(1, SEARCH_PICKER_MAX_ROWS)
+        self.picker_playlists.len().clamp(1, SEARCH_PICKER_MAX_ROWS)
     }
 
     pub fn picker_pop_rect(&self) -> Option<layout::Rect> {
@@ -243,8 +230,7 @@ impl PopupCore {
                 let list = playlist::list();
                 self.mini_playlists = list.clone();
                 self.search_playlists = list;
-                self.saved_playlist_names =
-                    playlist::list().into_iter().map(|p| p.name).collect();
+                self.saved_playlist_names = playlist::list().into_iter().map(|p| p.name).collect();
             }
             Err(error) => self.set_transient_message(error),
         }
@@ -257,7 +243,10 @@ impl PopupCore {
             return;
         }
         let local_len = self.mini_playlists.len();
-        if let Some(account) = self.mini_account_playlists.get(index.saturating_sub(local_len)).cloned()
+        if let Some(account) = self
+            .mini_account_playlists
+            .get(index.saturating_sub(local_len))
+            .cloned()
         {
             let id = account.id.clone();
             let title = account.title.clone();
@@ -269,7 +258,12 @@ impl PopupCore {
         }
     }
 
-    pub(super) fn send_search_or_mini_command(&mut self, cmd: &str, query: &str, value: Option<f64>) {
+    pub(super) fn send_search_or_mini_command(
+        &mut self,
+        cmd: &str,
+        query: &str,
+        value: Option<f64>,
+    ) {
         if self.mode == PopupMode::Mini {
             self.mini_request(cmd, query, value, Vec::new(), 0);
         } else {
@@ -340,19 +334,6 @@ impl PopupCore {
                 .map(|s| s.volume.clamp(0.0, 100.0))
                 .unwrap_or(100.0)
         }
-    }
-
-    pub fn seek_ratio(&self) -> f32 {
-        let duration = self.status.as_ref().map(|s| s.duration).unwrap_or(0.0);
-        if duration <= 0.0 {
-            return 0.0;
-        }
-        let pos = if self.drag_target == Some(MiniDrag::Scrub) {
-            self.drag_value
-        } else {
-            self.status.as_ref().map(|s| s.position).unwrap_or(0.0)
-        };
-        ((pos / duration).clamp(0.0, 1.0)) as f32
     }
 
     pub(super) fn click_mini(&mut self, x: f64, y: f64) {

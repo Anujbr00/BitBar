@@ -285,8 +285,12 @@ impl IncrementalResampler {
                 let b = p1[ch];
                 let c = p2[ch];
                 let d = p3[ch];
-                out.push(0.5 * (2.0 * b + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
-                    + (-a + 3.0 * b - 3.0 * c + d) * t3));
+                out.push(
+                    0.5 * (2.0 * b
+                        + (-a + c) * t
+                        + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                        + (-a + 3.0 * b - 3.0 * c + d) * t3),
+                );
             }
             pos += self.step;
         }
@@ -1050,6 +1054,7 @@ impl NativeAudioHandle {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_stream_on_engine(
         engine: Option<Arc<WarmAudioEngine>>,
         source: Box<dyn MediaSource>,
@@ -1609,9 +1614,7 @@ fn run_decode_worker(
             })
             .map_err(|_| "could not open the audio file".to_owned()),
         AudioInput::Source {
-            source,
-            hint_ext,
-            ..
+            source, hint_ext, ..
         } => Ok((source, hint_ext)),
     };
     let (media, hint_ext) = match media_res {

@@ -304,16 +304,6 @@ pub struct Canvas<'a> {
     pub clip_bottom: i32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct DiscLayout {
-    pub cx: i32,
-    pub cy: i32,
-    pub diameter: i32,
-    pub groove_d: i32,
-    pub hole_d: i32,
-    pub angle_rad: f32,
-}
-
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u8], width: usize, height: usize) -> Self {
         Self {
@@ -482,7 +472,8 @@ impl<'a> Canvas<'a> {
                 let cone_tip = x + size * 46 / 100;
                 for row in (size * 24 / 100)..=(size * 76 / 100) {
                     let dist = (row - size / 2).abs() as f32 / (size as f32 * 0.26);
-                    let reach = ((1.0 - dist).clamp(0.0, 1.0) * (size as f32 * 0.18)).round() as i32;
+                    let reach =
+                        ((1.0 - dist).clamp(0.0, 1.0) * (size as f32 * 0.18)).round() as i32;
                     let start = (x + size * 24 / 100).min(cone_tip - reach);
                     self.fill_rect(start, y + row, cone_tip - start + 1, 1, color);
                 }
@@ -502,7 +493,14 @@ impl<'a> Canvas<'a> {
                             t.max(1),
                             t.max(1),
                             1,
-                            with_alpha(color, if idx == 0 { color[3] } else { (color[3] as u16 * 2 / 3) as u8 }),
+                            with_alpha(
+                                color,
+                                if idx == 0 {
+                                    color[3]
+                                } else {
+                                    (color[3] as u16 * 2 / 3) as u8
+                                },
+                            ),
                         );
                     }
                 }
@@ -595,11 +593,39 @@ impl<'a> Canvas<'a> {
             Icon::Update => {
                 let cx = x + size / 2;
                 self.line(cx, top + size / 12, cx, mid + size / 10, t, color);
-                self.line(cx - size / 5, mid - size / 12, cx, mid + size / 10, t, color);
-                self.line(cx + size / 5, mid - size / 12, cx, mid + size / 10, t, color);
+                self.line(
+                    cx - size / 5,
+                    mid - size / 12,
+                    cx,
+                    mid + size / 10,
+                    t,
+                    color,
+                );
+                self.line(
+                    cx + size / 5,
+                    mid - size / 12,
+                    cx,
+                    mid + size / 10,
+                    t,
+                    color,
+                );
                 self.line(left, bottom - size / 5, left, bottom - size / 10, t, color);
-                self.line(left, bottom - size / 10, right, bottom - size / 10, t, color);
-                self.line(right, bottom - size / 5, right, bottom - size / 10, t, color);
+                self.line(
+                    left,
+                    bottom - size / 10,
+                    right,
+                    bottom - size / 10,
+                    t,
+                    color,
+                );
+                self.line(
+                    right,
+                    bottom - size / 5,
+                    right,
+                    bottom - size / 10,
+                    t,
+                    color,
+                );
             }
             // /login — person: head + shoulders.
             Icon::Login => {
@@ -633,7 +659,9 @@ impl<'a> Canvas<'a> {
             }
             // /settings — horizontal slider rails with knobs.
             Icon::Settings => {
-                for (index, ly) in [top + size / 6, mid, bottom - size / 6].into_iter().enumerate()
+                for (index, ly) in [top + size / 6, mid, bottom - size / 6]
+                    .into_iter()
+                    .enumerate()
                 {
                     self.fill_rect(left, ly, right - left, t.max(1), color);
                     let knob_x = match index {
@@ -664,7 +692,13 @@ impl<'a> Canvas<'a> {
             Icon::Mini => {
                 let rect = (left, top + size / 8, right - left, bottom - top - size / 4);
                 self.stroke_rounded(rect, size / 10, t, color);
-                self.fill_rect(left + t, top + size / 3, right - left - t * 2, t.max(1), color);
+                self.fill_rect(
+                    left + t,
+                    top + size / 3,
+                    right - left - t * 2,
+                    t.max(1),
+                    color,
+                );
             }
         }
     }
@@ -1095,142 +1129,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Render the circular rotating vinyl disc artwork with static groove ring and center hole
-    /// per DESIGN.md Section 5.5 (120px disc, 44px 55% groove ring, 14px surface hole).
-    pub fn draw_disc_cover(
-        &mut self,
-        disc: DiscLayout,
-        rgba: Option<&[u8]>,
-        fallback_initials: &str,
-        mono_font: &Font,
-        scale: f32,
-        theme: &Theme,
-    ) {
-        let radius = disc.diameter as f32 / 2.0;
-        let r_sq = radius * radius;
-        let hole_r = disc.hole_d as f32 / 2.0;
-        let groove_r = disc.groove_d as f32 / 2.0;
-        let left = disc.cx - disc.diameter / 2;
-        let top = disc.cy - disc.diameter / 2;
-
-        self.fill_rounded(
-            left,
-            top,
-            disc.diameter,
-            disc.diameter,
-            disc.diameter / 2,
-            theme.elevated,
-        );
-
-        if let Some(bytes) =
-            rgba.filter(|b| b.len() == (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize)
-        {
-            let cos_a = disc.angle_rad.cos();
-            let sin_a = disc.angle_rad.sin();
-            // Scale cover so corners never expose inside circle (`sqrt(2)` overscale = ~172/120).
-            let span = disc.diameter as f32 * 1.15;
-            let tex_scale = (COVER_CACHE_SIZE as f32) / span;
-            let half_tex = COVER_CACHE_SIZE as f32 * 0.5;
-            for py in (top.max(0))..(top + disc.diameter).min(self.height as i32) {
-                let dy = (py - disc.cy) as f32 + 0.5;
-                for px in (left.max(0))..(left + disc.diameter).min(self.width as i32) {
-                    let dx = (px - disc.cx) as f32 + 0.5;
-                    let dist_sq = dx * dx + dy * dy;
-                    if dist_sq > r_sq {
-                        continue;
-                    }
-                    let rx = dx * cos_a + dy * sin_a;
-                    let ry = -dx * sin_a + dy * cos_a;
-                    let sx = (rx * tex_scale + half_tex).clamp(0.0, (COVER_CACHE_SIZE - 1) as f32)
-                        as usize;
-                    let sy = (ry * tex_scale + half_tex).clamp(0.0, (COVER_CACHE_SIZE - 1) as f32)
-                        as usize;
-                    let idx = (sy * COVER_CACHE_SIZE as usize + sx) * 4;
-                    let edge_alpha = if dist_sq > (radius - 1.0).powi(2) {
-                        ((radius - dist_sq.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8
-                    } else {
-                        255
-                    };
-                    let c = bgra_a(bytes[idx], bytes[idx + 1], bytes[idx + 2], edge_alpha);
-                    blend_pixel(self.pixels, (py as usize * self.width + px as usize) * 4, c);
-                }
-            }
-        } else {
-            let label_w = text_width(mono_font, fallback_initials, 22.0 * scale) as i32;
-            self.draw_text(
-                mono_font,
-                fallback_initials,
-                (disc.cx - label_w / 2, disc.cy - (disc.diameter / 5)),
-                22.0 * scale,
-                theme.accent,
-                disc.diameter - 16,
-            );
-        }
-
-        let groove_color = bgra_a(
-            theme.border_strong[2],
-            theme.border_strong[1],
-            theme.border_strong[0],
-            140,
-        );
-        self.stroke_ring_aa(
-            disc.cx as f32,
-            disc.cy as f32,
-            groove_r,
-            scale.max(1.0),
-            groove_color,
-        );
-        self.stroke_rounded(
-            (left, top, disc.diameter, disc.diameter),
-            disc.diameter / 2,
-            (scale.round() as i32).max(1),
-            theme.border,
-        );
-        self.fill_rounded(
-            disc.cx - disc.hole_d / 2,
-            disc.cy - disc.hole_d / 2,
-            disc.hole_d,
-            disc.hole_d,
-            disc.hole_d / 2,
-            theme.surface,
-        );
-        self.stroke_ring_aa(
-            disc.cx as f32,
-            disc.cy as f32,
-            hole_r,
-            scale.max(1.0),
-            theme.border_strong,
-        );
-    }
-
-    fn stroke_ring_aa(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, color: Color) {
-        let reach = (radius + thickness + 2.0).ceil() as i32;
-        let x0 = (cx as i32 - reach).max(0);
-        let x1 = (cx as i32 + reach).min(self.width as i32 - 1);
-        let y0 = (cy as i32 - reach).max(0);
-        let y1 = (cy as i32 + reach).min(self.height as i32 - 1);
-        let half_t = thickness * 0.5;
-        for py in y0..=y1 {
-            let dy = py as f32 + 0.5 - cy;
-            for px in x0..=x1 {
-                let dx = px as f32 + 0.5 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let delta = (dist - radius).abs();
-                if delta <= half_t + 0.75 {
-                    let cov = (1.0 - (delta - half_t).max(0.0) / 0.75).clamp(0.0, 1.0);
-                    let alpha = ((cov * color[3] as f32).round()) as u8;
-                    if alpha > 0 {
-                        blend_pixel(
-                            self.pixels,
-                            (py as usize * self.width + px as usize) * 4,
-                            bgra_a(color[2], color[1], color[0], alpha),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// BitBar mark: rounded-square outline with three accent waveform bars.
     pub fn draw_bitbar_logo(
         &mut self,
@@ -1245,7 +1143,11 @@ impl<'a> Canvas<'a> {
         let radius = (size as f32 * 0.25).round() as i32;
         self.stroke_rounded((x, y, size, size), radius, stroke, color);
         let unit = size as f32 / 24.0;
-        let bars = [(6.2, 12.4, 2.6, 5.4), (10.7, 6.2, 2.6, 11.6), (15.2, 9.6, 2.6, 8.2)];
+        let bars = [
+            (6.2, 12.4, 2.6, 5.4),
+            (10.7, 6.2, 2.6, 11.6),
+            (15.2, 9.6, 2.6, 8.2),
+        ];
         for (bx, by, bw, bh) in bars {
             let rx = x + (bx * unit).round() as i32;
             let ry = y + (by * unit).round() as i32;
@@ -1277,6 +1179,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Rest-dashboard horizon wave across the bottom of the hero card.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_horizon_wave(
         &mut self,
         x: i32,
@@ -1300,7 +1203,7 @@ impl<'a> Canvas<'a> {
                     * ((px - x as f32) / w as f32 * std::f32::consts::PI * 7.0 - phase * 0.7).sin()
         };
         let sun = bgra(0xFF, 0xC7, 0x77);
-        let fill = if theme.is_light { theme.text } else { theme.text };
+        let fill = theme.text;
         let steps = 3;
         let col_w = (w / steps).max(1);
         for col in 0..steps {
@@ -1328,7 +1231,14 @@ impl<'a> Canvas<'a> {
             } else {
                 with_alpha(fill, 90)
             };
-            self.fill_rounded(px, ry - stroke_w / 2, (w / 220).clamp(1, 4), stroke_w, 1, col);
+            self.fill_rounded(
+                px,
+                ry - stroke_w / 2,
+                (w / 220).clamp(1, 4),
+                stroke_w,
+                1,
+                col,
+            );
             px += (w / 180).max(1);
         }
         let ny = ridge(node_x).round() as i32;
@@ -1387,7 +1297,14 @@ impl<'a> Canvas<'a> {
             px += 1;
         }
         let rest_x = (nx.round() as i32).max(x);
-        self.fill_rounded(rest_x, mid.round() as i32 - thickness / 2, (x + w - rest_x).max(0), thickness, 1, muted);
+        self.fill_rounded(
+            rest_x,
+            mid.round() as i32 - thickness / 2,
+            (x + w - rest_x).max(0),
+            thickness,
+            1,
+            muted,
+        );
         let thumb_r = (4.2 * scale).round().max(2.0) as i32;
         let ty = if ratio > 0.0 {
             wave_y(nx).round() as i32
@@ -1478,9 +1395,9 @@ impl<'a> Canvas<'a> {
             // Layers bottom -> top: linear sheen, accent bloom, sun bloom.
             let t = ((u * ax + v * ay) / axis_len).clamp(0.0, 1.0);
             let a_lin = 0.06 * (1.0 - (t / 0.55).min(1.0));
-            let d_acc = (((u - acc_c.0).powi(2) + (v - acc_c.1).powi(2)).sqrt() / acc_r) as f32;
+            let d_acc = ((u - acc_c.0).powi(2) + (v - acc_c.1).powi(2)).sqrt() / acc_r;
             let a_acc = 0.16 * (1.0 - (d_acc / 0.50).min(1.0));
-            let d_sun = (((u - sun_c.0).powi(2) + (v - sun_c.1).powi(2)).sqrt() / sun_r) as f32;
+            let d_sun = ((u - sun_c.0).powi(2) + (v - sun_c.1).powi(2)).sqrt() / sun_r;
             let a_sun = 0.20 * (1.0 - (d_sun / 0.55).min(1.0));
             // Composite the three premultiplied layers bottom -> top.
             let mut rgb = [0.0f32; 3];
@@ -1514,6 +1431,7 @@ impl<'a> Canvas<'a> {
 
     /// Now Playing card ambience (prototype `.np-bleed` + `.np-veil`):
     /// cover-tinted blurred color bleed under a readability veil.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_np_bleed_veil(
         &mut self,
         x: i32,
@@ -1537,7 +1455,11 @@ impl<'a> Canvas<'a> {
         let blob2_c = (0.75 * bw - bleed, 0.65 * bh - bleed);
         // Blur(28px) softening: smoothstep falloff, radius ~55% of the bleed box.
         let blob_r = 0.55 * bw.max(bh);
-        let blob1_rgb = [f32::from(accent[2]), f32::from(accent[1]), f32::from(accent[0])];
+        let blob1_rgb = [
+            f32::from(accent[2]),
+            f32::from(accent[1]),
+            f32::from(accent[0]),
+        ];
         let blob2_rgb = [61.0f32, 53.0, 96.0]; // #3d3560
         let (veil_rgb, veil_a0, veil_a1): ([f32; 3], f32, f32) = if theme.is_light {
             ([236.0, 229.0, 216.0], 0.50, 0.84)
@@ -1616,10 +1538,7 @@ pub fn local_time_parts() -> Option<LocalTimeParts> {
     #[cfg(not(unix))]
     {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let days = (secs / 86_400) as i64;
         let hour = ((secs % 86_400) / 3_600) as u32;
         let minute = ((secs % 3_600) / 60) as u32;

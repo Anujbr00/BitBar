@@ -11,27 +11,22 @@ mod search;
 
 pub use keys::{KeyMods, PopupKey};
 pub use layout::{
-    floating_picker_pop_rect, mini_collapsed_height, mini_np_rect, mini_pill_rects, mini_row_at,
-    mini_row_rect, mini_rows_bottom, mini_rows_slots, mini_pinned_head_top, mini_pills_top,
-    now_playing_geometry, search_action_row_rect, search_actions_rect, search_grid_button_rect,
-    search_grid_height, search_grid_tile_rect, search_help_button_rect, search_hero_rect,
-    search_logo_rect, search_np_rect, search_picker_pop_rect, search_picker_row_rect,
-    search_row_at, search_row_rect, search_rows_height, search_rows_top, volume_pop_rect,
-    MiniButton, NowPlayingGeometry, NowPlayingStyle, Rect, SearchHover, TransportButton,
-    MINI_HEAD_H as MINI_HEADER_H, MINI_MAX_QUEUE_ROWS, MINI_NP_BOTTOM, MINI_NP_TOP, MINI_PAD,
-    MINI_PLAYLIST_ADD_X, MINI_RADIUS as MINI_PLAYER_RADIUS, MINI_ROW_H, MINI_ROW_PITCH,
-    MINI_SECTION_H, MINI_SECTION_MB, MINI_SECTION_MT,
-    SEARCH_ACTION_HEAD_H, SEARCH_ACTION_ROW_H, SEARCH_ACTION_W, SEARCH_CONTENT_TOP,
-    SEARCH_DIVIDER_Y, SEARCH_EMPTY_BODY_H, SEARCH_FOOTER_H, SEARCH_GRID_GAP, SEARCH_GRID_TILE_H,
-    SEARCH_HEADER_H, SEARCH_HEADER_TOP, SEARCH_HELP_BODY_H, SEARCH_HERO_GAP, SEARCH_HERO_H,
-    SEARCH_NP_H, SEARCH_PAD_X, SEARCH_PICKER_HEAD_H, SEARCH_PICKER_MAX_ROWS, SEARCH_PICKER_ROW_H,
-    SEARCH_PICKER_W, SEARCH_ROW_H, SEARCH_ROW_PITCH, SEARCH_SECTION_HEAD_H, SEARCH_SECTION_MB,
-    SEARCH_SECTION_MT, SEARCH_STRIP_TOP,
+    floating_picker_pop_rect, mini_collapsed_height, mini_np_rect, mini_pill_rects, mini_pills_top,
+    mini_pinned_head_top, mini_row_at, mini_row_rect, mini_rows_slots, now_playing_geometry,
+    search_action_row_rect, search_actions_rect, search_grid_button_rect, search_grid_height,
+    search_grid_tile_rect, search_help_button_rect, search_hero_rect, search_logo_rect,
+    search_np_rect, search_picker_pop_rect, search_picker_row_rect, search_row_at, search_row_rect,
+    search_rows_height, search_rows_top, MiniButton, NowPlayingGeometry, NowPlayingStyle, Rect,
+    SearchHover, TransportButton, MINI_NP_BOTTOM, MINI_NP_TOP, MINI_PAD, MINI_ROW_H,
+    MINI_SECTION_MT, SEARCH_DIVIDER_Y, SEARCH_EMPTY_BODY_H, SEARCH_FOOTER_H, SEARCH_HEADER_H,
+    SEARCH_HEADER_TOP, SEARCH_HELP_BODY_H, SEARCH_HERO_GAP, SEARCH_HERO_H, SEARCH_NP_H,
+    SEARCH_PAD_X, SEARCH_PICKER_MAX_ROWS, SEARCH_ROW_PITCH, SEARCH_SECTION_HEAD_H,
+    SEARCH_SECTION_MB, SEARCH_SECTION_MT,
 };
 #[allow(unused_imports)]
 pub use queue::{
-    home_tracks, mini_control_path, mini_play_label, spawn_mini, toggle_existing_mini, MiniControl,
-    MiniDrag, MiniLaunchOptions,
+    home_tracks, mini_control_path, spawn_mini, toggle_existing_mini, MiniControl, MiniDrag,
+    MiniLaunchOptions,
 };
 
 use crate::updater::{self, ReleaseInfo, UpdateProgress};
@@ -61,7 +56,6 @@ pub const STRIP_HEIGHT: u32 = 32;
 pub const SONG_ROW_HEIGHT: u32 = 44;
 pub const COMMAND_ROW_HEIGHT: u32 = 44;
 pub const VISIBLE_ROWS: usize = 6;
-pub const LIST_HEIGHT: u32 = VISIBLE_ROWS as u32 * SONG_ROW_HEIGHT;
 pub const FOOTER_HEIGHT: u32 = 26;
 pub const MAX_ROWS: usize = 15;
 pub const MAX_HEIGHT: u32 = 640;
@@ -244,9 +238,7 @@ pub enum PaletteCompletion {
     Accounts(Vec<account_library::Account>),
     AccountTracks(account_library::Listing<Track>),
     PlayingAccountPlaylist,
-    MiniAccountPlaylists(Vec<account_library::Playlist>),
     MiniPlayTracks(Vec<Track>),
-    AddedAccountPlaylist(String),
     ResonanceConnected(scrobble::ScrobbleStatus),
 }
 
@@ -556,10 +548,6 @@ impl PopupCore {
         layout::search_content_top(self.has_update_strip())
     }
 
-    pub fn search_list_top(&self) -> u32 {
-        search_rows_top(self.search_content_top()) as u32
-    }
-
     pub fn search_body_height(&self) -> u32 {
         let content_top = self.search_content_top();
         let section = SEARCH_SECTION_MT + SEARCH_SECTION_HEAD_H + SEARCH_SECTION_MB;
@@ -640,10 +628,7 @@ impl PopupCore {
 
     #[allow(dead_code)]
     pub fn needs_background_tick(&self) -> bool {
-        let is_actively_playing = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.playing && !s.paused);
+        let is_actively_playing = self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
         // The search dashboard animates continuously (hero wave, breathing clock colon).
         let search_dashboard = self.mode == PopupMode::Search && !self.command_palette;
         self.mode == PopupMode::Mini
@@ -667,10 +652,7 @@ impl PopupCore {
             self.refresh_status();
             updated = true;
         }
-        let is_actively_playing = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.playing && !s.paused);
+        let is_actively_playing = self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
         if is_actively_playing {
             let dt = self.disc_last_tick.elapsed().as_secs_f32();
             if dt >= 1.0 / 60.0 {
@@ -1666,15 +1648,6 @@ impl PopupCore {
             }
             Ok(PaletteCompletion::PlayingAccountPlaylist) => {
                 "Playing YouTube Music playlist".into()
-            }
-            Ok(PaletteCompletion::MiniAccountPlaylists(list)) => {
-                self.mini_account_playlists = list;
-                self.message.clear();
-                return true;
-            }
-            Ok(PaletteCompletion::AddedAccountPlaylist(title)) => {
-                self.mini_added_flash = Some((format!("Added to {title}"), Instant::now()));
-                return true;
             }
             Ok(PaletteCompletion::ResonanceConnected(st)) => {
                 self.palette_input = None;

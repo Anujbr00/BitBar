@@ -318,14 +318,10 @@ impl PopupCore {
                 PopupKey::Enter if mods.shift => Some(1),
                 PopupKey::Enter => Some(self.search_action_selected.min(3) as i32),
                 PopupKey::Char(ch) if mods.ctrl && ch.eq_ignore_ascii_case("k") => Some(-1),
-                PopupKey::Char(ch)
-                    if !mods.ctrl && !mods.alt && ch.eq_ignore_ascii_case("q") =>
-                {
+                PopupKey::Char(ch) if !mods.ctrl && !mods.alt && ch.eq_ignore_ascii_case("q") => {
                     Some(2)
                 }
-                PopupKey::Char(ch)
-                    if !mods.ctrl && !mods.alt && ch.eq_ignore_ascii_case("p") =>
-                {
+                PopupKey::Char(ch) if !mods.ctrl && !mods.alt && ch.eq_ignore_ascii_case("p") => {
                     Some(3)
                 }
                 _ => None,
@@ -816,7 +812,8 @@ impl PopupCore {
         } else {
             SONG_ROW_HEIGHT as i32
         };
-        let Some((delta_px, immediate)) = scroll_delta_for_wheel(absolute, discrete, row_h as u32) else {
+        let Some((delta_px, immediate)) = scroll_delta_for_wheel(absolute, discrete, row_h as u32)
+        else {
             return false;
         };
         if self.mode == PopupMode::Mini {

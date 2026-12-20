@@ -577,8 +577,12 @@ impl DaemonState {
                         fast_start: true,
                     }
                 }
-                None => match stream::open_track_timed(&active_track, &directory, &quality, Some(&timing))
-                {
+                None => match stream::open_track_timed(
+                    &active_track,
+                    &directory,
+                    &quality,
+                    Some(&timing),
+                ) {
                     Ok(stream) => stream,
                     Err(yt_error) => {
                         if active_track.source == "ytmusic" {
@@ -706,8 +710,11 @@ impl DaemonState {
                 Err(native_error) => {
                     let mpv_file = match fallback_file {
                         Some(path) => path,
-                        None => match stream::download_ytdlp_fallback(&active_track, &directory, &quality)
-                        {
+                        None => match stream::download_ytdlp_fallback(
+                            &active_track,
+                            &directory,
+                            &quality,
+                        ) {
                             Ok(path) => path,
                             Err(fallback_err) => {
                                 state.pipeline.clear();
@@ -785,8 +792,12 @@ impl DaemonState {
                 fast_start: true,
             }
         } else {
-            match stream::open_track_timed(&track, &directory, &self.settings.quality, Some(&timing))
-            {
+            match stream::open_track_timed(
+                &track,
+                &directory,
+                &self.settings.quality,
+                Some(&timing),
+            ) {
                 Ok(stream) => stream,
                 Err(yt_error) => {
                     if track.source == "ytmusic" {
@@ -905,8 +916,11 @@ impl DaemonState {
                         Ok(None)
                     }
                     Err(native_error) => {
-                        let fallback_path =
-                            stream::download_ytdlp_fallback(track, directory, &self.settings.quality)?;
+                        let fallback_path = stream::download_ytdlp_fallback(
+                            track,
+                            directory,
+                            &self.settings.quality,
+                        )?;
                         let file_str = fallback_path.to_string_lossy().into_owned();
                         self.load_with_mpv(&file_str).inspect_err(|_| {
                             let _ = fs::remove_file(&fallback_path);
