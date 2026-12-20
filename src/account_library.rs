@@ -13,8 +13,6 @@ use std::{
 
 const ORIGIN: &str = "https://music.youtube.com";
 const BROWSE: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
-const EDIT_PLAYLIST: &str =
-    "https://music.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false";
 const ACCOUNTS: &str =
     "https://music.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false";
 const MAX_ACCOUNTS: u8 = 10;
@@ -488,37 +486,6 @@ pub fn tracks(id: &str) -> Result<Listing<Track>, String> {
         &format!("VL{id}"),
         parse_tracks_page,
     )
-}
-
-pub fn add_to_playlist(id: &str, video_id: &str) -> Result<(), String> {
-    if !valid_id(id) {
-        return Err("Invalid YouTube Music playlist ID".into());
-    }
-    if video_id.trim().is_empty()
-        || !video_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err("Invalid track ID".into());
-    }
-    if id == "LM" || id == "SE" {
-        return Err("System YouTube Music playlists cannot be edited here".into());
-    }
-    let identity = crate::auth::account_identity();
-    let playlist_id = id.strip_prefix("VL").unwrap_or(id);
-    let data = Browse::connect()?.request(
-        EDIT_PLAYLIST,
-        &identity,
-        json!({
-            "playlistId": playlist_id,
-            "actions": [{"action": "ACTION_ADD_VIDEO", "addedVideoId": video_id}],
-        }),
-        None,
-    )?;
-    if data.get("status").and_then(Value::as_str) == Some("STATUS_FAILED") {
-        return Err("YouTube Music could not add to this playlist".into());
-    }
-    Ok(())
 }
 
 fn account_text(value: &Value) -> String {
