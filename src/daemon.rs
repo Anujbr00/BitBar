@@ -237,6 +237,13 @@ struct ScrobbleTracker {
     scrobbled: bool,
 }
 
+struct PrefetchedStream {
+    video_id: String,
+    source: StreamingMediaSource,
+    hint_ext: Option<&'static str>,
+    upgraded_track: Option<Track>,
+}
+
 pub struct DaemonState {
     player: Option<AudioBackend>,
     queue: Vec<Track>,
@@ -256,11 +263,11 @@ pub struct DaemonState {
     played_history: Vec<String>,
     autoplay_fetching: bool,
     pipeline: String,
-    prefetched: Option<(String, StreamingMediaSource, Option<&'static str>)>,
+    prefetched: Option<PrefetchedStream>,
     prefetching_video: Option<String>,
     /// Selection-hint prefetch: first bytes of the row the user is hovering/selected,
     /// so pressing Enter starts instantly.
-    prefetched_hint: Option<(String, StreamingMediaSource, Option<&'static str>)>,
+    prefetched_hint: Option<PrefetchedStream>,
     hint_prefetching: Option<String>,
     hint_generation: u64,
     scrobble_tracker: Option<ScrobbleTracker>,
@@ -403,29 +410,20 @@ impl DaemonState {
         self.prefetching_video = None;
     }
 
-    fn take_prefetched(
-        &mut self,
-        video_id: &str,
-    ) -> Option<(StreamingMediaSource, Option<&'static str>)> {
+    fn take_prefetched(&mut self, video_id: &str) -> Option<PrefetchedStream> {
         if self
             .prefetched
             .as_ref()
-            .is_some_and(|(id, _, _)| id == video_id)
+            .is_some_and(|p| p.video_id == video_id)
         {
-            return self
-                .prefetched
-                .take()
-                .map(|(_, source, hint_ext)| (source, hint_ext));
+            return self.prefetched.take();
         }
         if self
             .prefetched_hint
             .as_ref()
-            .is_some_and(|(id, _, _)| id == video_id)
+            .is_some_and(|p| p.video_id == video_id)
         {
-            return self
-                .prefetched_hint
-                .take()
-                .map(|(_, source, hint_ext)| (source, hint_ext));
+            return self.prefetched_hint.take();
         }
         None
     }
@@ -439,14 +437,14 @@ impl DaemonState {
         if self
             .prefetched
             .as_ref()
-            .is_some_and(|(id, _, _)| id == &video_id)
+            .is_some_and(|p| p.video_id == video_id)
         {
             return;
         }
         if self
             .prefetched_hint
             .as_ref()
-            .is_some_and(|(id, _, _)| id == &video_id)
+            .is_some_and(|p| p.video_id == video_id)
         {
             return;
         }
@@ -475,7 +473,12 @@ impl DaemonState {
                 return;
             }
             if let Some((source, hint_ext)) = chunk {
-                state.prefetched_hint = Some((video_id, source, hint_ext));
+                state.prefetched_hint = Some(PrefetchedStream {
+                    video_id,
+                    source,
+                    hint_ext,
+                    upgraded_track: None,
+                });
             }
         });
     }
@@ -499,7 +502,7 @@ impl DaemonState {
         if self
             .prefetched
             .as_ref()
-            .is_some_and(|(id, _, _)| id == &next_track.video_id)
+            .is_some_and(|p| p.video_id == next_track.video_id)
         {
             return;
         }
@@ -509,9 +512,44 @@ impl DaemonState {
         self.clear_prefetched();
         self.prefetching_video = Some(next_track.video_id.clone());
         let quality = self.settings.quality.clone();
-        stream::request_prefetch_resolve(&next_track.video_id, &quality);
+        let check_addon = next_track.source == "ytmusic" && addon::has_addons();
+        if !check_addon {
+            stream::request_prefetch_resolve(&next_track.video_id, &quality);
+        }
         thread::spawn(move || {
-            let chunk = stream::prefetch_native_chunk(&next_track.video_id, &quality).ok();
+            let prefetched = if check_addon {
+                addon::try_upgrade(&next_track)
+                    .and_then(|upgrade| {
+                        let url = upgrade.track.playback_url();
+                        stream::open_addon_stream_timed(&url, None).ok().map(|source| {
+                            PrefetchedStream {
+                                video_id: next_track.video_id.clone(),
+                                source,
+                                hint_ext: None,
+                                upgraded_track: Some(upgrade.track),
+                            }
+                        })
+                    })
+                    .or_else(|| {
+                        stream::prefetch_native_chunk(&next_track.video_id, &quality)
+                            .ok()
+                            .map(|(source, hint_ext)| PrefetchedStream {
+                                video_id: next_track.video_id.clone(),
+                                source,
+                                hint_ext,
+                                upgraded_track: None,
+                            })
+                    })
+            } else {
+                stream::prefetch_native_chunk(&next_track.video_id, &quality)
+                    .ok()
+                    .map(|(source, hint_ext)| PrefetchedStream {
+                        video_id: next_track.video_id.clone(),
+                        source,
+                        hint_ext,
+                        upgraded_track: None,
+                    })
+            };
             let Some(arc) = weak.upgrade() else {
                 return;
             };
@@ -530,8 +568,8 @@ impl DaemonState {
                 .and_then(|idx| state.queue.get(idx))
                 .is_some_and(|t| t.video_id == next_track.video_id);
             if still_next {
-                if let Some((source, hint_ext)) = chunk {
-                    state.prefetched = Some((next_track.video_id, source, hint_ext));
+                if let Some(item) = prefetched {
+                    state.prefetched = Some(item);
                 }
             }
         });
@@ -569,13 +607,18 @@ impl DaemonState {
         thread::spawn(move || {
             let mut active_track = track.clone();
             let prepared = match cached {
-                Some((source, hint_ext)) => {
-                    timing.mark_resolved(SOURCE_CACHE);
+                Some(prefetched) => {
+                    if let Some(upgraded) = prefetched.upgraded_track {
+                        timing.mark_resolved(SOURCE_ADDON);
+                        active_track = upgraded;
+                    } else {
+                        timing.mark_resolved(SOURCE_CACHE);
+                    }
                     timing.mark_first_byte();
-                    source.resume_full_stream(Some(timing.clone()));
+                    prefetched.source.resume_full_stream(Some(timing.clone()));
                     PreparedStream::Streaming {
-                        source,
-                        hint_ext,
+                        source: prefetched.source,
+                        hint_ext: prefetched.hint_ext,
                         fast_start: true,
                     }
                 }
@@ -784,13 +827,18 @@ impl DaemonState {
         let generation = self.play_generation;
         let directory = self.runtime_dir.join("streams");
         let timing = PlayTiming::new(&track.video_id);
-        let prepared = if let Some((source, hint_ext)) = self.take_prefetched(&track.video_id) {
-            timing.mark_resolved(SOURCE_CACHE);
+        let prepared = if let Some(prefetched) = self.take_prefetched(&track.video_id) {
+            if let Some(upgraded) = prefetched.upgraded_track {
+                timing.mark_resolved(SOURCE_ADDON);
+                track = upgraded;
+            } else {
+                timing.mark_resolved(SOURCE_CACHE);
+            }
             timing.mark_first_byte();
-            source.resume_full_stream(Some(timing.clone()));
+            prefetched.source.resume_full_stream(Some(timing.clone()));
             PreparedStream::Streaming {
-                source,
-                hint_ext,
+                source: prefetched.source,
+                hint_ext: prefetched.hint_ext,
                 fast_start: true,
             }
         } else {

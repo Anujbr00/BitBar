@@ -6,6 +6,18 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// mpv scales `volume` cubically (`(v/100)^3`), whereas native CPAL scales
+/// PCM gain linearly (`v/100`). Convert so MPV fallback matches CPAL loudness.
+fn linear_to_mpv_volume(percent: f64) -> f64 {
+    let linear = percent.clamp(0.0, 130.0) / 100.0;
+    (linear.cbrt() * 100.0).clamp(0.0, 130.0)
+}
+
+fn mpv_to_linear_volume(mpv_percent: f64) -> f64 {
+    let ratio = mpv_percent.clamp(0.0, 130.0) / 100.0;
+    (ratio.powi(3) * 100.0).clamp(0.0, 130.0)
+}
+
 enum IpcStream {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
@@ -130,7 +142,7 @@ impl Mpv {
             format!("\\\\.\\pipe\\bitbar-mpv-{}-{key}", std::process::id())
         };
         let socket_arg = format!("--input-ipc-server={ipc_target}");
-        let volume_arg = format!("--volume={}", volume.min(130));
+        let volume_arg = format!("--volume={:.2}", linear_to_mpv_volume(f64::from(volume)));
         let mut cmd = Command::new("mpv");
         crate::platform::configure_no_window(&mut cmd);
         let child = cmd
@@ -291,7 +303,7 @@ impl Mpv {
     }
 
     pub fn set_volume(&mut self, volume: f64) -> Result<(), String> {
-        let value = volume.clamp(0.0, 130.0);
+        let value = linear_to_mpv_volume(volume);
         self.command(vec![json!("set_property"), json!("volume"), json!(value)])?;
         Ok(())
     }
@@ -366,6 +378,7 @@ impl Mpv {
             volume: self
                 .property("volume")
                 .and_then(|value| value.as_f64())
+                .map(mpv_to_linear_volume)
                 .unwrap_or(100.0),
         })
     }
