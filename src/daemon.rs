@@ -266,6 +266,7 @@ pub struct DaemonState {
     scrobble_tracker: Option<ScrobbleTracker>,
     warm_audio: Option<Arc<WarmAudioEngine>>,
     bar_notify: Arc<(Mutex<(u64, bool)>, Condvar)>,
+    consecutive_failures: u32,
     shutting_down: bool,
 }
 
@@ -308,6 +309,7 @@ impl DaemonState {
             scrobble_tracker: None,
             warm_audio: None,
             bar_notify: Arc::new((Mutex::new((0, false)), Condvar::new())),
+            consecutive_failures: 0,
             shutting_down: false,
         }
     }
@@ -698,9 +700,7 @@ impl DaemonState {
                         if let Some(path) = fallback_file {
                             let _ = fs::remove_file(&path);
                         }
-                        state.pipeline.clear();
-                        state.backend_reason = "Could not start native audio".into();
-                        state.notify_mpris();
+                        state.handle_load_failure(&track.video_id, "Could not start native audio".into());
                         return;
                     }
                     state.player = Some(AudioBackend::Native(handle));
@@ -717,11 +717,12 @@ impl DaemonState {
                         ) {
                             Ok(path) => path,
                             Err(fallback_err) => {
-                                state.pipeline.clear();
-                                state.backend_reason = format!(
-                                    "native Symphonia/CPAL failed and fallback failed: {fallback_err}; native error: {native_error}"
+                                state.handle_load_failure(
+                                    &track.video_id,
+                                    format!(
+                                        "native Symphonia/CPAL failed and fallback failed: {fallback_err}; native error: {native_error}"
+                                    ),
                                 );
-                                state.notify_mpris();
                                 return;
                             }
                         },
@@ -729,11 +730,12 @@ impl DaemonState {
                     let file_path = mpv_file.to_string_lossy().into_owned();
                     if let Err(mpv_error) = state.load_with_mpv(&file_path) {
                         let _ = fs::remove_file(&mpv_file);
-                        state.pipeline.clear();
-                        state.backend_reason = format!(
-                            "native Symphonia/CPAL failed and MPV fallback failed: {mpv_error}; native error: {native_error}"
+                        state.handle_load_failure(
+                            &track.video_id,
+                            format!(
+                                "native Symphonia/CPAL failed and MPV fallback failed: {mpv_error}; native error: {native_error}"
+                            ),
                         );
-                        state.notify_mpris();
                         return;
                     }
                     timing.mark_first_sample(BACKEND_MPV);
@@ -1078,6 +1080,42 @@ impl DaemonState {
         }
         self.queue[index] = track;
         self.index = Some(index);
+        self.consecutive_failures = 0;
+    }
+
+    fn handle_load_failure(&mut self, video_id: &str, error: String) {
+        eprintln!("[bitbar ERROR] track {video_id} failed to load: {error}");
+        if self.consecutive_failures < 3 {
+            self.consecutive_failures += 1;
+            let mut next = self
+                .index
+                .and_then(|idx| next_queue_index(idx, self.queue.len(), self.repeat));
+            if next.is_none()
+                && self.settings.autoplay
+                && !self.repeat
+                && self.fetch_and_append_similar() > 0
+            {
+                next = self
+                    .index
+                    .and_then(|idx| next_queue_index(idx, self.queue.len(), self.repeat));
+            }
+            if let Some(next_idx) = next {
+                eprintln!(
+                    "[bitbar WARN] skipping failed track {video_id} ({}/3); advancing to queue index {next_idx}",
+                    self.consecutive_failures
+                );
+                if let Err(err) = self.start_load_async(next_idx) {
+                    eprintln!("[bitbar ERROR] could not advance after failure: {err}");
+                    self.pipeline.clear();
+                    self.backend_reason = err;
+                    self.notify_mpris();
+                }
+                return;
+            }
+        }
+        self.pipeline.clear();
+        self.backend_reason = error;
+        self.notify_mpris();
     }
 
     fn release_player(&mut self) {
@@ -1162,6 +1200,7 @@ impl DaemonState {
         self.release_player();
         self.backend_reason.clear();
         if end == PlaybackEnd::Failed {
+            eprintln!("[bitbar ERROR] playback ended unexpectedly (PlaybackEnd::Failed)");
             self.backend_reason = "Audio stopped unexpectedly; use Play or Next to retry".into();
             return;
         }
@@ -1185,6 +1224,7 @@ impl DaemonState {
         };
         if let Err(error) = load(self, next) {
             // Leave the prior queue position intact so Next can retry; do not spin on unavailable media.
+            eprintln!("[bitbar ERROR] could not advance queue: {error}");
             self.backend_reason = format!("Could not advance queue: {error}");
         }
     }
@@ -1959,9 +1999,7 @@ fn set_async_load_error(
         && state.index == Some(index)
         && state.current().is_some_and(|t| t.video_id == video_id)
     {
-        state.pipeline.clear();
-        state.backend_reason = error;
-        state.notify_mpris();
+        state.handle_load_failure(video_id, error);
     }
 }
 

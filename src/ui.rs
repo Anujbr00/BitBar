@@ -459,72 +459,37 @@ impl<'a> Canvas<'a> {
                 self.line(left, mid + t, left + size / 5, mid + size / 4, t, color);
             }
             Icon::Volume => {
-                // Speaker body + cone.
-                let body_w = (size * 16 / 100).max(t * 2);
-                self.fill_rounded(
-                    x + size * 16 / 100,
-                    y + size * 38 / 100,
-                    body_w,
-                    size * 24 / 100,
-                    t,
-                    color,
-                );
-                let cone_tip = x + size * 46 / 100;
-                for row in (size * 24 / 100)..=(size * 76 / 100) {
-                    let dist = (row - size / 2).abs() as f32 / (size as f32 * 0.26);
-                    let reach =
-                        ((1.0 - dist).clamp(0.0, 1.0) * (size as f32 * 0.18)).round() as i32;
-                    let start = (x + size * 24 / 100).min(cone_tip - reach);
-                    self.fill_rect(start, y + row, cone_tip - start + 1, 1, color);
-                }
-                for (idx, radius) in [size * 20 / 100, size * 36 / 100].into_iter().enumerate() {
-                    let cx = x + size * 48 / 100;
-                    let cy = y + size / 2;
-                    let start = if idx == 0 { -0.82 } else { -0.72 };
-                    let end = -start;
-                    let steps = 14;
-                    for step in 0..=steps {
-                        let angle = start + (end - start) * step as f32 / steps as f32;
-                        let px = cx + (angle.cos() * radius as f32).round() as i32;
-                        let py = cy + (angle.sin() * radius as f32).round() as i32;
-                        self.fill_rounded(
-                            px,
-                            py,
-                            t.max(1),
-                            t.max(1),
-                            1,
-                            with_alpha(
-                                color,
-                                if idx == 0 {
-                                    color[3]
-                                } else {
-                                    (color[3] as u16 * 2 / 3) as u8
-                                },
-                            ),
-                        );
-                    }
-                }
+                // Speaker body + cone + two arcs, anti-aliased.
+                self.fill_shape(x, y, size, color, |u, v| {
+                    let dv = v - 0.5;
+                    let body = (0.12..=0.30).contains(&u) && dv.abs() <= 0.12;
+                    let cone = (0.30..=0.54).contains(&u)
+                        && dv.abs() <= 0.12 + (u - 0.30) / 0.24 * 0.20;
+                    let du = u - 0.50;
+                    let d = (du * du + dv * dv).sqrt();
+                    let ang = dv.atan2(du).abs();
+                    let arcs = ang < 0.72
+                        && u > 0.5
+                        && ((0.27..=0.34).contains(&d) || (0.41..=0.48).contains(&d));
+                    body || cone || arcs
+                });
             }
             Icon::Note => {
-                self.line(
-                    x + size * 3 / 5,
-                    top,
-                    x + size * 3 / 5,
-                    y + size * 3 / 5,
-                    t,
-                    color,
-                );
-                self.line(x + size * 3 / 5, top, right, y + size / 4, t, color);
-                self.line(right, y + size / 4, right, y + size * 3 / 5, t, color);
-                self.fill_rounded(left, y + size * 3 / 5, size / 3, size / 5, size / 10, color);
-                self.fill_rounded(
-                    x + size / 2,
-                    y + size * 3 / 5,
-                    size / 3,
-                    size / 5,
-                    size / 10,
-                    color,
-                );
+                // Beamed double note.
+                self.fill_shape(x, y, size, color, |u, v| {
+                    let head = |cx: f32, cy: f32| {
+                        let a = (u - cx) / 0.17;
+                        let b = (v - cy) / 0.115;
+                        a * a + b * b <= 1.0
+                    };
+                    let stem1 = (0.38..=0.45).contains(&u) && (0.22..=0.77).contains(&v);
+                    let stem2 = (0.84..=0.91).contains(&u) && (0.13..=0.68).contains(&v);
+                    let beam_top = 0.22 - (u - 0.38) * (0.09 / 0.53);
+                    let beam = (0.38..=0.91).contains(&u)
+                        && v >= beam_top
+                        && v <= beam_top + 0.15;
+                    head(0.27, 0.77) || head(0.73, 0.68) || stem1 || stem2 || beam
+                });
             }
             // /theme — contrast circle: outline with the right half filled.
             Icon::Theme => {
@@ -1178,7 +1143,65 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Rest-dashboard horizon wave across the bottom of the hero card.
+    /// Anti-aliased shape fill: `inside(u, v)` is sampled 4x4 per pixel, with `u`/`v`
+    /// running 0..1 across a `size` x `size` box at (`x`, `y`).
+    pub fn fill_shape(&mut self, x: i32, y: i32, size: i32, color: Color, inside: impl Fn(f32, f32) -> bool) {
+        const N: i32 = 4;
+        let sf = size as f32;
+        for py in 0..size {
+            for px in 0..size {
+                let mut hits = 0u32;
+                for sy in 0..N {
+                    for sx in 0..N {
+                        let u = (px as f32 + (sx as f32 + 0.5) / N as f32) / sf;
+                        let v = (py as f32 + (sy as f32 + 0.5) / N as f32) / sf;
+                        if inside(u, v) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let a = (color[3] as u32 * hits / (N * N) as u32) as u8;
+                    self.fill_rect(x + px, y + py, 1, 1, with_alpha(color, a));
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased stroke of a function graph `y_at(x)` for columns `x0..x1`.
+    /// `mask_at` scales coverage per pixel (rounded-corner clipping).
+    fn stroke_curve(
+        &mut self,
+        x0: i32,
+        x1: i32,
+        thickness: f32,
+        y_at: &dyn Fn(f32) -> f32,
+        color_at: &dyn Fn(i32) -> Color,
+        mask_at: &dyn Fn(i32, i32) -> f32,
+    ) {
+        for px in x0..x1 {
+            let ya = y_at(px as f32);
+            let yb = y_at(px as f32 + 1.0);
+            let c = (ya + yb) / 2.0;
+            let half = (ya - yb).abs() / 2.0 + thickness / 2.0;
+            let (lo, hi) = (c - half, c + half);
+            // Steep sections spread the same ink over more rows.
+            let norm = (thickness / (2.0 * half)).min(1.0);
+            let col = color_at(px);
+            for py in (lo.floor() as i32)..=(hi.ceil() as i32) {
+                let cov = ((py as f32 + 1.0).min(hi) - (py as f32).max(lo)).clamp(0.0, 1.0)
+                    * norm
+                    * mask_at(px, py);
+                if cov > 0.0 {
+                    let a = (col[3] as f32 * cov).round() as u8;
+                    self.fill_rect(px, py, 1, 1, with_alpha(col, a));
+                }
+            }
+        }
+    }
+
+    /// Hero "horizon" wave: smooth gradient fill under an anti-aliased ridge line,
+    /// clipped to the hero card's rounded bottom corners (`radius`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_horizon_wave(
         &mut self,
@@ -1186,6 +1209,7 @@ impl<'a> Canvas<'a> {
         y: i32,
         w: i32,
         h: i32,
+        radius: i32,
         phase: f32,
         theme: &Theme,
         scale: f32,
@@ -1193,58 +1217,78 @@ impl<'a> Canvas<'a> {
         if w <= 2 || h <= 10 {
             return;
         }
-        let base = y as f32 + h as f32 * 0.66;
-        let amp = 4.8 * scale;
-        let node_x = x as f32 + w as f32 * 0.67;
+        let (xf, wf) = (x as f32, w as f32);
+        let bottom = (y + h) as f32;
+        let base = y as f32 + h as f32 * 0.60;
+        let amp = 4.4 * scale;
+        let node_x = xf + wf * 0.67;
         let ridge = |px: f32| {
-            base + amp * ((px - x as f32) / w as f32 * std::f32::consts::PI * 3.0 + phase).sin()
-                + amp
-                    * 0.4
-                    * ((px - x as f32) / w as f32 * std::f32::consts::PI * 7.0 - phase * 0.7).sin()
+            base + amp * ((px - xf) / wf * std::f32::consts::PI * 3.0 + phase).sin()
+                + amp * 0.35 * ((px - xf) / wf * std::f32::consts::PI * 7.0 - phase * 0.7).sin()
         };
         let sun = bgra(0xFF, 0xC7, 0x77);
         let fill = theme.text;
-        let steps = 3;
-        let col_w = (w / steps).max(1);
-        for col in 0..steps {
-            let sx = x + col * col_w;
-            let sw = if col == steps - 1 { x + w - sx } else { col_w };
-            let alpha = (60.0 * (col as f32 + 1.0) / steps as f32).round() as u8;
-            for px in sx..sx + sw {
-                let ry = ridge(px as f32 + 0.5) as i32;
-                if px as f32 <= node_x {
-                    self.fill_rect(px, ry, 1, y + h - ry, with_alpha(sun, alpha));
-                } else {
-                    self.fill_rect(px, ry, 1, y + h - ry, with_alpha(fill, 22));
+        let r = radius as f32;
+        let mask = move |px: i32, py: i32| -> f32 {
+            if r <= 0.0 {
+                return 1.0;
+            }
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let cx = if fx < xf + r {
+                xf + r
+            } else if fx > xf + wf - r {
+                xf + wf - r
+            } else {
+                return 1.0;
+            };
+            if fy <= bottom - r {
+                return 1.0;
+            }
+            let d = ((fx - cx).powi(2) + (fy - (bottom - r)).powi(2)).sqrt();
+            (r - d + 0.5).clamp(0.0, 1.0)
+        };
+        // Fill: continuous horizontal ramp (no banding), fading out toward the bottom edge.
+        for px in x..x + w {
+            let fx = px as f32 + 0.5;
+            let ry = ridge(fx);
+            let left = fx <= node_x;
+            let ramp = ((fx - xf) / (node_x - xf)).clamp(0.0, 1.0);
+            let (col, peak) = if left {
+                (sun, 26.0 + 52.0 * ramp)
+            } else {
+                (fill, 20.0)
+            };
+            let top = ry.floor() as i32;
+            let span = (bottom - ry).max(1.0);
+            for py in top..(y + h) {
+                let row_cov = if py == top { (ry.ceil() - ry).max(0.15) } else { 1.0 };
+                let depth = ((py as f32 + 0.5 - ry) / span).clamp(0.0, 1.0);
+                let a = peak * (1.0 - depth).powf(1.6) * row_cov * mask(px, py);
+                if a >= 1.0 {
+                    self.fill_rect(px, py, 1, 1, with_alpha(col, a.round() as u8));
                 }
             }
         }
-        // Ridge strokes.
-        let stroke_w = scale.round().max(1.0) as i32;
-        let mut px = x;
-        while px < x + w {
-            let frac = (px - x) as f32 / w as f32;
-            let left = frac <= 0.67;
-            let ry = ridge(px as f32 + 0.5).round() as i32;
-            let col = if left {
-                with_alpha(sun, 235)
-            } else {
-                with_alpha(fill, 90)
-            };
-            self.fill_rounded(
-                px,
-                ry - stroke_w / 2,
-                (w / 220).clamp(1, 4),
-                stroke_w,
-                1,
-                col,
-            );
-            px += (w / 180).max(1);
-        }
+        // Ridge line.
+        self.stroke_curve(
+            x,
+            x + w,
+            (1.5 * scale).max(1.2),
+            &|px| ridge(px),
+            &|px| {
+                if (px as f32 + 0.5) <= node_x {
+                    with_alpha(sun, 240)
+                } else {
+                    with_alpha(fill, 95)
+                }
+            },
+            &mask,
+        );
         let ny = ridge(node_x).round() as i32;
-        let r = (13.0 * scale).round() as i32;
-        for ring in (2..=r).rev() {
-            let a = ((1.0 - ring as f32 / r as f32) * 74.0).round() as u8;
+        let gr = (13.0 * scale).round() as i32;
+        for ring in (2..=gr).rev() {
+            let a = ((1.0 - ring as f32 / gr as f32) * 74.0).round() as u8;
             self.fill_rounded(
                 node_x.round() as i32 - ring,
                 ny - ring,
@@ -1287,25 +1331,30 @@ impl<'a> Canvas<'a> {
         let ratio = ratio.clamp(0.0, 1.0);
         let mid = y as f32 + h as f32 / 2.0;
         let nx = x as f32 + w as f32 * ratio;
-        let amp = if playing { 2.6 * scale } else { 0.0 };
-        let wave_y = |px: f32| mid + amp * ((px - x as f32) * 0.14 - phase).sin();
-        let thickness = (2.2 * scale).round().max(1.0) as i32;
-        let mut px = x;
-        while px as f32 <= nx {
-            let py = wave_y(px as f32 + 0.5).round() as i32;
-            self.fill_rounded(px, py - thickness / 2, 1, thickness, 1, accent);
-            px += 1;
-        }
+        let amp = if playing { 2.4 * scale } else { 0.0 };
+        // ~30 logical px per wave at any scale (it used to tighten as the popup scaled up).
+        let k = std::f32::consts::TAU / (30.0 * scale);
+        let wave_y = |px: f32| mid + amp * ((px - x as f32) * k - phase).sin();
+        let thickness = (2.0 * scale).max(1.5);
+        self.stroke_curve(
+            x,
+            nx.round() as i32,
+            thickness,
+            &wave_y,
+            &|_| accent,
+            &|_, _| 1.0,
+        );
         let rest_x = (nx.round() as i32).max(x);
+        let rest_t = (2.0 * scale).round().max(1.0) as i32;
         self.fill_rounded(
             rest_x,
-            mid.round() as i32 - thickness / 2,
+            mid.round() as i32 - rest_t / 2,
             (x + w - rest_x).max(0),
-            thickness,
+            rest_t,
             1,
             muted,
         );
-        let thumb_r = (4.2 * scale).round().max(2.0) as i32;
+        let thumb_r = (4.4 * scale).round().max(2.0) as i32;
         let ty = if ratio > 0.0 {
             wave_y(nx).round() as i32
         } else {
@@ -1576,6 +1625,42 @@ pub fn scaled_dimension(logical: u32, scale_120: u32) -> u32 {
     (u64::from(logical) * u64::from(scale_120.max(1)))
         .div_ceil(120)
         .max(1) as u32
+}
+
+/// Deterministic two-stop gradient for a cover placeholder, seeded by the title, so an
+/// empty cover slot is never a flat gray box.
+pub fn placeholder_gradient(seed: &str) -> (Color, Color) {
+    let mut h: u32 = 2_166_136_261;
+    for b in seed.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    let hue = (h % 360) as f32;
+    (
+        hsv_to_bgra(hue, 0.60, 0.64),
+        hsv_to_bgra((hue + 52.0) % 360.0, 0.72, 0.26),
+    )
+}
+
+pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    blend_color(a, b, t)
+}
+
+fn hsv_to_bgra(h: f32, s: f32, v: f32) -> Color {
+    let c = v * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let to8 = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    bgra(to8(r), to8(g), to8(b))
 }
 
 pub fn initials(title: &str) -> String {

@@ -325,16 +325,8 @@ fn run_mode_inner(
             },
         ];
         let fd_count = if app.mini_control.is_some() { 2 } else { 1 };
-        let is_actively_playing = mode == PopupMode::Mini
-            && app
-                .core
-                .status
-                .as_ref()
-                .is_some_and(|s| s.playing && !s.paused);
-        let timeout_ms = if app.core.has_active_scroll() || app.core.dirty {
-            6
-        } else if is_actively_playing {
-            80
+        let timeout_ms = if app.core.has_active_animation() || app.core.dirty {
+            16
         } else {
             50
         };

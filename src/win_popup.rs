@@ -372,7 +372,7 @@ unsafe extern "system" fn popup_wnd_proc(
             if host.core.tick_background() || host.core.dirty {
                 host.surface.paint_now(&mut host.core);
             }
-            let next_ms = if host.core.has_active_scroll() || host.core.dirty {
+            let next_ms = if host.core.has_active_animation() || host.core.dirty {
                 16
             } else if host.core.needs_background_tick() {
                 50

@@ -12,6 +12,14 @@ impl PopupCore {
         self.search_scroll.animating() || self.command_scroll.animating()
     }
 
+    #[allow(dead_code)]
+    pub fn has_active_animation(&self) -> bool {
+        let dashboard = self.mode == PopupMode::Search && !self.command_palette;
+        let mini_playing = self.mode == PopupMode::Mini
+            && self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
+        self.has_active_scroll() || dashboard || mini_playing
+    }
+
     pub fn step_animations(&mut self) -> bool {
         let dt = self.last_anim_tick.elapsed().as_secs_f64();
         self.last_anim_tick = Instant::now();
@@ -22,7 +30,9 @@ impl PopupCore {
         let a = self.search_scroll.step(dt);
         let b = self.command_scroll.step(dt);
         let dashboard = self.mode == PopupMode::Search && !self.command_palette;
-        a || b || dashboard
+        let mini_playing = self.mode == PopupMode::Mini
+            && self.status.as_ref().is_some_and(|s| s.playing && !s.paused);
+        a || b || dashboard || mini_playing
     }
 
     pub fn paint(&self, canvas: &mut [u8], buffer_width: u32, buffer_height: u32, scale_120: u32) {
@@ -340,6 +350,37 @@ fn draw_section_head(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Gradient + centred initials for a cover slot with no image, so rows never show an
+/// empty gray box.
+#[allow(clippy::too_many_arguments)]
+fn draw_cover_placeholder(
+    cv: &mut Canvas<'_>,
+    mono_font: &Font,
+    theme: &Theme,
+    (x, y): (i32, i32),
+    size: i32,
+    radius: i32,
+    seed: &str,
+    text_px: f32,
+) {
+    let (c0, c1) = crate::ui::placeholder_gradient(seed);
+    cv.fill_rounded_fn(x, y, size, size, radius, |px, py| {
+        let tx = (px - x) as f32 / size.max(1) as f32;
+        let ty = (py - y) as f32 / size.max(1) as f32;
+        Some(crate::ui::lerp_color(c0, c1, ((tx + ty) / 2.0).clamp(0.0, 1.0)))
+    });
+    let init = initials(seed);
+    let tw = text_width(mono_font, &init, text_px).ceil() as i32;
+    cv.draw_text(
+        mono_font,
+        &init,
+        (x + (size - tw) / 2, y + size / 2 + (text_px * 0.35).round() as i32),
+        text_px,
+        crate::ui::with_color_alpha(theme.text, 215),
+        tw + 4,
+    );
+}
+
 fn draw_now_playing(
     cv: &mut Canvas<'_>,
     geom: &NowPlayingGeometry,
@@ -396,8 +437,16 @@ fn draw_now_playing(
             bytes.as_slice(),
         );
     } else {
-        let init = initials(track.map(|t| t.title.as_str()).unwrap_or("BitBar"));
-        let size = 16.0 * scale;
+        let seed = track.map(|t| t.title.as_str()).unwrap_or("BitBar");
+        let (c0, c1) = crate::ui::placeholder_gradient(seed);
+        let (cx0, cy0, cw, ch) = (px(cover.x), px(cover.y), px(cover.w), px(cover.h));
+        cv.fill_rounded_fn(cx0, cy0, cw, ch, px(8), |x, y| {
+            let tx = (x - cx0) as f32 / cw.max(1) as f32;
+            let ty = (y - cy0) as f32 / ch.max(1) as f32;
+            Some(crate::ui::lerp_color(c0, c1, ((tx + ty) / 2.0).clamp(0.0, 1.0)))
+        });
+        let init = initials(seed);
+        let size = 18.0 * scale;
         let tw = text_width(mono_font, &init, size).ceil() as i32;
         cv.draw_text(
             mono_font,
@@ -407,7 +456,7 @@ fn draw_now_playing(
                 px(cover.y + cover.h / 2 + 6),
             ),
             size,
-            theme.text_muted,
+            crate::ui::with_color_alpha(theme.text, 210),
             tw + 4,
         );
     }
@@ -1247,33 +1296,48 @@ fn render_search(
             theme.border,
         );
         cv.draw_horizon_wave(
-            px(hero.x),
+            px(hero.x) + bw,
             px(hero.y + hero.h - 42),
-            px(hero.w),
-            px(42),
+            px(hero.w) - 2 * bw,
+            px(42) - bw,
+            px(12) - bw,
             core.horizon_phase,
             theme,
             scale,
         );
         if let Some(parts) = local_time_parts() {
-            let greeting = greeting_for_hour(parts.hour);
+            let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let weekday = weekdays.get(parts.weekday).copied().unwrap_or("Sun");
+            let month = months
+                .get((parts.month as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or("Jan");
+            // Greeting and date share one line, so nothing is left to collide with the wave.
+            let greeting = format!(
+                "{} \u{b7} {weekday}, {month} {}",
+                greeting_for_hour(parts.hour),
+                parts.day
+            );
             cv.draw_text(
                 ui_font,
-                greeting,
+                &greeting,
                 (px(hero.x + 16), px(hero.y + 26)),
                 11.0 * scale,
                 theme.text_dim,
-                px(hero.w / 2),
+                px(hero.w / 2 + 40),
             );
             // Clock with the prototype's breathing sun-colored colon.
-            let csize = 36.0 * scale;
+            let csize = 38.0 * scale;
             let hour_text = format!("{:02}", parts.hour);
             let minute_text = format!("{:02}", parts.minute);
             let hw = text_width(ui_font, &hour_text, csize).ceil() as i32;
             let colon_w = text_width(ui_font, ":", csize).ceil() as i32;
             let mw = text_width(ui_font, &minute_text, csize).ceil() as i32;
             let clock_x = px(hero.x + 16);
-            let clock_base = px(hero.y + 66);
+            let clock_base = px(hero.y + 64);
             cv.draw_text(
                 ui_font,
                 &hour_text,
@@ -1303,54 +1367,39 @@ fn render_search(
                 theme.text,
                 mw + 4,
             );
-            // Right-top status block (prototype weather slot).
+            // Right-top status block: drawn note icon (the U+266B glyph is missing from
+            // Inter and rendered as a "no glyph" box) + queue count.
             let queue_len = core.status.as_ref().map(|s| s.queue_length).unwrap_or(0);
-            let stat_top = format!("\u{266b} {}", queue_len);
-            let stat_sub = "In queue \u{b7} BitBar Ready";
-            let tsize = 16.0 * scale;
-            let tw = text_width(ui_font, &stat_top, tsize).ceil() as i32;
+            let count = queue_len.to_string();
+            let tsize = 18.0 * scale;
+            let tw = text_width(ui_font, &count, tsize).ceil() as i32;
+            let icon_sz = px(17);
+            let right = px(hero.right() - 16);
             cv.draw_text(
                 ui_font,
-                &stat_top,
-                (px(hero.right() - 16) - tw, px(hero.y + 28)),
+                &count,
+                (right - tw, px(hero.y + 30)),
                 tsize,
                 theme.text,
                 tw + 4,
             );
+            cv.draw_icon(
+                right - tw - px(6) - icon_sz,
+                px(hero.y + 30) - icon_sz + px(2),
+                icon_sz,
+                Icon::Note,
+                theme.accent_lit,
+            );
+            let stat_sub = if queue_len == 0 { "Queue empty" } else { "In queue" };
             let ssize = 11.0 * scale;
             let sw = text_width(ui_font, stat_sub, ssize).ceil() as i32;
             cv.draw_text(
                 ui_font,
                 stat_sub,
-                (px(hero.right() - 16) - sw, px(hero.y + 44)),
+                (right - sw, px(hero.y + 46)),
                 ssize,
                 theme.text_dim,
                 sw + 4,
-            );
-            // Date + version line (prototype `.date-line`).
-            let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-            let months = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            let weekday = weekdays.get(parts.weekday).copied().unwrap_or("Sun");
-            let month = months
-                .get((parts.month as usize).saturating_sub(1))
-                .copied()
-                .unwrap_or("Jan");
-            let date = format!(
-                "{weekday}, {month} {} \u{b7} v{}",
-                parts.day,
-                env!("CARGO_PKG_VERSION")
-            );
-            let dsize = 10.0 * scale;
-            let dw = text_width(mono_font, &date, dsize).ceil() as i32;
-            cv.draw_text(
-                mono_font,
-                &date,
-                (px(hero.right() - 16) - dw, px(hero.bottom() - 14)),
-                dsize,
-                theme.text_muted,
-                dw + 4,
             );
         }
         let geom = now_playing_geometry(NowPlayingStyle::Search, search_np_rect(content_top));
@@ -1458,14 +1507,15 @@ fn render_search(
                             &bytes,
                         );
                     } else {
-                        let init = initials(&track.title);
-                        list_cv.draw_text(
+                        draw_cover_placeholder(
+                            &mut list_cv,
                             mono_font,
-                            &init,
-                            (art_x + px(3), art_y + px(17)),
+                            theme,
+                            (art_x, art_y),
+                            art_sz,
+                            px(6),
+                            &track.title,
                             9.5 * scale,
-                            theme.text_muted,
-                            art_sz - px(6),
                         );
                     }
                     // Right-side meta: quality · duration · verb pill (selected rows).
@@ -2487,14 +2537,15 @@ fn render_mini(
         if let Some(bytes) = cached_cover(&track.thumbnail) {
             cv.draw_cover((art_x, art_y), art_sz, px(6), 240, &bytes);
         } else {
-            let init = initials(&track.title);
-            cv.draw_text(
+            draw_cover_placeholder(
+                cv,
                 mono_font,
-                &init,
-                (art_x + px(3), art_y + px(16)),
+                theme,
+                (art_x, art_y),
+                art_sz,
+                px(6),
+                &track.title,
                 8.5 * scale,
-                theme.text_muted,
-                art_sz - px(6),
             );
         }
         // Right-side meta: quality · duration · verb pill (selected rows).

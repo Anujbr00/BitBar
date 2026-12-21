@@ -1746,3 +1746,63 @@ pub fn filtered_commands(query: &str) -> Vec<usize> {
         })
         .collect()
 }
+
+/// Headless snapshots of the native popup. Set `BITBAR_SNAP_DIR` to write PNGs there;
+/// without it the tests only check that painting does not panic.
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    fn demo_status(playing: bool) -> daemon::Status {
+        serde_json::from_value(serde_json::json!({
+            "text": "O'Meri Laila", "class": "playing",
+            "track": {
+                "video_id": "abc123", "title": "O'Meri Laila",
+                "artist": "Atif Aslam & Jyotica Tangri", "album": "Laila Majnu",
+                "duration": 281, "source": "ytmusic", "quality": "", "thumbnail": ""
+            },
+            "queue_length": 13, "queue_index": 0,
+            "position": 175.0, "duration": 281.0,
+            "paused": !playing, "playing": playing,
+            "volume": 70.0, "audio_backend": "native", "audio_backend_reason": "",
+            "pipeline": "YouTube Music", "quality": ""
+        }))
+        .expect("status json")
+    }
+
+    fn snap(mode: PopupMode, name: &str, scale_120: u32) {
+        let (font, mono) = load_ui_fonts().expect("fonts");
+        let mut core = PopupCore::new(mode, font, mono, Some(demo_status(true)), None, None);
+        core.horizon_phase = 1.3;
+        let (bw, bh) = core.desired_base_size();
+        let eff = if mode == PopupMode::Mini {
+            scale_120 * MINI_SCALE_NUM / MINI_SCALE_DEN
+        } else {
+            scale_120
+        };
+        let w = (bw * eff + 60) / 120;
+        let h = (bh * eff + 60) / 120;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        core.paint(&mut buf, w, h, scale_120);
+        if let Ok(dir) = std::env::var("BITBAR_SNAP_DIR") {
+            // Canvas is BGRA; PNG wants RGBA.
+            let mut rgba = buf.clone();
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let img = image::RgbaImage::from_raw(w, h, rgba).expect("buffer size");
+            img.save(format!("{dir}/{name}.png")).expect("save png");
+        }
+    }
+
+    #[test]
+    fn snapshot_search_rest() {
+        snap(PopupMode::Search, "search_rest_2x", 240);
+        snap(PopupMode::Search, "search_rest_1x", 120);
+    }
+
+    #[test]
+    fn snapshot_mini() {
+        snap(PopupMode::Mini, "mini_2x", 240);
+    }
+}
