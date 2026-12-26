@@ -351,7 +351,6 @@ fn draw_section_head(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Gradient + centred initials for a cover slot with no image, so rows never show an
 /// empty gray box.
 #[allow(clippy::too_many_arguments)]

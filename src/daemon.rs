@@ -1480,9 +1480,11 @@ fn playback_watcher(
         let Some(state) = playback_state.upgrade() else {
             return;
         };
-        if let Ok(mut state) = state.try_lock() {
-            state.watch_playback();
-        }
+        let mut state = match state.try_lock() {
+            Ok(state) => state,
+            Err(_) => continue,
+        };
+        state.watch_playback();
     }
 }
 
