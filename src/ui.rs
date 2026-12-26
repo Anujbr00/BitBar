@@ -6,10 +6,32 @@
 pub use fontdue::Font;
 use image::imageops::FilterType;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type Color = [u8; 4];
 pub const COVER_CACHE_SIZE: u32 = 160;
+
+/// Processed cover art shared by the popup and drawing cache.
+#[derive(Clone)]
+pub struct Cover {
+    pub rgba: Arc<[u8]>,
+    pub accent: Color,
+    id: u64,
+}
+
+impl Cover {
+    pub fn from_rgba(rgba: Vec<u8>) -> Option<Self> {
+        if rgba.len() != (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize {
+            return None;
+        }
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let accent = accent_from_cover(Some(rgba.as_slice()));
+        let rgba: Arc<[u8]> = Arc::from(rgba);
+        Some(Self { rgba, accent, id })
+    }
+}
 
 pub const fn bgra(r: u8, g: u8, b: u8) -> Color {
     [b, g, r, 255]
@@ -873,7 +895,7 @@ impl<'a> Canvas<'a> {
         radius: i32,
         border_w: i32,
         theme: &Theme,
-        cover: Option<&[u8]>,
+        cover: Option<&Cover>,
     ) {
         let key = PanelCacheKey {
             width: self.width,
@@ -926,7 +948,7 @@ impl<'a> Canvas<'a> {
         radius: i32,
         border_w: i32,
         theme: &Theme,
-        cover: Option<&[u8]>,
+        cover: Option<&Cover>,
     ) {
         let w = self.width as i32;
         let h = self.height as i32;
@@ -1015,51 +1037,17 @@ impl<'a> Canvas<'a> {
         size: i32,
         radius: i32,
         opacity: u8,
-        rgba: &[u8],
+        cover: &Cover,
     ) {
         let (x, y) = pos;
-        if rgba.len() != (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize
+        if cover.rgba.len() != (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize
             || size <= 0
             || opacity == 0
         {
             return;
         }
-        let key = (bytes_hash(rgba), size);
-        let resized = {
-            let mut cache = resized_cover_cache().lock().ok();
-            if let Some(ref mut map) = cache {
-                if let Some(hit) = map.get(&key) {
-                    hit.clone()
-                } else {
-                    let Some(source) = image::RgbaImage::from_raw(
-                        COVER_CACHE_SIZE,
-                        COVER_CACHE_SIZE,
-                        rgba.to_vec(),
-                    ) else {
-                        return;
-                    };
-                    let out = image::imageops::resize(
-                        &source,
-                        size as u32,
-                        size as u32,
-                        FilterType::Triangle,
-                    )
-                    .into_raw();
-                    if map.len() >= 96 {
-                        map.clear();
-                    }
-                    map.insert(key, out.clone());
-                    out
-                }
-            } else {
-                let Some(source) =
-                    image::RgbaImage::from_raw(COVER_CACHE_SIZE, COVER_CACHE_SIZE, rgba.to_vec())
-                else {
-                    return;
-                };
-                image::imageops::resize(&source, size as u32, size as u32, FilterType::Triangle)
-                    .into_raw()
-            }
+        let Some(resized) = self.resized_cover_pixels(cover, size) else {
+            return;
         };
         let r = radius.clamp(0, size / 2);
         let stride = size as usize;
@@ -1092,6 +1080,42 @@ impl<'a> Canvas<'a> {
                 );
             }
         }
+    }
+
+    fn resized_cover_pixels(&self, cover: &Cover, size: i32) -> Option<Arc<[u8]>> {
+        if size <= 0 {
+            return None;
+        }
+        let resize = || {
+            let source = image::RgbaImage::from_raw(
+                COVER_CACHE_SIZE,
+                COVER_CACHE_SIZE,
+                cover.rgba.as_ref().to_vec(),
+            )?;
+            let pixels: Arc<[u8]> = Arc::from(
+                image::imageops::resize(
+                    &source,
+                    size as u32,
+                    size as u32,
+                    FilterType::Triangle,
+                )
+                .into_raw(),
+            );
+            Some(pixels)
+        };
+        let key = (cover.id, size);
+        if let Ok(mut cache) = resized_cover_cache().lock() {
+            if let Some(hit) = cache.get(&key) {
+                return Some(Arc::clone(hit));
+            }
+            let out = resize()?;
+            if cache.len() >= 96 {
+                cache.clear();
+            }
+            cache.insert(key, Arc::clone(&out));
+            return Some(out);
+        }
+        resize()
     }
 
     /// BitBar mark: rounded-square outline with three accent waveform bars.
@@ -1717,20 +1741,11 @@ struct PanelCacheKey {
 }
 
 type PanelCache = Mutex<Option<(PanelCacheKey, Vec<u8>)>>;
-type CoverCache = Mutex<HashMap<(u64, i32), Vec<u8>>>;
+type CoverCache = Mutex<HashMap<(u64, i32), Arc<[u8]>>>;
 
 fn panel_cache() -> &'static PanelCache {
     static CACHE: OnceLock<PanelCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn bytes_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes.iter().step_by(3) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 fn resized_cover_cache() -> &'static CoverCache {
@@ -1740,7 +1755,10 @@ fn resized_cover_cache() -> &'static CoverCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{accent_from_cover, Canvas, Theme, ACCENT_FALLBACK, ACCENT_LIGHT_FALLBACK};
+    use super::{
+        accent_from_cover, Canvas, Cover, Theme, ACCENT_FALLBACK, ACCENT_LIGHT_FALLBACK,
+        COVER_CACHE_SIZE,
+    };
 
     #[test]
     fn fully_rounded_stroke_draws_a_ring_without_filling_its_center() {
@@ -1773,5 +1791,19 @@ mod tests {
         assert_ne!(accent, [50, 70, 220, 255]);
         assert_ne!(Theme::dark(accent).background, Theme::dark(accent).accent);
         assert!(Theme::glass(accent).is_glass);
+    }
+
+    #[test]
+    fn cover_clones_share_pixels_and_resized_cache_entries() {
+        assert!(Cover::from_rgba(vec![0; 4]).is_none());
+        let rgba = vec![0_u8; (COVER_CACHE_SIZE * COVER_CACHE_SIZE * 4) as usize];
+        let cover = Cover::from_rgba(rgba).unwrap();
+        let cloned = cover.clone();
+        assert!(std::sync::Arc::ptr_eq(&cover.rgba, &cloned.rgba));
+        let mut pixels = vec![0_u8; 16 * 16 * 4];
+        let canvas = Canvas::new(&mut pixels, 16, 16);
+        let first = canvas.resized_cover_pixels(&cover, 16).unwrap();
+        let second = canvas.resized_cover_pixels(&cloned, 16).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 }

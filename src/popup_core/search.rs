@@ -69,15 +69,15 @@ pub(super) fn cover_client() -> Option<&'static Client> {
         .as_ref()
 }
 
-pub(super) fn cover_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>
+pub(super) fn cover_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cover>>
 {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        std::sync::Mutex<std::collections::HashMap<String, Cover>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-pub fn cached_cover(url: &str) -> Option<Vec<u8>> {
+pub fn cached_cover(url: &str) -> Option<Cover> {
     if url.is_empty() {
         return None;
     }
@@ -167,7 +167,7 @@ pub(super) fn send_popup_prefetch(video_id: String) {
     }
 }
 
-pub(super) fn fetch_cover(client: &Client, url: &str) -> Option<Vec<u8>> {
+pub(super) fn fetch_cover(client: &Client, url: &str) -> Option<Cover> {
     if !url.starts_with("https://") {
         return None;
     }
@@ -183,15 +183,16 @@ pub(super) fn fetch_cover(client: &Client, url: &str) -> Option<Vec<u8>> {
     if bytes.len() > 2_000_000 {
         return None;
     }
-    image::load_from_memory(&bytes).ok().map(|image| {
-        image
+    image::load_from_memory(&bytes).ok().and_then(|image| {
+        let rgba = image
             .resize_exact(
                 ui::COVER_CACHE_SIZE,
                 ui::COVER_CACHE_SIZE,
                 image::imageops::FilterType::Triangle,
             )
             .to_rgba8()
-            .into_raw()
+            .into_raw();
+        Cover::from_rgba(rgba)
     })
 }
 
@@ -298,12 +299,12 @@ impl PopupCore {
         let tx = self.cover_tx.clone();
         std::thread::spawn(move || {
             let loaded = cover_client().and_then(|c| fetch_cover(c, &url_owned));
-            if let Some(bytes) = &loaded {
+            if let Some(cover) = &loaded {
                 if let Ok(mut cache) = cover_cache().lock() {
                     if cache.len() >= 48 {
                         cache.clear();
                     }
-                    cache.insert(url_owned.clone(), bytes.clone());
+                    cache.insert(url_owned.clone(), cover.clone());
                 }
             }
             let _ = tx.send((url_owned, loaded));

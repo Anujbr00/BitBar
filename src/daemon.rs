@@ -244,6 +244,40 @@ struct PrefetchedStream {
     upgraded_track: Option<Track>,
 }
 
+const MAX_DAEMON_CLIENTS: usize = 32;
+
+#[derive(Default)]
+struct ClientLimiter {
+    active: Mutex<usize>,
+}
+
+struct ClientPermit(Arc<ClientLimiter>);
+
+impl ClientLimiter {
+    fn try_acquire(self: &Arc<Self>) -> Option<ClientPermit> {
+        let mut active = self.active.lock().ok()?;
+        if *active >= MAX_DAEMON_CLIENTS {
+            return None;
+        }
+        *active += 1;
+        Some(ClientPermit(Arc::clone(self)))
+    }
+}
+
+impl Drop for ClientPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active.lock() {
+            *active = (*active).saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PlaybackWatch {
+    generation: u64,
+    active: bool,
+}
+
 pub struct DaemonState {
     player: Option<AudioBackend>,
     queue: Vec<Track>,
@@ -273,6 +307,7 @@ pub struct DaemonState {
     scrobble_tracker: Option<ScrobbleTracker>,
     warm_audio: Option<Arc<WarmAudioEngine>>,
     bar_notify: Arc<(Mutex<(u64, bool)>, Condvar)>,
+    playback_watch: Arc<(Mutex<PlaybackWatch>, Condvar)>,
     consecutive_failures: u32,
     shutting_down: bool,
 }
@@ -316,6 +351,10 @@ impl DaemonState {
             scrobble_tracker: None,
             warm_audio: None,
             bar_notify: Arc::new((Mutex::new((0, false)), Condvar::new())),
+            playback_watch: Arc::new((
+                Mutex::new(PlaybackWatch::default()),
+                Condvar::new(),
+            )),
             consecutive_failures: 0,
             shutting_down: false,
         }
@@ -368,7 +407,7 @@ impl DaemonState {
             player.set_eq(&self.settings.eq_gains)?;
         }
         player.load(url)?;
-        self.player = Some(AudioBackend::Mpv(player));
+        self.set_player(AudioBackend::Mpv(player));
         Ok(())
     }
 
@@ -386,7 +425,7 @@ impl DaemonState {
             timing.clone(),
         ) {
             Ok(player) => {
-                self.player = Some(AudioBackend::Native(player));
+                self.set_player(AudioBackend::Native(player));
                 self.backend_reason.clear();
                 Ok(())
             }
@@ -919,7 +958,7 @@ impl DaemonState {
                 false,
                 timing.cloned(),
             ) {
-                self.player = Some(AudioBackend::Native(player));
+                self.set_player(AudioBackend::Native(player));
                 self.backend_reason.clear();
                 return Ok(None);
             }
@@ -961,7 +1000,7 @@ impl DaemonState {
                     timing.clone(),
                 ) {
                     Ok(player) => {
-                        self.player = Some(AudioBackend::Native(player));
+                        self.set_player(AudioBackend::Native(player));
                         self.backend_reason.clear();
                         Ok(None)
                     }
@@ -1166,9 +1205,23 @@ impl DaemonState {
         self.notify_mpris();
     }
 
+    fn set_player(&mut self, player: AudioBackend) {
+        self.player = Some(player);
+        self.notify_playback_watch();
+    }
+
+    fn notify_playback_watch(&self) {
+        if let Ok(mut watch) = self.playback_watch.0.lock() {
+            watch.generation = watch.generation.wrapping_add(1);
+            watch.active = self.player.is_some();
+            self.playback_watch.1.notify_all();
+        }
+    }
+
     fn release_player(&mut self) {
         self.play_generation = self.play_generation.wrapping_add(1);
         self.player = None;
+        self.notify_playback_watch();
         self.scrobble_tracker = None;
         if let Some(file) = self.stream_file.take() {
             let _ = fs::remove_file(file);
@@ -1179,6 +1232,7 @@ impl DaemonState {
         if let Some(updates) = &self.mpris_updates {
             let _ = updates.try_send(());
         }
+        self.notify_playback_watch();
         self.notify_bar();
     }
 
@@ -1389,6 +1443,46 @@ impl Drop for DaemonState {
             let _ = fs::remove_file(file);
         }
         self.clear_prefetched();
+        self.notify_playback_watch();
+    }
+}
+
+fn playback_watcher(
+    playback_state: Weak<Mutex<DaemonState>>,
+    notify: Arc<(Mutex<PlaybackWatch>, Condvar)>,
+) {
+    loop {
+        if playback_state.strong_count() == 0 {
+            return;
+        }
+        let mut watch = match notify.0.lock() {
+            Ok(watch) => watch,
+            Err(_) => return,
+        };
+        let generation = watch.generation;
+        if !watch.active {
+            while watch.generation == generation {
+                watch = match notify.1.wait(watch) {
+                    Ok(watch) => watch,
+                    Err(_) => return,
+                };
+            }
+            continue;
+        }
+        let (next, _) = match notify
+            .1
+            .wait_timeout(watch, std::time::Duration::from_millis(400))
+        {
+            Ok(wait) => wait,
+            Err(_) => return,
+        };
+        drop(next);
+        let Some(state) = playback_state.upgrade() else {
+            return;
+        };
+        if let Ok(mut state) = state.try_lock() {
+            state.watch_playback();
+        }
     }
 }
 
@@ -1442,17 +1536,16 @@ pub fn run() -> Result<(), String> {
             state_guard.settings.eq_gains,
         )));
     }
+    let playback_watch = {
+        let guard = state
+            .lock()
+            .map_err(|_| "daemon state is unavailable".to_owned())?;
+        Arc::clone(&guard.playback_watch)
+    };
     let playback_state = Arc::downgrade(&state);
-    thread::spawn(move || loop {
-        thread::sleep(std::time::Duration::from_millis(400));
-        let Some(state) = playback_state.upgrade() else {
-            break;
-        };
-        if let Ok(mut state) = state.try_lock() {
-            state.watch_playback();
-        };
-    });
+    thread::spawn(move || playback_watcher(playback_state, playback_watch));
     let exit_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client_limiter = Arc::new(ClientLimiter::default());
     while !exit_ready.load(std::sync::atomic::Ordering::Acquire) {
         #[cfg(unix)]
         {
@@ -1474,10 +1567,22 @@ pub fn run() -> Result<(), String> {
         }
         loop {
             match listener.accept() {
-                Ok(stream) => {
+                Ok(mut stream) => {
+                    let Some(permit) = ClientLimiter::try_acquire(&client_limiter) else {
+                        let _ = stream.set_read_timeout(Some(ipc::REQUEST_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(ipc::REQUEST_TIMEOUT));
+                        let response = Response::failure(
+                            "BitBar is busy; too many clients connected",
+                        );
+                        let _ = serde_json::to_writer(&mut stream, &response);
+                        let _ = stream.write_all(b"\n");
+                        let _ = stream.flush();
+                        continue;
+                    };
                     let state = Arc::clone(&state);
                     let exit_ready = Arc::clone(&exit_ready);
                     thread::spawn(move || {
+                        let _permit = permit;
                         let _ = serve_client(stream, state, exit_ready);
                     });
                 }
@@ -1537,6 +1642,12 @@ fn serve_client(
     state: Arc<Mutex<DaemonState>>,
     exit_ready: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(ipc::REQUEST_TIMEOUT))
+        .map_err(|_| "could not configure daemon read timeout")?;
+    stream
+        .set_write_timeout(Some(ipc::REQUEST_TIMEOUT))
+        .map_err(|_| "could not configure daemon write timeout")?;
     let mut reader = BufReader::new(
         stream
             .try_clone()
@@ -2362,6 +2473,7 @@ pub fn follow(mut on_status: impl FnMut(Option<Status>) -> bool) {
             thread::sleep(std::time::Duration::from_millis(500));
             continue;
         };
+        let _ = stream.set_write_timeout(Some(ipc::REQUEST_TIMEOUT));
         let req = Request::simple("follow");
         if serde_json::to_writer(&mut stream, &req).is_err()
             || stream.write_all(b"\n").is_err()
@@ -2399,6 +2511,12 @@ pub fn send(request: &Request) -> Result<Response, String> {
 }
 
 pub(crate) fn exchange(mut stream: Stream, request: &Request) -> Result<Response, String> {
+    stream
+        .set_read_timeout(Some(ipc::REQUEST_TIMEOUT))
+        .map_err(|_| "could not configure request read timeout")?;
+    stream
+        .set_write_timeout(Some(ipc::REQUEST_TIMEOUT))
+        .map_err(|_| "could not configure request write timeout")?;
     serde_json::to_writer(&mut stream, request)
         .map_err(|_| "could not encode request".to_owned())?;
     stream
@@ -2481,6 +2599,20 @@ pub fn start_exe_if_needed(executable: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_limiter_releases_permits() {
+        let limiter = Arc::new(ClientLimiter::default());
+        let mut permits = Vec::new();
+        for _ in 0..MAX_DAEMON_CLIENTS {
+            permits.push(
+                ClientLimiter::try_acquire(&limiter).expect("client slot should be available"),
+            );
+        }
+        assert!(ClientLimiter::try_acquire(&limiter).is_none());
+        drop(permits.pop());
+        assert!(ClientLimiter::try_acquire(&limiter).is_some());
+    }
 
     #[test]
     fn bad_json_request_gets_safe_error_response() {

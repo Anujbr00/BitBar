@@ -1,5 +1,5 @@
 //! Persisted user settings for BitBar.
-//! Stored separately from the Python client's config so neither app rewrites the other's keys.
+//! Stored separately from other applications' configs so neither rewrites the other's keys.
 
 use serde::{Deserialize, Serialize};
 use std::fs;

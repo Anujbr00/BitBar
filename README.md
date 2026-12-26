@@ -391,7 +391,7 @@ What is not verified: physical audio output on every device, every YouTube Music
 
 ## Credits
 
-Inspired by the original BitChord project and the people who wanted music without another app to manage. GPL-3.0. Not affiliated with YouTube or Google.
+BitBar is GPL-3.0-only. Not affiliated with YouTube or Google.
 
 <p align="center">
   <sub>Built for Linux/Wayland. No window, no tab, no telemetry.</sub>

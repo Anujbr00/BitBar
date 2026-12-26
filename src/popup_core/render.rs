@@ -60,7 +60,9 @@ impl PopupCore {
                         .and_then(|t| cached_cover(&t.thumbnail))
                 })
         };
-        let accent = ui::accent_from_cover(cover.as_deref());
+        let accent = cover
+            .as_ref()
+            .map_or(ui::ACCENT_FALLBACK, |cover| cover.accent);
         let theme = Theme::from_name(&self.settings.theme, accent);
         let show_strip = self.mode == PopupMode::Search && self.has_update_strip();
 
@@ -114,7 +116,7 @@ impl PopupCore {
                     input: self.palette_input.as_ref(),
                     available_update: self.available_update.as_ref(),
                     update_state: self.update_state.as_ref(),
-                    cover: cover.as_deref(),
+                    cover: cover.as_ref(),
                 },
             );
         } else {
@@ -130,7 +132,7 @@ impl PopupCore {
                 &self.mono_font,
                 &theme,
                 self,
-                cover.as_deref(),
+                cover.as_ref(),
                 playing_cover.as_ref(),
                 show_strip,
             );
@@ -389,7 +391,7 @@ fn draw_now_playing(
     mono_font: &Font,
     scale: f32,
     core: &PopupCore,
-    playing_cover: Option<&Vec<u8>>,
+    playing_cover: Option<&Cover>,
 ) {
     let px = |value: i32| (value as f32 * scale).round() as i32;
     let status = core.status.as_ref();
@@ -434,7 +436,7 @@ fn draw_now_playing(
             px(cover.w),
             px(8),
             255,
-            bytes.as_slice(),
+            bytes,
         );
     } else {
         let seed = track.map(|t| t.title.as_str()).unwrap_or("BitBar");
@@ -799,8 +801,8 @@ fn render_search(
     mono_font: &Font,
     theme: &Theme,
     core: &PopupCore,
-    cover_bg: Option<&[u8]>,
-    playing_cover: Option<&Vec<u8>>,
+    cover_bg: Option<&Cover>,
+    playing_cover: Option<&Cover>,
     show_strip: bool,
 ) {
     let scale = frame.scale();
@@ -1809,7 +1811,7 @@ struct PaletteRender<'a> {
     input: Option<&'a Input>,
     available_update: Option<&'a ReleaseInfo>,
     update_state: Option<&'a UpdateUiState>,
-    cover: Option<&'a [u8]>,
+    cover: Option<&'a Cover>,
 }
 
 /// One logo per slash command — mirrors the prototype's per-command `.row-art`.
@@ -2388,7 +2390,7 @@ fn render_mini(
     mono_font: &Font,
     theme: &Theme,
     core: &PopupCore,
-    playing_cover: Option<&Vec<u8>>,
+    playing_cover: Option<&Cover>,
     message: &str,
 ) {
     let scale = frame.scale();
@@ -2400,7 +2402,7 @@ fn render_mini(
         px(MINI_RADIUS),
         bw,
         theme,
-        playing_cover.map(|c| c.as_slice()),
+        playing_cover,
     );
 
     // Header: logo, wordmark, and either a transient message or the tag.
