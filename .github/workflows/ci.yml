@@ -36,6 +36,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
+          from pathlib import Path
           import subprocess
           import sys
 
@@ -46,13 +47,20 @@ jobs:
           env = dict(os.environ, CARGO_TERM_COLOR="never")
           for command in commands:
               result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+              Path(".clippy.log").write_text(result.stdout)
               if result.returncode:
-                  message = "Clippy failed: " + " ".join(command) + "\n" + result.stdout
-                  escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print("::error::" + escaped)
+                  print("::error::Clippy failed; see the clippy-diagnostics artifact")
                   sys.exit(result.returncode)
               print(result.stdout)
           PY
+
+      - name: Upload Clippy diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clippy-diagnostics
+          path: .clippy.log
+          if-no-files-found: ignore
 
       - name: Run tests
         run: |
