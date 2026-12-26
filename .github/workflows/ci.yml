@@ -31,9 +31,28 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
+        env:
+          CARGO_TERM_COLOR: never
         run: |
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo clippy --all-targets --locked --no-default-features --features opus-rust -- -D warnings
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          commands = [
+              ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
+              ["cargo", "clippy", "--all-targets", "--locked", "--no-default-features", "--features", "opus-rust", "--", "-D", "warnings"],
+          ]
+          env = dict(os.environ, CARGO_TERM_COLOR="never")
+          for command in commands:
+              result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+              if result.returncode:
+                  message = "Clippy failed: " + " ".join(command) + "\n" + result.stdout
+                  escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print("::error::" + escaped)
+                  sys.exit(result.returncode)
+              print(result.stdout)
+          PY
 
       - name: Run tests
         run: |
