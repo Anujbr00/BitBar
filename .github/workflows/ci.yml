@@ -47,7 +47,7 @@ jobs:
           env = dict(os.environ, CARGO_TERM_COLOR="never")
           for command in commands:
               result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-              Path(".clippy.log").write_text(result.stdout)
+              Path("clippy.log").write_text(result.stdout)
               if result.returncode:
                   print("::error::Clippy failed; see the clippy-diagnostics artifact")
                   sys.exit(result.returncode)
@@ -59,7 +59,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: clippy-diagnostics
-          path: .clippy.log
+          path: clippy.log
           if-no-files-found: ignore
 
       - name: Run tests
