@@ -65,6 +65,35 @@ jobs:
           PY
 
       - name: Run tests
+        env:
+          CARGO_TERM_COLOR: never
         run: |
-          cargo test --locked
-          cargo test --locked --no-default-features --features opus-rust
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          commands = [
+              ["cargo", "test", "--locked"],
+              ["cargo", "test", "--locked", "--no-default-features", "--features", "opus-rust"],
+          ]
+          env = dict(os.environ, CARGO_TERM_COLOR="never")
+          for command in commands:
+              result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+              if result.returncode:
+                  message = result.stdout[-12000:]
+                  chunks = []
+                  current = ""
+                  for char in message:
+                      encoded = char.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      if len(current) + len(encoded) > 3000:
+                          chunks.append(current)
+                          current = ""
+                      current += encoded
+                  if current:
+                      chunks.append(current)
+                  for index, chunk in enumerate(chunks):
+                      print(f"::error file=test.log,line={index + 1},title=Test output::{chunk}")
+                  sys.exit(result.returncode)
+              print(result.stdout)
+          PY
