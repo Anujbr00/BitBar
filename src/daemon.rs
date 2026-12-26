@@ -351,10 +351,7 @@ impl DaemonState {
             scrobble_tracker: None,
             warm_audio: None,
             bar_notify: Arc::new((Mutex::new((0, false)), Condvar::new())),
-            playback_watch: Arc::new((
-                Mutex::new(PlaybackWatch::default()),
-                Condvar::new(),
-            )),
+            playback_watch: Arc::new((Mutex::new(PlaybackWatch::default()), Condvar::new())),
             consecutive_failures: 0,
             shutting_down: false,
         }
@@ -560,14 +557,14 @@ impl DaemonState {
                 addon::try_upgrade(&next_track)
                     .and_then(|upgrade| {
                         let url = upgrade.track.playback_url();
-                        stream::open_addon_stream_timed(&url, None).ok().map(|source| {
-                            PrefetchedStream {
+                        stream::open_addon_stream_timed(&url, None)
+                            .ok()
+                            .map(|source| PrefetchedStream {
                                 video_id: next_track.video_id.clone(),
                                 source,
                                 hint_ext: None,
                                 upgraded_track: Some(upgrade.track),
-                            }
-                        })
+                            })
                     })
                     .or_else(|| {
                         stream::prefetch_native_chunk(&next_track.video_id, &quality)
@@ -782,7 +779,10 @@ impl DaemonState {
                         if let Some(path) = fallback_file {
                             let _ = fs::remove_file(&path);
                         }
-                        state.handle_load_failure(&track.video_id, "Could not start native audio".into());
+                        state.handle_load_failure(
+                            &track.video_id,
+                            "Could not start native audio".into(),
+                        );
                         return;
                     }
                     state.player = Some(AudioBackend::Native(handle));
@@ -1571,9 +1571,8 @@ pub fn run() -> Result<(), String> {
                     let Some(permit) = ClientLimiter::try_acquire(&client_limiter) else {
                         let _ = stream.set_read_timeout(Some(ipc::REQUEST_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(ipc::REQUEST_TIMEOUT));
-                        let response = Response::failure(
-                            "BitBar is busy; too many clients connected",
-                        );
+                        let response =
+                            Response::failure("BitBar is busy; too many clients connected");
                         let _ = serde_json::to_writer(&mut stream, &response);
                         let _ = stream.write_all(b"\n");
                         let _ = stream.flush();

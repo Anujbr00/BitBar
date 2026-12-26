@@ -485,8 +485,8 @@ impl<'a> Canvas<'a> {
                 self.fill_shape(x, y, size, color, |u, v| {
                     let dv = v - 0.5;
                     let body = (0.12..=0.30).contains(&u) && dv.abs() <= 0.12;
-                    let cone = (0.30..=0.54).contains(&u)
-                        && dv.abs() <= 0.12 + (u - 0.30) / 0.24 * 0.20;
+                    let cone =
+                        (0.30..=0.54).contains(&u) && dv.abs() <= 0.12 + (u - 0.30) / 0.24 * 0.20;
                     let du = u - 0.50;
                     let d = (du * du + dv * dv).sqrt();
                     let ang = dv.atan2(du).abs();
@@ -507,9 +507,7 @@ impl<'a> Canvas<'a> {
                     let stem1 = (0.38..=0.45).contains(&u) && (0.22..=0.77).contains(&v);
                     let stem2 = (0.84..=0.91).contains(&u) && (0.13..=0.68).contains(&v);
                     let beam_top = 0.22 - (u - 0.38) * (0.09 / 0.53);
-                    let beam = (0.38..=0.91).contains(&u)
-                        && v >= beam_top
-                        && v <= beam_top + 0.15;
+                    let beam = (0.38..=0.91).contains(&u) && v >= beam_top && v <= beam_top + 0.15;
                     head(0.27, 0.77) || head(0.73, 0.68) || stem1 || stem2 || beam
                 });
             }
@@ -1093,13 +1091,8 @@ impl<'a> Canvas<'a> {
                 cover.rgba.as_ref().to_vec(),
             )?;
             let pixels: Arc<[u8]> = Arc::from(
-                image::imageops::resize(
-                    &source,
-                    size as u32,
-                    size as u32,
-                    FilterType::Triangle,
-                )
-                .into_raw(),
+                image::imageops::resize(&source, size as u32, size as u32, FilterType::Triangle)
+                    .into_raw(),
             );
             Some(pixels)
         };
@@ -1169,7 +1162,14 @@ impl<'a> Canvas<'a> {
 
     /// Anti-aliased shape fill: `inside(u, v)` is sampled 4x4 per pixel, with `u`/`v`
     /// running 0..1 across a `size` x `size` box at (`x`, `y`).
-    pub fn fill_shape(&mut self, x: i32, y: i32, size: i32, color: Color, inside: impl Fn(f32, f32) -> bool) {
+    pub fn fill_shape(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: i32,
+        color: Color,
+        inside: impl Fn(f32, f32) -> bool,
+    ) {
         const N: i32 = 4;
         let sf = size as f32;
         for py in 0..size {
@@ -1286,7 +1286,11 @@ impl<'a> Canvas<'a> {
             let top = ry.floor() as i32;
             let span = (bottom - ry).max(1.0);
             for py in top..(y + h) {
-                let row_cov = if py == top { (ry.ceil() - ry).max(0.15) } else { 1.0 };
+                let row_cov = if py == top {
+                    (ry.ceil() - ry).max(0.15)
+                } else {
+                    1.0
+                };
                 let depth = ((py as f32 + 0.5 - ry) / span).clamp(0.0, 1.0);
                 let a = peak * (1.0 - depth).powf(1.6) * row_cov * mask(px, py);
                 if a >= 1.0 {

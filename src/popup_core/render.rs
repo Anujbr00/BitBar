@@ -369,14 +369,21 @@ fn draw_cover_placeholder(
     cv.fill_rounded_fn(x, y, size, size, radius, |px, py| {
         let tx = (px - x) as f32 / size.max(1) as f32;
         let ty = (py - y) as f32 / size.max(1) as f32;
-        Some(crate::ui::lerp_color(c0, c1, ((tx + ty) / 2.0).clamp(0.0, 1.0)))
+        Some(crate::ui::lerp_color(
+            c0,
+            c1,
+            ((tx + ty) / 2.0).clamp(0.0, 1.0),
+        ))
     });
     let init = initials(seed);
     let tw = text_width(mono_font, &init, text_px).ceil() as i32;
     cv.draw_text(
         mono_font,
         &init,
-        (x + (size - tw) / 2, y + size / 2 + (text_px * 0.35).round() as i32),
+        (
+            x + (size - tw) / 2,
+            y + size / 2 + (text_px * 0.35).round() as i32,
+        ),
         text_px,
         crate::ui::with_color_alpha(theme.text, 215),
         tw + 4,
@@ -431,13 +438,7 @@ fn draw_now_playing(
         theme.elevated,
     );
     if let Some(bytes) = playing_cover {
-        cv.draw_cover(
-            (px(cover.x), px(cover.y)),
-            px(cover.w),
-            px(8),
-            255,
-            bytes,
-        );
+        cv.draw_cover((px(cover.x), px(cover.y)), px(cover.w), px(8), 255, bytes);
     } else {
         let seed = track.map(|t| t.title.as_str()).unwrap_or("BitBar");
         let (c0, c1) = crate::ui::placeholder_gradient(seed);
@@ -445,7 +446,11 @@ fn draw_now_playing(
         cv.fill_rounded_fn(cx0, cy0, cw, ch, px(8), |x, y| {
             let tx = (x - cx0) as f32 / cw.max(1) as f32;
             let ty = (y - cy0) as f32 / ch.max(1) as f32;
-            Some(crate::ui::lerp_color(c0, c1, ((tx + ty) / 2.0).clamp(0.0, 1.0)))
+            Some(crate::ui::lerp_color(
+                c0,
+                c1,
+                ((tx + ty) / 2.0).clamp(0.0, 1.0),
+            ))
         });
         let init = initials(seed);
         let size = 18.0 * scale;
@@ -1392,7 +1397,11 @@ fn render_search(
                 Icon::Note,
                 theme.accent_lit,
             );
-            let stat_sub = if queue_len == 0 { "Queue empty" } else { "In queue" };
+            let stat_sub = if queue_len == 0 {
+                "Queue empty"
+            } else {
+                "In queue"
+            };
             let ssize = 11.0 * scale;
             let sw = text_width(ui_font, stat_sub, ssize).ceil() as i32;
             cv.draw_text(
@@ -2398,12 +2407,7 @@ fn render_mini(
     let bw = px(1).max(1);
     let logical_width = frame.logical_width as i32;
 
-    cv.draw_panel_frame(
-        px(MINI_RADIUS),
-        bw,
-        theme,
-        playing_cover,
-    );
+    cv.draw_panel_frame(px(MINI_RADIUS), bw, theme, playing_cover);
 
     // Header: logo, wordmark, and either a transient message or the tag.
     let logo = Rect::new(MINI_PAD + 2, 14, 22, 22);

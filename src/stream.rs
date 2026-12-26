@@ -185,7 +185,8 @@ struct SharedResolveEntry {
 }
 
 fn shared_resolves() -> &'static Mutex<HashMap<ResolveKey, Arc<SharedResolveEntry>>> {
-    static RESOLVES: OnceLock<Mutex<HashMap<ResolveKey, Arc<SharedResolveEntry>>>> = OnceLock::new();
+    static RESOLVES: OnceLock<Mutex<HashMap<ResolveKey, Arc<SharedResolveEntry>>>> =
+        OnceLock::new();
     RESOLVES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -738,9 +739,13 @@ fn resolve_stream_deciphered(
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
-    run_shared_resolve(resolver, video_id, quality, ResolveStage::Deciphered, || {
-        resolve_stream_deciphered_uncached(resolver, video_id, quality)
-    })
+    run_shared_resolve(
+        resolver,
+        video_id,
+        quality,
+        ResolveStage::Deciphered,
+        || resolve_stream_deciphered_uncached(resolver, video_id, quality),
+    )
 }
 
 fn resolve_stream_deciphered_uncached(
