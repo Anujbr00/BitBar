@@ -254,13 +254,13 @@ struct ClientLimiter {
 struct ClientPermit(Arc<ClientLimiter>);
 
 impl ClientLimiter {
-    fn try_acquire(self: &Arc<Self>) -> Option<ClientPermit> {
-        let mut active = self.active.lock().ok()?;
+    fn try_acquire(limiter: &Arc<Self>) -> Option<ClientPermit> {
+        let mut active = limiter.active.lock().ok()?;
         if *active >= MAX_DAEMON_CLIENTS {
             return None;
         }
         *active += 1;
-        Some(ClientPermit(Arc::clone(self)))
+        Some(ClientPermit(Arc::clone(limiter)))
     }
 }
 

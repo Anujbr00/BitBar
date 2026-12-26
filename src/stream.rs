@@ -226,18 +226,21 @@ where
             Ok(entries) => entries,
             Err(_) => return resolve(),
         };
-        if let Some(entry) = entries.get(&key) {
-            (Arc::clone(entry), false)
-        } else {
-            let entry = Arc::new(SharedResolveEntry {
-                state: Mutex::new(SharedResolveState {
-                    done: false,
-                    stream: None,
-                }),
-                changed: Condvar::new(),
-            });
-            entries.insert(key.clone(), Arc::clone(&entry));
-            (entry, true)
+        match entries.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(occupied) => {
+                (Arc::clone(occupied.get()), false)
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let entry = Arc::new(SharedResolveEntry {
+                    state: Mutex::new(SharedResolveState {
+                        done: false,
+                        stream: None,
+                    }),
+                    changed: Condvar::new(),
+                });
+                vacant.insert(Arc::clone(&entry));
+                (entry, true)
+            }
         }
     };
     if !leader {

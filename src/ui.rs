@@ -1044,7 +1044,7 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
-        let Some(resized) = self.resized_cover_pixels(cover, size) else {
+        let Some(resized) = Self::resized_cover_pixels(cover, size) else {
             return;
         };
         let r = radius.clamp(0, size / 2);
@@ -1080,7 +1080,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn resized_cover_pixels(&self, cover: &Cover, size: i32) -> Option<Arc<[u8]>> {
+    fn resized_cover_pixels(cover: &Cover, size: i32) -> Option<Arc<[u8]>> {
         if size <= 0 {
             return None;
         }
@@ -1804,10 +1804,8 @@ mod tests {
         let cover = Cover::from_rgba(rgba).unwrap();
         let cloned = cover.clone();
         assert!(std::sync::Arc::ptr_eq(&cover.rgba, &cloned.rgba));
-        let mut pixels = vec![0_u8; 16 * 16 * 4];
-        let canvas = Canvas::new(&mut pixels, 16, 16);
-        let first = canvas.resized_cover_pixels(&cover, 16).unwrap();
-        let second = canvas.resized_cover_pixels(&cloned, 16).unwrap();
+        let first = Canvas::resized_cover_pixels(&cover, 16).unwrap();
+        let second = Canvas::resized_cover_pixels(&cloned, 16).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 }
