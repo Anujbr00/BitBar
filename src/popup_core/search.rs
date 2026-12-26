@@ -69,11 +69,9 @@ pub(super) fn cover_client() -> Option<&'static Client> {
         .as_ref()
 }
 
-pub(super) fn cover_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cover>>
-{
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Cover>>,
-    > = std::sync::OnceLock::new();
+pub(super) fn cover_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cover>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Cover>>> =
+        std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 

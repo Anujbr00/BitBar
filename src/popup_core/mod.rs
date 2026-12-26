@@ -1787,7 +1787,7 @@ mod snapshot_tests {
         if let Ok(dir) = std::env::var("BITBAR_SNAP_DIR") {
             // Canvas is BGRA; PNG wants RGBA.
             let mut rgba = buf.clone();
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             let img = image::RgbaImage::from_raw(w, h, rgba).expect("buffer size");
