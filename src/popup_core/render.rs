@@ -389,6 +389,7 @@ fn draw_cover_placeholder(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_now_playing(
     cv: &mut Canvas<'_>,
     geom: &NowPlayingGeometry,
