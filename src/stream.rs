@@ -166,6 +166,209 @@ struct ResolvedStream {
     hint_ext: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResolveStage {
+    Ready,
+    Deciphered,
+}
+
+type ResolveKey = (usize, String, String, ResolveStage);
+
+struct SharedResolveState {
+    done: bool,
+    stream: Option<ResolvedStream>,
+}
+
+struct SharedResolveEntry {
+    state: Mutex<SharedResolveState>,
+    changed: Condvar,
+}
+
+fn shared_resolves() -> &'static Mutex<HashMap<ResolveKey, Arc<SharedResolveEntry>>> {
+    static RESOLVES: OnceLock<Mutex<HashMap<ResolveKey, Arc<SharedResolveEntry>>>> = OnceLock::new();
+    RESOLVES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn finish_shared_resolve(
+    key: &ResolveKey,
+    entry: &Arc<SharedResolveEntry>,
+    stream: Option<ResolvedStream>,
+) {
+    if let Ok(mut state) = entry.state.lock() {
+        state.stream = stream;
+        state.done = true;
+        entry.changed.notify_all();
+    }
+    if let Ok(mut entries) = shared_resolves().lock() {
+        entries.remove(key);
+    }
+}
+
+fn run_shared_resolve<F>(
+    resolver: &'static Client,
+    video_id: &str,
+    quality: &str,
+    stage: ResolveStage,
+    resolve: F,
+) -> Option<ResolvedStream>
+where
+    F: FnOnce() -> Option<ResolvedStream>,
+{
+    let key = (
+        resolver as *const Client as usize,
+        video_id.to_owned(),
+        quality.to_owned(),
+        stage,
+    );
+    let (entry, leader) = {
+        let mut entries = match shared_resolves().lock() {
+            Ok(entries) => entries,
+            Err(_) => return resolve(),
+        };
+        if let Some(entry) = entries.get(&key) {
+            (Arc::clone(entry), false)
+        } else {
+            let entry = Arc::new(SharedResolveEntry {
+                state: Mutex::new(SharedResolveState {
+                    done: false,
+                    stream: None,
+                }),
+                changed: Condvar::new(),
+            });
+            entries.insert(key.clone(), Arc::clone(&entry));
+            (entry, true)
+        }
+    };
+    if !leader {
+        let mut state = entry.state.lock().ok()?;
+        while !state.done {
+            state = entry.changed.wait(state).ok()?;
+        }
+        return state.stream.clone();
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)) {
+        Ok(stream) => {
+            finish_shared_resolve(&key, &entry, stream.clone());
+            stream
+        }
+        Err(payload) => {
+            finish_shared_resolve(&key, &entry, None);
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
+struct NativeResolve {
+    resolver: &'static Client,
+    video_id: String,
+    profile: PlayerProfile,
+    quality: String,
+    visitor: Option<String>,
+    cookie: Option<reqwest::header::HeaderValue>,
+    allow_cipher: bool,
+    sts: Option<u32>,
+}
+
+struct ResolveJob {
+    request: NativeResolve,
+    response: std::sync::mpsc::Sender<Result<Option<ResolvedStream>, String>>,
+}
+
+const RESOLVER_WORKERS: usize = 2;
+
+fn resolver_sender() -> &'static std::sync::mpsc::Sender<ResolveJob> {
+    static SENDER: OnceLock<std::sync::mpsc::Sender<ResolveJob>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..RESOLVER_WORKERS {
+            let receiver = Arc::clone(&receiver);
+            let _ = std::thread::Builder::new()
+                .name(format!("bitbar-resolver-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let Ok(receiver) = receiver.lock() else {
+                            return;
+                        };
+                        receiver.recv()
+                    };
+                    let Ok(job) = job else {
+                        return;
+                    };
+                    let ResolveJob { request, response } = job;
+                    let NativeResolve {
+                        resolver,
+                        video_id,
+                        profile,
+                        quality,
+                        visitor,
+                        cookie,
+                        allow_cipher,
+                        sts,
+                    } = request;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        resolve_native_at(
+                            resolver,
+                            YOUTUBE_PLAYER,
+                            &video_id,
+                            &profile,
+                            &quality,
+                            visitor.as_deref(),
+                            cookie.as_ref(),
+                            allow_cipher,
+                            sts,
+                        )
+                    }));
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(_) => Err("native resolver worker panicked".to_owned()),
+                    };
+                    let _ = response.send(result);
+                });
+        }
+        sender
+    })
+}
+
+fn enqueue_native_resolve(
+    request: NativeResolve,
+    response: std::sync::mpsc::Sender<Result<Option<ResolvedStream>, String>>,
+) -> Result<(), String> {
+    resolver_sender()
+        .send(ResolveJob { request, response })
+        .map_err(|_| "native resolver workers are unavailable".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_native_at_pooled(
+    resolver: &'static Client,
+    video_id: &str,
+    profile: &PlayerProfile,
+    quality: &str,
+    visitor: Option<&str>,
+    cookie: Option<&reqwest::header::HeaderValue>,
+    allow_cipher: bool,
+    sts: Option<u32>,
+) -> Result<Option<ResolvedStream>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    enqueue_native_resolve(
+        NativeResolve {
+            resolver,
+            video_id: video_id.to_owned(),
+            profile: *profile,
+            quality: quality.to_owned(),
+            visitor: visitor.map(str::to_owned),
+            cookie: cookie.cloned(),
+            allow_cipher,
+            sts,
+        },
+        sender,
+    )?;
+    receiver
+        .recv()
+        .map_err(|_| "native resolver worker stopped".to_owned())?
+}
+
 const URL_CACHE_CAPACITY: usize = 32;
 const URL_CACHE_MAX_TTL_SECS: u64 = 3600;
 const URL_CACHE_DEFAULT_TTL_SECS: u64 = 3540;
@@ -423,9 +626,9 @@ fn profile_order(base: &'static [PlayerProfile]) -> Vec<&'static PlayerProfile> 
     out
 }
 
-/// Fire one unauthenticated request per native profile in parallel; the first
-/// result that yields a stream wins. Loser threads finish their in-flight HTTP
-/// call and exit (their results are dropped).
+/// Submit one unauthenticated request per native profile to the bounded worker
+/// pool; the first result that yields a stream wins. Remaining queued requests
+/// finish in the pool and their results are dropped.
 fn race_native_profiles(
     resolver: &'static Client,
     video_id: &str,
@@ -437,29 +640,25 @@ fn race_native_profiles(
         return None;
     }
     let (tx, rx) = std::sync::mpsc::channel::<Result<Option<ResolvedStream>, String>>();
-    let mut spawned = 0usize;
+    let mut submitted = 0usize;
     for profile in profiles {
-        let tx = tx.clone();
-        let visitor = visitor.map(str::to_owned);
-        let video_id = video_id.to_owned();
-        let quality = quality.to_owned();
-        std::thread::spawn(move || {
-            let _ = tx.send(resolve_native_at(
-                resolver,
-                YOUTUBE_PLAYER,
-                &video_id,
-                profile,
-                &quality,
-                visitor.as_deref(),
-                None,
-                false,
-                None,
-            ));
-        });
-        spawned += 1;
+        let request = NativeResolve {
+            resolver,
+            video_id: video_id.to_owned(),
+            profile: *profile,
+            quality: quality.to_owned(),
+            visitor: visitor.map(str::to_owned),
+            cookie: None,
+            allow_cipher: false,
+            sts: None,
+        };
+        if enqueue_native_resolve(request, tx.clone()).is_err() {
+            break;
+        }
+        submitted += 1;
     }
     drop(tx);
-    for _ in 0..spawned {
+    for _ in 0..submitted {
         match rx.recv() {
             Ok(Ok(Some(stream))) => {
                 remember_good_profile(stream.profile_name);
@@ -486,6 +685,16 @@ fn resolve_stream_ready(
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
+    run_shared_resolve(resolver, video_id, quality, ResolveStage::Ready, || {
+        resolve_stream_ready_uncached(resolver, video_id, quality)
+    })
+}
+
+fn resolve_stream_ready_uncached(
+    resolver: &'static Client,
+    video_id: &str,
+    quality: &str,
+) -> Option<ResolvedStream> {
     // Stage 1: native ready-URLs (VISIONOS -> ANDROID_VR) raced in parallel.
     // The visitor token is used when already cached but only fetched lazily so a
     // cold resolve does not pay an extra blocking round trip up front.
@@ -506,9 +715,8 @@ fn resolve_stream_ready(
     }
     if let Some(cookie) = crate::auth::cookie_header() {
         for profile in profile_order(NATIVE_PROFILES) {
-            if let Ok(Some(stream)) = resolve_native_at(
+            if let Ok(Some(stream)) = resolve_native_at_pooled(
                 resolver,
-                YOUTUBE_PLAYER,
                 video_id,
                 profile,
                 quality,
@@ -530,6 +738,16 @@ fn resolve_stream_deciphered(
     video_id: &str,
     quality: &str,
 ) -> Option<ResolvedStream> {
+    run_shared_resolve(resolver, video_id, quality, ResolveStage::Deciphered, || {
+        resolve_stream_deciphered_uncached(resolver, video_id, quality)
+    })
+}
+
+fn resolve_stream_deciphered_uncached(
+    resolver: &'static Client,
+    video_id: &str,
+    quality: &str,
+) -> Option<ResolvedStream> {
     let visitor = fetch_visitor_data(resolver);
     let sts = cipher::load_player_program(resolver)
         .ok()
@@ -539,9 +757,8 @@ fn resolve_stream_deciphered(
     let mut profiles = profile_order(NATIVE_PROFILES);
     profiles.extend(profile_order(CIPHER_PROFILES));
     for profile in profiles {
-        if let Ok(Some(stream)) = resolve_native_at(
+        if let Ok(Some(stream)) = resolve_native_at_pooled(
             resolver,
-            YOUTUBE_PLAYER,
             video_id,
             profile,
             quality,
@@ -554,9 +771,8 @@ fn resolve_stream_deciphered(
             return Some(stream);
         }
         if let Some(ref c) = cookie {
-            if let Ok(Some(stream)) = resolve_native_at(
+            if let Ok(Some(stream)) = resolve_native_at_pooled(
                 resolver,
-                YOUTUBE_PLAYER,
                 video_id,
                 profile,
                 quality,

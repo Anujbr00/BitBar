@@ -36,7 +36,7 @@ use crate::{
     playlist, scrobble,
     settings::{self, Settings},
     track::Track,
-    ui::{self, format_clock, initials, text_width, Canvas, Icon, Theme},
+    ui::{self, format_clock, initials, text_width, Canvas, Cover, Icon, Theme},
 };
 use fontdue::{Font, FontSettings};
 use reqwest::blocking::Client;
@@ -417,9 +417,9 @@ pub struct PopupCore {
     pub eq_band: Option<usize>,
     pub settings: Settings,
     pub results: Vec<Track>,
-    pub covers: Vec<Option<Vec<u8>>>,
-    pub cover_tx: Sender<(String, Option<Vec<u8>>)>,
-    pub cover_rx: Receiver<(String, Option<Vec<u8>>)>,
+    pub covers: Vec<Option<Cover>>,
+    pub cover_tx: Sender<(String, Option<Cover>)>,
+    pub cover_rx: Receiver<(String, Option<Cover>)>,
     pub covers_pending: HashSet<String>,
     pub status: Option<daemon::Status>,
     pub last_status_poll: Instant,

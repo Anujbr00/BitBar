@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[cfg(windows)]
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
