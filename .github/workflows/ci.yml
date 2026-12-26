@@ -36,7 +36,6 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          from pathlib import Path
           import subprocess
           import sys
 
@@ -47,20 +46,23 @@ jobs:
           env = dict(os.environ, CARGO_TERM_COLOR="never")
           for command in commands:
               result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-              Path("clippy.log").write_text(result.stdout)
               if result.returncode:
-                  print("::error::Clippy failed; see the clippy-diagnostics artifact")
+                  message = result.stdout[-12000:]
+                  chunks = []
+                  current = ""
+                  for char in message:
+                      encoded = char.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      if len(current) + len(encoded) > 3000:
+                          chunks.append(current)
+                          current = ""
+                      current += encoded
+                  if current:
+                      chunks.append(current)
+                  for index, chunk in enumerate(chunks):
+                      print(f"::error file=clippy.log,line={index + 1},title=Clippy diagnostic::{chunk}")
                   sys.exit(result.returncode)
               print(result.stdout)
           PY
-
-      - name: Upload Clippy diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: clippy-diagnostics
-          path: clippy.log
-          if-no-files-found: ignore
 
       - name: Run tests
         run: |
